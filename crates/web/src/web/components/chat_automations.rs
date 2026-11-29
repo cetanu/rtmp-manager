@@ -8,13 +8,12 @@ use rtmp_core::server::{preview::StreamState, state::AppHandle};
 use topcoat::{
     Result,
     context::{Cx, context},
-    runtime::{Event, connected, procedure, shard, signal},
+    runtime::{Event, connected, procedure, record, shard, signal},
     view::{View, attributes, component, element_id, emit, live, view},
 };
 
-#[procedure]
-async fn save_automation(
-    cx: &Cx,
+#[record]
+struct AutomationInput {
     id: Option<u64>,
     name: String,
     trigger: String,
@@ -22,7 +21,19 @@ async fn save_automation(
     script: String,
     enabled: bool,
     consume: bool,
-) -> Result<String> {
+}
+
+#[procedure]
+async fn save_automation(cx: &Cx, input: AutomationInput) -> Result<String> {
+    let AutomationInput {
+        id,
+        name,
+        trigger,
+        pattern,
+        script,
+        enabled,
+        consume,
+    } = input;
     let trigger = match AutomationTrigger::parse(&trigger) {
         Ok(trigger) => trigger,
         Err(error) => return Ok(error.to_string()),
@@ -373,15 +384,15 @@ async fn automation_editor(
                                     enabled.get()
                                 };
                                 error.set(
-                                    save_automation(
+                                    save_automation(AutomationInput {
                                         id,
-                                        name.get(),
-                                        trigger.get(),
-                                        pattern.get(),
-                                        script.get(),
-                                        next_enabled,
-                                        consume.get(),
-                                    ).await,
+                                        name: name.get(),
+                                        trigger: trigger.get(),
+                                        pattern: pattern.get(),
+                                        script: script.get(),
+                                        enabled: next_enabled,
+                                        consume: consume.get(),
+                                    }).await,
                                 );
                                 if error.get().is_empty() {
                                     raw!(
