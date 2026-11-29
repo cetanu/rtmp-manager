@@ -384,15 +384,17 @@ async fn automation_editor(
                                     enabled.get()
                                 };
                                 error.set(
-                                    save_automation(AutomationInput {
-                                        id,
-                                        name: name.get(),
-                                        trigger: trigger.get(),
-                                        pattern: pattern.get(),
-                                        script: script.get(),
-                                        enabled: next_enabled,
-                                        consume: consume.get(),
-                                    }).await,
+                                    save_automation(
+                                        AutomationInput {
+                                            id,
+                                            name: name.get(),
+                                            trigger: trigger.get(),
+                                            pattern: pattern.get(),
+                                            script: script.get(),
+                                            enabled: next_enabled,
+                                            consume: consume.get(),
+                                        },
+                                    ).await,
                                 );
                                 if error.get().is_empty() {
                                     raw!(

@@ -4,4 +4,7 @@ ignore = [
     "RUSTSEC-2026-0459",
     # Only present through Toasty's unused optional MySQL driver.
     "RUSTSEC-2023-0071",
+    # Transitive via age (p256/x25519 recipients); we only use age scrypt passphrases.
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0620",
 ]
