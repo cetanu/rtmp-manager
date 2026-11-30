@@ -178,6 +178,19 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedMedia {
+    pub name: String,
+    pub content_type: String,
+    pub data: String,
+    #[serde(default = "default_allow_repeats")]
+    pub allow_repeats: bool,
+}
+
+fn default_allow_repeats() -> bool {
+    true
+}
+
 #[derive(Debug, toasty::Model)]
 #[table = "automation_media"]
 pub struct Media {
@@ -186,6 +199,22 @@ pub struct Media {
     pub content_type: String,
     pub data: String,
     pub allow_repeats: bool,
+}
+
+pub async fn export_all(db: &toasty::Db) -> Result<Vec<ExportedMedia>> {
+    let mut items: Vec<ExportedMedia> = Media::all()
+        .exec(&mut db.clone())
+        .await?
+        .into_iter()
+        .map(|media| ExportedMedia {
+            name: media.name,
+            content_type: media.content_type,
+            data: media.data,
+            allow_repeats: media.allow_repeats,
+        })
+        .collect();
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(items)
 }
 
 pub async fn list(db: &toasty::Db) -> Result<Vec<Media>> {
@@ -256,38 +285,42 @@ pub async fn validate_media(db: &toasty::Db, alerts: &[Alert]) -> Result<()> {
     Ok(())
 }
 
-pub async fn upload(db: &toasty::Db, name: String, bytes: &[u8]) -> Result<()> {
-    validate_name(&name)?;
+fn detect_content_type(name: &str, bytes: &[u8]) -> Result<&'static str> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_MEDIA_BYTES,
         "Media must be 1 byte–10 MiB"
     );
-    let content_type = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Ok("image/png")
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
+        Ok("image/gif")
     } else if bytes.starts_with(b"\xff\xd8\xff") {
-        "image/jpeg"
+        Ok("image/jpeg")
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        "image/webp"
+        Ok("image/webp")
     } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
-        "audio/wav"
+        Ok("audio/wav")
     } else if bytes.starts_with(b"OggS") {
-        "audio/ogg"
+        Ok("audio/ogg")
     } else if bytes.len() >= 12
         && bytes.get(4..8) == Some(b"ftyp")
         && name.to_ascii_lowercase().ends_with(".mp4")
     {
-        "video/mp4"
+        Ok("video/mp4")
     } else if bytes.starts_with(b"ID3")
         || (bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0)
     {
-        "audio/mpeg"
+        Ok("audio/mpeg")
     } else {
-        return Err(anyhow!(
+        Err(anyhow!(
             "Supported media: PNG, GIF, JPEG, WebP, MP4, MP3, WAV and Ogg"
-        ));
-    };
+        ))
+    }
+}
+
+pub async fn upload(db: &toasty::Db, name: String, bytes: &[u8]) -> Result<()> {
+    validate_name(&name)?;
+    let content_type = detect_content_type(&name, bytes)?;
     let library = list(db).await?;
     ensure!(
         !library.iter().any(|media| media.name == name),
@@ -305,6 +338,58 @@ pub async fn upload(db: &toasty::Db, name: String, bytes: &[u8]) -> Result<()> {
     })
     .exec(&mut db.clone())
     .await?;
+    Ok(())
+}
+
+pub async fn validate_import(items: Vec<ExportedMedia>) -> Result<Vec<ExportedMedia>> {
+    ensure!(
+        items.len() <= 100,
+        "The media library supports at most 100 files"
+    );
+    tokio::task::spawn_blocking(move || {
+        let mut seen = HashSet::with_capacity(items.len());
+        let mut validated = Vec::with_capacity(items.len());
+        for item in items {
+            validate_name(&item.name)?;
+            ensure!(
+                seen.insert(item.name.clone()),
+                "Duplicate media file '{}'",
+                item.name
+            );
+            let bytes = STANDARD.decode(&item.data).map_err(|error| {
+                anyhow!("Invalid base64 data for media '{}': {error}", item.name)
+            })?;
+            let content_type = detect_content_type(&item.name, &bytes)
+                .map_err(|error| anyhow!("Invalid media '{}': {error}", item.name))?;
+            validated.push(ExportedMedia {
+                name: item.name,
+                content_type: content_type.to_owned(),
+                data: STANDARD.encode(&bytes),
+                allow_repeats: item.allow_repeats,
+            });
+        }
+        Ok(validated)
+    })
+    .await?
+}
+
+pub async fn replace_all_validated(db: &toasty::Db, items: Vec<ExportedMedia>) -> Result<()> {
+    let mut db = db.clone();
+    let mut tx = db.transaction().await?;
+    toasty::sql::statement("DELETE FROM automation_media")
+        .exec(&mut tx)
+        .await?;
+    for item in items {
+        toasty::create!(Media {
+            name: item.name,
+            content_type: item.content_type,
+            data: item.data,
+            allow_repeats: item.allow_repeats,
+        })
+        .exec(&mut tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

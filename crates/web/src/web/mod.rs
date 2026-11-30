@@ -56,6 +56,7 @@ const SETTINGS_PANELS_SCRIPT: Asset = asset!("static/settings-panels.js");
 const CHAT_TEXT_SIZE_SCRIPT: Asset = asset!("static/chat-text-size.js");
 const MAX_WEBHOOK_SIZE: usize = 128 * 1024;
 const MAX_CONFIG_BODY_SIZE: usize = 1024 * 1024;
+const MAX_CONFIG_IMPORT_BODY_SIZE: usize = 64 * 1024 * 1024;
 const MAX_CHAT_TEST_BODY_SIZE: usize = 64 * 1024;
 const MAX_POMODORO_BODY_SIZE: usize = 16 * 1024;
 const MAX_POLL_BODY_SIZE: usize = 16 * 1024;
@@ -387,9 +388,15 @@ async fn run_test_stream(cx: &Cx) -> Result<Response> {
 #[route(GET "/api/config", with(topcoat::router::BodyLimit::max(MAX_CONFIG_BODY_SIZE)))]
 async fn get_config(cx: &Cx) -> Result<Response> {
     let app: &AppHandle = context(cx);
+    let exported = app
+        .config
+        .export()
+        .await
+        .map_err(topcoat::Error::from_anyhow)
+        .map_err(internal_server_error)?;
     (
         [(topcoat::router::header::CACHE_CONTROL, "no-store, private")],
-        Json(app.config.get().redacted()),
+        Json(exported),
     )
         .into_response(cx)
 }
@@ -438,9 +445,15 @@ async fn export_config_secrets(cx: &Cx, body: Bytes) -> Result<Response> {
         .use_form_encoding(true)
         .deserialize_bytes(&body)
         .map_err(|_| bad_request("Invalid export form"))?;
+    let bundle = app
+        .config
+        .export_with_secrets()
+        .await
+        .map_err(topcoat::Error::from_anyhow)
+        .map_err(internal_server_error)?;
     let encrypted = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        rtmp_core::backup::encrypted_export(&config, form.passphrase)
+        rtmp_core::backup::encrypted_export(&bundle, form.passphrase)
     })
     .await
     .map_err(|_| bad_request("Backup export failed"))?
@@ -464,16 +477,23 @@ async fn export_config_secrets(cx: &Cx, body: Bytes) -> Result<Response> {
 
 #[route(
     POST "/api/config/import",
-    with(topcoat::router::BodyLimit::max(MAX_CONFIG_BODY_SIZE))
+    with(topcoat::router::BodyLimit::max(MAX_CONFIG_IMPORT_BODY_SIZE))
 )]
 async fn import_config(cx: &Cx, body: Bytes) -> Result<Response> {
     let app: &AppHandle = context(cx);
-    let (_, _changed, chat_changed) = match app.config.import(&body).await {
+    let outcome = match app.config.import(&body).await {
         Ok(res) => res,
         Err(error) => return Err(bad_request(error.to_string()).into()),
     };
 
-    if chat_changed && let Err(error) = app.apply_chat_config().await {
+    if outcome.chat_changed
+        && let Err(error) = app.apply_chat_config().await
+    {
+        return Err(internal_server_error(topcoat::Error::from_anyhow(error)).into());
+    }
+    if outcome.automations_changed
+        && let Err(error) = app.chat.notify_changed().await
+    {
         return Err(internal_server_error(topcoat::Error::from_anyhow(error)).into());
     }
 
@@ -482,7 +502,7 @@ async fn import_config(cx: &Cx, body: Bytes) -> Result<Response> {
 
 #[route(
     POST "/api/config/import-file",
-    with(topcoat::router::BodyLimit::max(MAX_CONFIG_BODY_SIZE))
+    with(topcoat::router::BodyLimit::max(MAX_CONFIG_IMPORT_BODY_SIZE))
 )]
 async fn import_config_file(cx: &Cx, mut multipart: Multipart) -> Result<Response> {
     let mut config_bytes = None;
@@ -497,12 +517,19 @@ async fn import_config_file(cx: &Cx, mut multipart: Multipart) -> Result<Respons
         config_bytes.ok_or_else(|| bad_request("The form did not contain a config_file upload"))?;
 
     let app: &AppHandle = context(cx);
-    let (_, _changed, chat_changed) = match app.config.import(&config_bytes).await {
+    let outcome = match app.config.import(&config_bytes).await {
         Ok(res) => res,
         Err(error) => return Err(bad_request(error.to_string()).into()),
     };
 
-    if chat_changed && let Err(error) = app.apply_chat_config().await {
+    if outcome.chat_changed
+        && let Err(error) = app.apply_chat_config().await
+    {
+        return Err(internal_server_error(topcoat::Error::from_anyhow(error)).into());
+    }
+    if outcome.automations_changed
+        && let Err(error) = app.chat.notify_changed().await
+    {
         return Err(internal_server_error(topcoat::Error::from_anyhow(error)).into());
     }
 
@@ -1335,7 +1362,7 @@ mod tests {
 
         for path_and_limit in [
             ("/api/config", MAX_CONFIG_BODY_SIZE),
-            ("/api/config/import", MAX_CONFIG_BODY_SIZE),
+            ("/api/config/import", MAX_CONFIG_IMPORT_BODY_SIZE),
             ("/api/chat/test", MAX_CHAT_TEST_BODY_SIZE),
         ] {
             let response = client
@@ -1506,6 +1533,134 @@ mod tests {
         assert_eq!(updated.targets.len(), 1);
         assert_eq!(updated.targets[0].name, "New Target");
         assert!(!updated.targets[0].enabled);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn api_config_export_and_import_round_trips_automations_and_media() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-config-bundle-test-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let config_path = temp_dir.join("config.sqlite3");
+        let client = reqwest::Client::new();
+        let (config_handle, _config) = rtmp_core::config::ConfigHandle::open(&config_path)
+            .await
+            .unwrap();
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let app_handle = AppHandle::new(metrics, config_handle, client.clone(), 1935)
+            .await
+            .unwrap();
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle.clone())
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        app_handle
+            .chat
+            .save_automation(
+                None,
+                rtmp_core::chat::automations::AutomationDefinition {
+                    name: "Wave".into(),
+                    trigger: rtmp_core::chat::automations::AutomationTrigger::Chat,
+                    pattern: "^!wave$".into(),
+                    script: "let out = \"wave\";".into(),
+                    enabled: true,
+                    consume: false,
+                },
+            )
+            .await
+            .unwrap();
+        rtmp_core::chat::automations::alerts::upload(
+            app_handle.config.database(),
+            "wave.gif".into(),
+            b"GIF89awave",
+        )
+        .await
+        .unwrap();
+        rtmp_core::chat::automations::alerts::set_allow_repeats(
+            app_handle.config.database(),
+            "wave.gif",
+            false,
+        )
+        .await
+        .unwrap();
+
+        let exported_bytes = client
+            .get(format!("http://{local_addr}/api/config"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let exported: rtmp_core::config::ConfigExport =
+            serde_json::from_slice(&exported_bytes).unwrap();
+        assert_eq!(exported.automations.len(), 1);
+        assert_eq!(exported.automations[0].name, "Wave");
+        assert_eq!(exported.media.len(), 1);
+        assert_eq!(exported.media[0].name, "wave.gif");
+        assert!(!exported.media[0].allow_repeats);
+
+        // Delete both from the live instance, then re-import via POST /api/config/import.
+        let snapshot = app_handle.chat.automations().await.unwrap();
+        app_handle
+            .chat
+            .delete_automation(snapshot.automations[0].id)
+            .await
+            .unwrap();
+        rtmp_core::chat::automations::alerts::delete(app_handle.config.database(), "wave.gif")
+            .await
+            .unwrap();
+        assert!(
+            app_handle
+                .chat
+                .automations()
+                .await
+                .unwrap()
+                .automations
+                .is_empty()
+        );
+
+        let import_response = client
+            .post(format!("http://{local_addr}/api/config/import"))
+            .header("Content-Type", "application/json")
+            .body(exported_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(import_response.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let restored_automations = app_handle.chat.automations().await.unwrap();
+        assert_eq!(restored_automations.automations.len(), 1);
+        assert_eq!(restored_automations.automations[0].definition.name, "Wave");
+
+        let media_response = client
+            .get(format!(
+                "http://{local_addr}/api/alerts/media?name=wave.gif"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(media_response.status(), reqwest::StatusCode::OK);
+        assert_eq!(media_response.headers()["content-type"], "image/gif");
+        assert_eq!(
+            media_response.bytes().await.unwrap().as_ref(),
+            b"GIF89awave"
+        );
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);

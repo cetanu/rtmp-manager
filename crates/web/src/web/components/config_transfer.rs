@@ -109,6 +109,7 @@ pub async fn exported_config(cx: &Cx, open: bool) -> Result<impl View> {
         Some(
             app.config
                 .export_json()
+                .await
                 .map_err(topcoat::Error::from_anyhow)?,
         )
     } else {
@@ -162,7 +163,7 @@ pub async fn config_import_form(cx: &Cx) -> Result<impl View> {
                 )
             )
             <p class="text-sm text-destructive">
-                "Importing replaces the saved configuration immediately."
+                "Importing replaces the saved configuration, automation rules, and uploaded media immediately."
             </p>
             button(
                 variant: ButtonVariant::Primary,

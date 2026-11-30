@@ -1,6 +1,6 @@
+use crate::chat::automations::{self, AutomationDefinition, alerts::ExportedMedia};
 use crate::util::non_empty;
 use anyhow::{Context, Result, bail};
-use parking_lot::Mutex as ParkingMutex;
 use serde::{Deserialize, Serialize};
 use serde_valid::Validate;
 use std::fs;
@@ -253,6 +253,39 @@ pub struct AppConfig {
     pub chat: ChatSettings,
 }
 
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+pub struct ConfigExport {
+    #[serde(flatten)]
+    pub config: AppConfig,
+
+    #[serde(default)]
+    pub automations: Vec<AutomationDefinition>,
+
+    #[serde(default)]
+    pub media: Vec<ExportedMedia>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportOutcome {
+    pub config: Arc<AppConfig>,
+    pub changed: bool,
+    pub chat_changed: bool,
+    pub automations_changed: bool,
+    pub media_changed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawImportedConfig {
+    #[serde(flatten)]
+    config: AppConfig,
+
+    #[serde(default)]
+    automations: Option<Vec<AutomationDefinition>>,
+
+    #[serde(default)]
+    media: Option<Vec<ExportedMedia>>,
+}
+
 impl AppConfig {
     /// Returns the configuration shape safe for API and JSON export.
     pub fn redacted(&self) -> Self {
@@ -321,21 +354,26 @@ impl AppConfig {
         Ok(config)
     }
 
+    #[cfg(test)]
     fn parse_imported_unvalidated(body: &[u8]) -> Result<Self> {
-        let value: serde_json::Value =
-            serde_json::from_slice(body).context("Invalid JSON configuration")?;
-        let object = value
-            .as_object()
-            .context("The JSON configuration must be an object")?;
-
-        for field in ["server", "notifications", "targets", "web_auth", "chat"] {
-            if !object.contains_key(field) {
-                bail!("JSON configuration is missing required field '{field}'");
-            }
-        }
-
-        serde_json::from_value(value).context("Invalid configuration structure")
+        Ok(parse_imported_bundle(body)?.config)
     }
+}
+
+fn parse_imported_bundle(body: &[u8]) -> Result<RawImportedConfig> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).context("Invalid JSON configuration")?;
+    let object = value
+        .as_object()
+        .context("The JSON configuration must be an object")?;
+
+    for field in ["server", "notifications", "targets", "web_auth", "chat"] {
+        if !object.contains_key(field) {
+            bail!("JSON configuration is missing required field '{field}'");
+        }
+    }
+
+    serde_json::from_value(value).context("Invalid configuration structure")
 }
 
 fn validate_server(server: &ServerSettings) -> Result<()> {
@@ -1040,7 +1078,6 @@ pub struct ConfigHandle {
     store: ConfigStore,
     current: watch::Sender<Arc<AppConfig>>,
     update_lock: Arc<Mutex<()>>,
-    export_json_cache: Arc<ParkingMutex<Option<String>>>,
 }
 
 impl ConfigHandle {
@@ -1066,7 +1103,6 @@ impl ConfigHandle {
                 store,
                 current,
                 update_lock: Arc::new(Mutex::new(())),
-                export_json_cache: Arc::new(ParkingMutex::new(None)),
             },
             config_arc,
         ))
@@ -1086,14 +1122,36 @@ impl ConfigHandle {
         self.current.subscribe()
     }
 
-    pub fn export_json(&self) -> Result<String> {
-        if let Some(json) = self.export_json_cache.lock().as_ref() {
-            return Ok(json.clone());
-        }
+    /// Exports the redacted configuration along with automation rules and uploaded media.
+    pub async fn export(&self) -> Result<ConfigExport> {
+        self.build_export(true).await
+    }
 
-        let json = serde_json::to_string_pretty(&self.get().redacted())?;
-        let mut cached = self.export_json_cache.lock();
-        Ok(cached.get_or_insert(json).clone())
+    /// Exports the full configuration (including secrets) along with automation rules and uploaded media.
+    pub async fn export_with_secrets(&self) -> Result<ConfigExport> {
+        self.build_export(false).await
+    }
+
+    async fn build_export(&self, redacted: bool) -> Result<ConfigExport> {
+        let config = self.get();
+        let config = if redacted {
+            config.redacted()
+        } else {
+            (*config).clone()
+        };
+        let db = self.database();
+        let automations = automations::export_all(db).await?;
+        let media = automations::alerts::export_all(db).await?;
+        Ok(ConfigExport {
+            config,
+            automations,
+            media,
+        })
+    }
+
+    pub async fn export_json(&self) -> Result<String> {
+        let exported = self.export().await?;
+        Ok(serde_json::to_string_pretty(&exported)?)
     }
 
     /// Merges form updates, validates, persists to SQLite, and broadcasts the updated config.
@@ -1182,7 +1240,6 @@ impl ConfigHandle {
         if changed {
             self.store.save(&updated).await?;
             let new_arc = Arc::new(updated);
-            self.export_json_cache.lock().take();
             self.current.send_replace(Arc::clone(&new_arc));
             Ok((new_arc, true, chat_changed))
         } else {
@@ -1190,15 +1247,48 @@ impl ConfigHandle {
         }
     }
 
-    /// Parses imported JSON configuration, persists it, and broadcasts the new config.
-    pub async fn import(&self, body: &[u8]) -> Result<(Arc<AppConfig>, bool, bool)> {
+    /// Parses imported JSON configuration (including optional automations and media),
+    /// validates everything up front, persists it, and broadcasts the new config.
+    pub async fn import(&self, body: &[u8]) -> Result<ImportOutcome> {
         let _guard = self.update_lock.lock().await;
         let current_config = self.get();
-        let imported = restore_redacted_secrets(
-            &current_config,
-            AppConfig::parse_imported_unvalidated(body)?,
-        );
-        self.save_updated(current_config, imported).await
+        let raw = parse_imported_bundle(body)?;
+        let imported_config = restore_redacted_secrets(&current_config, raw.config);
+        imported_config.validate()?;
+
+        let validated_automations = match raw.automations {
+            Some(definitions) => Some(automations::validate_definitions(definitions).await?),
+            None => None,
+        };
+        let validated_media = match raw.media {
+            Some(items) => Some(automations::alerts::validate_import(items).await?),
+            None => None,
+        };
+
+        let (config, changed, chat_changed) =
+            self.save_updated(current_config, imported_config).await?;
+
+        let automations_changed = if let Some(definitions) = validated_automations {
+            automations::replace_all_validated(self.database(), definitions).await?;
+            true
+        } else {
+            false
+        };
+
+        let media_changed = if let Some(items) = validated_media {
+            automations::alerts::replace_all_validated(self.database(), items).await?;
+            true
+        } else {
+            false
+        };
+
+        Ok(ImportOutcome {
+            config,
+            changed,
+            chat_changed,
+            automations_changed,
+            media_changed,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -1416,7 +1506,7 @@ mod tests {
         let database_path = directory.join("config.sqlite3");
         let (handle, _) = ConfigHandle::open(&database_path).await.unwrap();
         let mut rx = handle.subscribe();
-        let exported_before = handle.export_json().unwrap();
+        let exported_before = handle.export_json().await.unwrap();
 
         let form: ConfigForm = serde_qs::Config::new()
             .use_form_encoding(true)
@@ -1427,7 +1517,7 @@ mod tests {
         rx.changed().await.unwrap();
         assert_eq!(rx.borrow().server.test_stream_duration_secs, 42);
         assert_eq!(handle.get().server.test_stream_duration_secs, 42);
-        let exported_after = handle.export_json().unwrap();
+        let exported_after = handle.export_json().await.unwrap();
         assert_ne!(exported_before, exported_after);
         assert!(exported_after.contains("\"test_stream_duration_secs\": 42"));
 
@@ -1890,5 +1980,145 @@ mod tests {
                 .to_string()
                 .contains("scheme")
         );
+    }
+
+    #[tokio::test]
+    async fn export_and_import_round_trip_includes_automations_and_media() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let src_dir = std::env::temp_dir().join(format!("rtmp-proxy-export-src-{unique}"));
+        let dst_dir = std::env::temp_dir().join(format!("rtmp-proxy-export-dst-{unique}"));
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+
+        let (src_handle, _) = ConfigHandle::open(src_dir.join("config.sqlite3"))
+            .await
+            .unwrap();
+        let form: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str("server%5Btest_stream_duration_secs%5D=33&action=save")
+            .unwrap();
+        src_handle.save_form(form).await.unwrap();
+
+        automations::save(
+            src_handle.database(),
+            None,
+            AutomationDefinition {
+                name: "Shoutout".into(),
+                trigger: automations::AutomationTrigger::Chat,
+                pattern: "^!so\\s+(?<user>\\w+)$".into(),
+                script: "let out = \"Hi \" + captures[\"user\"];".into(),
+                enabled: true,
+                consume: true,
+            },
+        )
+        .await
+        .unwrap();
+        automations::save(
+            src_handle.database(),
+            None,
+            AutomationDefinition {
+                name: "Sub hook".into(),
+                trigger: automations::AutomationTrigger::Webhook,
+                pattern: "sub".into(),
+                script: "let out = webhook.event_type;".into(),
+                enabled: false,
+                consume: false,
+            },
+        )
+        .await
+        .unwrap();
+
+        automations::alerts::upload(src_handle.database(), "cheer.gif".into(), b"GIF89acheer")
+            .await
+            .unwrap();
+        automations::alerts::set_allow_repeats(src_handle.database(), "cheer.gif", false)
+            .await
+            .unwrap();
+
+        let exported_json = src_handle.export_json().await.unwrap();
+        let parsed: ConfigExport = serde_json::from_str(&exported_json).unwrap();
+        assert_eq!(parsed.automations.len(), 2);
+        assert_eq!(parsed.media.len(), 1);
+        assert_eq!(parsed.media[0].name, "cheer.gif");
+        assert!(!parsed.media[0].allow_repeats);
+
+        let (dst_handle, _) = ConfigHandle::open(dst_dir.join("config.sqlite3"))
+            .await
+            .unwrap();
+        let outcome = dst_handle.import(exported_json.as_bytes()).await.unwrap();
+        assert!(outcome.changed);
+        assert!(outcome.automations_changed);
+        assert!(outcome.media_changed);
+        assert_eq!(dst_handle.get().server.test_stream_duration_secs, 33);
+
+        let restored_automations = automations::export_all(dst_handle.database())
+            .await
+            .unwrap();
+        assert_eq!(restored_automations, parsed.automations);
+
+        let restored_media = automations::alerts::get(dst_handle.database(), "cheer.gif")
+            .await
+            .unwrap();
+        assert_eq!(restored_media.content_type, "image/gif");
+        assert!(!restored_media.allow_repeats);
+        assert_eq!(restored_media.data, parsed.media[0].data);
+
+        // Legacy JSON without `automations` or `media` keys leaves existing ones untouched.
+        let mut legacy = (*dst_handle.get()).clone();
+        legacy.server.test_stream_duration_secs = 44;
+        let legacy_outcome = dst_handle
+            .import(&serde_json::to_vec(&legacy).unwrap())
+            .await
+            .unwrap();
+        assert!(legacy_outcome.changed);
+        assert!(!legacy_outcome.automations_changed);
+        assert!(!legacy_outcome.media_changed);
+        assert_eq!(
+            automations::export_all(dst_handle.database())
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            automations::alerts::list(dst_handle.database())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Invalid media or automation rejects the whole import without partial writes.
+        let mut bad_bundle = parsed.clone();
+        bad_bundle.config.server.test_stream_duration_secs = 55;
+        bad_bundle.media.push(ExportedMedia {
+            name: "bad.html".into(),
+            content_type: "text/html".into(),
+            data: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                b"<script>alert(1)</script>",
+            ),
+            allow_repeats: true,
+        });
+        assert!(
+            dst_handle
+                .import(&serde_json::to_vec(&bad_bundle).unwrap())
+                .await
+                .is_err()
+        );
+        assert_eq!(dst_handle.get().server.test_stream_duration_secs, 44);
+        assert_eq!(
+            automations::alerts::list(dst_handle.database())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        fs::remove_dir_all(src_dir).unwrap();
+        fs::remove_dir_all(dst_dir).unwrap();
     }
 }

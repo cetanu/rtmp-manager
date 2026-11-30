@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::ConfigExport;
 use anyhow::{Result, bail};
 use aws_lc_rs::{
     pbkdf2,
@@ -52,13 +52,13 @@ pub fn verify_passphrase(stored: &str, passphrase: &str) -> bool {
         .is_ok()
 }
 
-pub fn encrypted_export(config: &AppConfig, passphrase: String) -> Result<Vec<u8>> {
-    if !verify_passphrase(&config.web_auth.backup_passphrase_hash, &passphrase) {
+pub fn encrypted_export(bundle: &ConfigExport, passphrase: String) -> Result<Vec<u8>> {
+    if !verify_passphrase(&bundle.config.web_auth.backup_passphrase_hash, &passphrase) {
         bail!("Incorrect backup passphrase");
     }
     let encryptor = age::Encryptor::with_user_passphrase(passphrase.into());
     let mut writer = encryptor.wrap_output(Vec::new())?;
-    serde_json::to_writer_pretty(&mut writer, config)?;
+    serde_json::to_writer_pretty(&mut writer, bundle)?;
     writer.flush()?;
     Ok(writer.finish()?)
 }
@@ -66,6 +66,10 @@ pub fn encrypted_export(config: &AppConfig, passphrase: String) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::automations::{
+        AutomationDefinition, AutomationTrigger, alerts::ExportedMedia,
+    };
+    use crate::config::AppConfig;
     use std::io::Read;
 
     #[test]
@@ -170,8 +174,25 @@ mod tests {
         let mut config = AppConfig::default();
         config.web_auth.backup_passphrase_hash = hash;
         config.web_auth.password = "private-dashboard-password".into();
-        assert!(encrypted_export(&config, "incorrect".into()).is_err());
-        let bytes = encrypted_export(&config, passphrase.into()).unwrap();
+        let bundle = ConfigExport {
+            config: config.clone(),
+            automations: vec![AutomationDefinition {
+                name: "Greet".into(),
+                trigger: AutomationTrigger::Chat,
+                pattern: "^!hi$".into(),
+                script: "let out = \"hi\";".into(),
+                enabled: true,
+                consume: false,
+            }],
+            media: vec![ExportedMedia {
+                name: "badge.gif".into(),
+                content_type: "image/gif".into(),
+                data: STANDARD.encode(b"GIF89aexample"),
+                allow_repeats: false,
+            }],
+        };
+        assert!(encrypted_export(&bundle, "incorrect".into()).is_err());
+        let bytes = encrypted_export(&bundle, passphrase.into()).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("private-dashboard-password"));
         let decryptor = age::Decryptor::new(bytes.as_slice()).unwrap();
         let identity = age::scrypt::Identity::new(passphrase.to_owned().into());
@@ -180,7 +201,7 @@ mod tests {
             .unwrap();
         let mut json = String::new();
         reader.read_to_string(&mut json).unwrap();
-        assert_eq!(serde_json::from_str::<AppConfig>(&json).unwrap(), config);
+        assert_eq!(serde_json::from_str::<ConfigExport>(&json).unwrap(), bundle);
         assert!(
             !serde_json::to_string(&config.redacted())
                 .unwrap()

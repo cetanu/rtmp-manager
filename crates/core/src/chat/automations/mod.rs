@@ -248,7 +248,7 @@ pub struct DraftResult {
     pub preview: Option<Result<usize>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationDefinition {
     pub name: String,
     #[serde(default)]
@@ -430,6 +430,72 @@ pub async fn set_enabled(db: &toasty::Db, id: u64, enabled: bool) -> Result<()> 
         .await?
         .context("Automation no longer exists")?;
     row.update().enabled(enabled).exec(&mut db).await?;
+    Ok(())
+}
+
+pub async fn export_all(db: &toasty::Db) -> Result<Vec<AutomationDefinition>> {
+    let mut db = db.clone();
+    let automations = StoredAutomation::all()
+        .order_by(StoredAutomation::fields().id().asc())
+        .exec(&mut db)
+        .await?
+        .into_iter()
+        .map(|row| Automation::from(row).definition)
+        .collect();
+    Ok(automations)
+}
+
+pub async fn validate_definitions(
+    mut definitions: Vec<AutomationDefinition>,
+) -> Result<Vec<AutomationDefinition>> {
+    anyhow::ensure!(
+        definitions.len() <= 64,
+        "At most 64 automations are supported"
+    );
+    for definition in &mut definitions {
+        definition.name = definition.name.trim().to_string();
+        if definition.trigger == AutomationTrigger::Webhook {
+            definition.consume = false;
+        }
+    }
+    let validated = definitions.clone();
+    tokio::task::spawn_blocking(move || {
+        for definition in &validated {
+            runtime::validate(definition)
+                .with_context(|| format!("Invalid automation '{}'", definition.name))?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    Ok(definitions)
+}
+
+pub async fn replace_all_validated(
+    db: &toasty::Db,
+    definitions: Vec<AutomationDefinition>,
+) -> Result<()> {
+    let mut db = db.clone();
+    let mut tx = db.transaction().await?;
+    toasty::sql::statement("DELETE FROM chat_automations")
+        .exec(&mut tx)
+        .await?;
+    toasty::sql::statement("DELETE FROM chat_automation_data")
+        .exec(&mut tx)
+        .await?;
+    for definition in definitions {
+        let trigger = definition.trigger.as_str().to_owned();
+        toasty::create!(StoredAutomation {
+            name: definition.name,
+            trigger,
+            pattern: definition.pattern,
+            script: definition.script,
+            enabled: definition.enabled,
+            consume: definition.consume
+        })
+        .exec(&mut tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

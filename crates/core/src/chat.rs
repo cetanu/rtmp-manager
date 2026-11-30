@@ -785,6 +785,9 @@ enum ChatCommand {
     AutomationSnapshot {
         respond_to: oneshot::Sender<Result<automations::AutomationSnapshot>>,
     },
+    NotifyChanged {
+        respond_to: oneshot::Sender<Result<()>>,
+    },
     ProcessWebhook {
         webhook: automations::IncomingWebhook,
         respond_to: oneshot::Sender<Result<bool>>,
@@ -892,6 +895,10 @@ impl ChatActor {
                 }
                 ChatCommand::AutomationSnapshot { respond_to } => {
                     let _ = respond_to.send(automations::snapshot(&self.inbox.database).await);
+                }
+                ChatCommand::NotifyChanged { respond_to } => {
+                    self.notify_changed();
+                    let _ = respond_to.send(Ok(()));
                 }
                 ChatCommand::ProcessWebhook {
                     webhook,
@@ -1442,6 +1449,13 @@ impl ChatHandle {
         self.call(
             |respond_to| ChatCommand::AutomationSnapshot { respond_to },
             "Chat actor dropped automation response",
+        )
+        .await
+    }
+    pub async fn notify_changed(&self) -> Result<()> {
+        self.call(
+            |respond_to| ChatCommand::NotifyChanged { respond_to },
+            "Chat actor dropped notification response",
         )
         .await
     }
