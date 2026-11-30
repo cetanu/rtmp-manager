@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.6](https://github.com/cetanu/rtmp-manager/compare/v0.12.5...v0.12.6) - 2026-11-30
+
+### Added
+
+- automations can target webhooks
+
+### Fixed
+
+- update age and simplify automation save
+
+### Other
+
+- format chat_automations and ignore transitive age advisories
+
 ## [0.12.5](https://github.com/cetanu/rtmp-manager/compare/v0.12.4...v0.12.5) - 2026-11-24
 
 ### Fixed
