@@ -909,6 +909,10 @@ impl ConfigForm {
             && self.chat.is_none()
             && self.notifications.is_none()
             && self.targets.is_none()
+            && !matches!(
+                self.action,
+                Some(FormAction::AddTarget | FormAction::RemoveTarget(_))
+            )
     }
 }
 
@@ -1813,6 +1817,25 @@ mod tests {
             serde_qs::from_str("server%5Blisten%5D=127.0.0.1%3A1936&action=save").unwrap();
 
         assert!(form.server.is_none());
+        assert!(form.is_empty());
+    }
+
+    #[test]
+    fn add_target_action_is_not_empty_when_no_targets_exist() {
+        let form: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str("return_to=%2Ftargets&action=add_target")
+            .unwrap();
+
+        assert!(!form.is_empty());
+
+        let empty_config = AppConfig::default();
+        assert!(empty_config.targets.is_empty());
+        let updated = empty_config.merge_form(form).unwrap();
+        assert_eq!(updated.targets.len(), 1);
+        assert_eq!(updated.targets[0].name, "New Target");
+        assert!(!updated.targets[0].enabled);
+        updated.validate().unwrap();
     }
 
     #[test]

@@ -1449,4 +1449,65 @@ mod tests {
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);
     }
+
+    #[tokio::test]
+    async fn test_add_target_when_no_targets_configured() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-add-target-test-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let config_path = temp_dir.join("config.sqlite3");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let (config_handle, _config) = rtmp_core::config::ConfigHandle::open(&config_path)
+            .await
+            .unwrap();
+        assert!(config_handle.get().targets.is_empty());
+
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let app_handle = AppHandle::new(metrics, config_handle, client.clone(), 1935)
+            .await
+            .unwrap();
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle.clone())
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        let response = client
+            .post(format!("http://{local_addr}/api/config"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body("return_to=%2Ftargets&action=add_target")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::SEE_OTHER);
+        assert_eq!(
+            response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok()),
+            Some("/targets")
+        );
+
+        let updated = app_handle.config.get();
+        assert_eq!(updated.targets.len(), 1);
+        assert_eq!(updated.targets[0].name, "New Target");
+        assert!(!updated.targets[0].enabled);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
 }
