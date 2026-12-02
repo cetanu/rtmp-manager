@@ -378,11 +378,7 @@ async fn run_test_stream(cx: &Cx) -> Result<Response> {
         return Err(bad_request(error).into());
     }
 
-    (
-        topcoat::router::StatusCode::SEE_OTHER,
-        [(topcoat::router::header::LOCATION, "/metrics")],
-    )
-        .into_response(cx)
+    topcoat::router::StatusCode::NO_CONTENT.into_response(cx)
 }
 
 #[route(GET "/api/config", with(topcoat::router::BodyLimit::max(MAX_CONFIG_BODY_SIZE)))]
@@ -1661,6 +1657,57 @@ mod tests {
             media_response.bytes().await.unwrap().as_ref(),
             b"GIF89awave"
         );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_stream_button_does_not_submit_to_redirecting_form_action() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-test-stream-button-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let config_path = temp_dir.join("config.sqlite3");
+        let client = reqwest::Client::new();
+        let (config_handle, _config) = rtmp_core::config::ConfigHandle::open(&config_path)
+            .await
+            .unwrap();
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let app_handle = AppHandle::new(metrics, config_handle, client.clone(), 1935)
+            .await
+            .unwrap();
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle)
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        for path in ["/settings", "/targets"] {
+            let body = client
+                .get(format!("http://{local_addr}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(body.contains("Test Stream"));
+            assert!(
+                !body.contains("formaction=\"/api/test-stream\""),
+                "{path} should trigger test streams via procedure instead of form navigation"
+            );
+        }
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);

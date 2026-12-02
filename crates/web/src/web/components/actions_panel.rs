@@ -37,6 +37,12 @@ pub(crate) fn start_test_stream(app: &AppHandle) -> String {
 }
 
 #[procedure]
+async fn trigger_test_stream(cx: &Cx) -> Result<String> {
+    let app: &AppHandle = context(cx);
+    Ok(start_test_stream(app))
+}
+
+#[procedure]
 async fn send_test_webhooks(cx: &Cx) -> Result<()> {
     let app: &AppHandle = context(cx);
     let config = app.config.get();
@@ -65,18 +71,23 @@ async fn send_test_webhooks(cx: &Cx) -> Result<()> {
 #[component]
 pub async fn actions_panel(cx: &Cx) -> Result<impl View> {
     let testing = signal(cx, || false);
+    let test_error = signal(cx, String::new);
 
     Ok(view! {
         <div
             class="flex flex-col gap-3 rounded-sm border border-border bg-panel p-3 sm:flex-row sm:items-center sm:justify-between"
         >
-            <div class="flex flex-wrap gap-2">
+            <div class="flex flex-wrap items-center gap-2">
                 button(
                     variant: ButtonVariant::Outline,
                     attrs: attributes! {
-                        type="submit"
-                        formaction="/api/test-stream"
-                        formmethod="post"
+                        type="button"
+                        :disabled=$(testing.get())
+                        @click=$(async |_event: Event| {
+                            testing.set(true);
+                            test_error.set(trigger_test_stream().await);
+                            testing.set(false);
+                        })
                     },
                     "Test Stream"
                 )
@@ -93,6 +104,12 @@ pub async fn actions_panel(cx: &Cx) -> Result<impl View> {
                     },
                     "Test Webhooks"
                 )
+                <p
+                    :hidden=$(test_error.get().is_empty())
+                    class="font-mono text-[11px] text-live"
+                >
+                    $(test_error.get())
+                </p>
             </div>
             <div class="flex flex-wrap gap-2">
                 button(
