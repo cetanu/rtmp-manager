@@ -75,7 +75,7 @@ async fn preview_status(cx: &Cx) -> Result<impl View> {
     let message = format!("// {}", status.state.to_string().to_uppercase());
     let bitrate = super::metrics::format_bitrate(app.metrics.current_ingest_bps());
     Ok(view! {
-        <span data-preview-state=(status.state.to_string()) hidden="hidden"></span>
+        <span data-preview-state=(status.state.as_str()) hidden="hidden"></span>
         <div
             class="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 px-4 pt-3"
             aria-hidden="true"

@@ -11,6 +11,19 @@ pub enum StreamState {
     Live,
 }
 
+impl StreamState {
+    /// Returns the snake_case wire representation used in JSON and DOM attributes.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StreamState::Offline => "offline",
+            StreamState::Preparing => "preparing",
+            StreamState::PreviewReady => "preview_ready",
+            StreamState::PreviewFailed => "preview_failed",
+            StreamState::Live => "live",
+        }
+    }
+}
+
 impl Display for StreamState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -63,5 +76,21 @@ mod tests {
         assert!(!valid_preview_file_name("../config.sqlite3"));
         assert!(!valid_preview_file_name("segment_.ts"));
         assert!(!valid_preview_file_name("segment_1.m3u8"));
+    }
+
+    #[test]
+    fn stream_state_as_str_matches_serde_wire_format() {
+        for state in [
+            StreamState::Offline,
+            StreamState::Preparing,
+            StreamState::PreviewReady,
+            StreamState::PreviewFailed,
+            StreamState::Live,
+        ] {
+            assert_eq!(
+                serde_json::to_value(state).unwrap(),
+                serde_json::Value::String(state.as_str().to_string())
+            );
+        }
     }
 }

@@ -1712,4 +1712,95 @@ mod tests {
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);
     }
+
+    #[tokio::test]
+    async fn preview_page_emits_wire_state_and_serves_hls_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-preview-state-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let config_path = temp_dir.join("config.sqlite3");
+        let client = reqwest::Client::new();
+        let (config_handle, _config) = rtmp_core::config::ConfigHandle::open(&config_path)
+            .await
+            .unwrap();
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let app_handle = AppHandle::new(metrics, config_handle, client.clone(), 1935)
+            .await
+            .unwrap();
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle.clone())
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        let body = client
+            .get(format!("http://{local_addr}/preview"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            body.contains("data-preview-state=\"offline\""),
+            "preview page must emit snake_case wire state for stream-preview.js, got: {}",
+            body.lines()
+                .find(|line| line.contains("data-preview-state"))
+                .unwrap_or("<missing>")
+        );
+
+        // Verify HLS playlist (with cache-busting query param) and TS segment serving.
+        let playlist_path = app_handle.stream.preview_file("index.m3u8").unwrap();
+        let segment_path = app_handle.stream.preview_file("segment_000000.ts").unwrap();
+        tokio::fs::write(
+            &playlist_path,
+            b"#EXTM3U\n#EXTINF:2.0,\nsegment_000000.ts\n",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(&segment_path, b"fake-ts-payload")
+            .await
+            .unwrap();
+
+        let playlist_resp = client
+            .get(format!(
+                "http://{local_addr}/api/preview/index.m3u8?started=12345"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(playlist_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            playlist_resp.headers()["content-type"],
+            "application/vnd.apple.mpegurl"
+        );
+        assert_eq!(playlist_resp.headers()["cache-control"], "no-store");
+        assert!(playlist_resp.text().await.unwrap().contains("#EXTM3U"));
+
+        let segment_resp = client
+            .get(format!("http://{local_addr}/api/preview/segment_000000.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(segment_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(segment_resp.headers()["content-type"], "video/mp2t");
+        assert_eq!(
+            segment_resp.bytes().await.unwrap().as_ref(),
+            b"fake-ts-payload"
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
 }
