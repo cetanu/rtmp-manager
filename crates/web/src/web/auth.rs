@@ -63,6 +63,9 @@ fn has_overlay_access(cx: &Cx, app: &AppHandle) -> bool {
 #[layer("/")]
 async fn basic_auth(cx: &Cx, body: Body, next: Next<'_>) -> Result<Response> {
     let path = uri(cx).path();
+    if path == "/api/webhook" {
+        return observe_webhook_edge_cases(cx, body, next).await;
+    }
     if is_public_path(path) {
         return next.run(cx, body).await;
     }
@@ -122,6 +125,64 @@ async fn basic_auth(cx: &Cx, body: Body, next: Next<'_>) -> Result<Response> {
     }
 
     unauthorized_response(cx)
+}
+
+async fn observe_webhook_edge_cases(cx: &Cx, body: Body, next: Next<'_>) -> Result<Response> {
+    let req_method = method(cx).as_str().to_owned();
+    let header_list = super::collect_request_headers(cx);
+    let content_type = header_list
+        .iter()
+        .find(|(name, _)| name == "content-type")
+        .map(|(_, value)| value.as_str());
+    let platform = if header_list
+        .iter()
+        .any(|(name, _)| name == "kick-event-signature")
+    {
+        "kick"
+    } else if header_list
+        .iter()
+        .any(|(name, _)| name == "x-twitter-webhooks-signature")
+    {
+        "x"
+    } else {
+        "unknown"
+    };
+
+    let result = next.run(cx, body).await;
+
+    let is_too_large = match &result {
+        Ok(response) => response.status() == StatusCode::PAYLOAD_TOO_LARGE,
+        Err(error) => error
+            .downcast_ref::<topcoat::router::error::ContentTooLargeError>()
+            .is_some(),
+    };
+    if is_too_large {
+        let detail = "Webhook body exceeds 128 KiB";
+        let app: &AppHandle = context(cx);
+        app.metrics.add_webhooks_received(1);
+        app.metrics.add_webhooks_rejected(1);
+        tracing::warn!(
+            method = %req_method,
+            platform,
+            status = StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+            content_type = content_type.unwrap_or(""),
+            reason = detail,
+            "Webhook rejected"
+        );
+        app.webhook_audit
+            .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                method: &req_method,
+                platform,
+                outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
+                status_code: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+                detail: Some(detail),
+                content_type,
+                headers: &header_list,
+                body: b"",
+            });
+    }
+
+    result
 }
 
 fn unauthorized_response(cx: &Cx) -> Result<Response> {

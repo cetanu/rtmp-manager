@@ -801,12 +801,237 @@ async fn overlay_events(
 async fn receive_webhook(cx: &Cx, body: Bytes) -> Result<Response> {
     let app: &AppHandle = context(cx);
     app.metrics.add_webhooks_received(1);
-    if body.len() > MAX_WEBHOOK_SIZE {
+    let header_list = collect_request_headers(cx);
+    let content_type = header_list
+        .iter()
+        .find(|(name, _)| name == "content-type")
+        .map(|(_, value)| value.as_str());
+    let body_bytes = body.len();
+
+    if body_bytes > MAX_WEBHOOK_SIZE {
         app.metrics.add_webhooks_rejected(1);
-        return Err(bad_request("Webhook body exceeds 128 KiB").into());
+        let detail = "Webhook body exceeds 128 KiB";
+        tracing::warn!(
+            method = "POST",
+            platform = "unknown",
+            status = 400,
+            content_type = content_type.unwrap_or(""),
+            body_bytes,
+            reason = detail,
+            "Webhook rejected"
+        );
+        app.webhook_audit
+            .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                method: "POST",
+                platform: "unknown",
+                outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
+                status_code: 400,
+                detail: Some(detail),
+                content_type,
+                headers: &header_list,
+                body: &body,
+            });
+        return Err(bad_request(detail).into());
     }
 
-    let headers = headers(cx)
+    let event = rtmp_core::chat::util::WebhookEvent {
+        headers: header_list.iter().cloned().collect(),
+        body: body.to_vec(),
+    };
+    let platform = Platform::from_event(&event);
+    let settings = app.config.get().chat.clone();
+    let Some(platform) = platform else {
+        app.metrics.add_webhooks_rejected(1);
+        let detail = "Webhook signature is missing";
+        tracing::warn!(
+            method = "POST",
+            platform = "unknown",
+            status = 400,
+            content_type = content_type.unwrap_or(""),
+            body_bytes,
+            reason = detail,
+            "Rejected webhook without a recognized platform signature"
+        );
+        app.webhook_audit
+            .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                method: "POST",
+                platform: "unknown",
+                outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
+                status_code: 400,
+                detail: Some(detail),
+                content_type,
+                headers: &header_list,
+                body: &event.body,
+            });
+        return Err(bad_request(detail).into());
+    };
+    let message = match platform {
+        Platform::Kick => match rtmp_core::chat::kick::process_event(&settings, &event) {
+            Ok(message) => message,
+            Err(error) => {
+                let reason = format!("{error:#}");
+                app.metrics.add_webhooks_rejected(1);
+                tracing::warn!(
+                    method = "POST",
+                    platform = platform.as_str(),
+                    status = 400,
+                    content_type = content_type.unwrap_or(""),
+                    body_bytes,
+                    reason = %reason,
+                    "Rejected Kick webhook"
+                );
+                app.webhook_audit
+                    .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                        method: "POST",
+                        platform: platform.as_str(),
+                        outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
+                        status_code: 400,
+                        detail: Some(&reason),
+                        content_type,
+                        headers: &header_list,
+                        body: &event.body,
+                    });
+                return Err(bad_request("Rejected Kick webhook").into());
+            }
+        },
+        Platform::X => match rtmp_core::chat::x::process_event(&settings, &event) {
+            Ok(message) => message,
+            Err(error) => {
+                let reason = format!("{error:#}");
+                app.metrics.add_webhooks_rejected(1);
+                tracing::warn!(
+                    method = "POST",
+                    platform = platform.as_str(),
+                    status = 400,
+                    content_type = content_type.unwrap_or(""),
+                    body_bytes,
+                    reason = %reason,
+                    "Rejected X webhook"
+                );
+                app.webhook_audit
+                    .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                        method: "POST",
+                        platform: platform.as_str(),
+                        outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
+                        status_code: 400,
+                        detail: Some(&reason),
+                        content_type,
+                        headers: &header_list,
+                        body: &event.body,
+                    });
+                return Err(bad_request("Rejected X webhook").into());
+            }
+        },
+    };
+    let detail = if let Some(message) = message {
+        match app.chat.enqueue(message).await {
+            Ok(rtmp_core::chat::EnqueueOutcome::Accepted) => "Chat message queued",
+            Ok(rtmp_core::chat::EnqueueOutcome::Dropped) => "Chat message dropped (inbox full)",
+            Ok(rtmp_core::chat::EnqueueOutcome::Duplicate) => {
+                let detail = "Duplicate event";
+                tracing::info!(
+                    method = "POST",
+                    platform = platform.as_str(),
+                    status = 200,
+                    content_type = content_type.unwrap_or(""),
+                    body_bytes,
+                    reason = detail,
+                    "Ignored duplicate webhook event"
+                );
+                app.webhook_audit
+                    .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                        method: "POST",
+                        platform: platform.as_str(),
+                        outcome: rtmp_core::webhook_audit::WebhookOutcome::Duplicate,
+                        status_code: 200,
+                        detail: Some(detail),
+                        content_type,
+                        headers: &header_list,
+                        body: &event.body,
+                    });
+                return topcoat::router::StatusCode::OK.into_response(cx);
+            }
+            Err(error) => {
+                let reason = format!("Failed to enqueue chat message: {error:#}");
+                tracing::error!(
+                    method = "POST",
+                    platform = platform.as_str(),
+                    status = 500,
+                    content_type = content_type.unwrap_or(""),
+                    body_bytes,
+                    reason = %reason,
+                    "Webhook processing failed"
+                );
+                app.webhook_audit
+                    .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                        method: "POST",
+                        platform: platform.as_str(),
+                        outcome: rtmp_core::webhook_audit::WebhookOutcome::Error,
+                        status_code: 500,
+                        detail: Some(&reason),
+                        content_type,
+                        headers: &header_list,
+                        body: &event.body,
+                    });
+                return Err(internal_server_error(topcoat::Error::from_anyhow(error)).into());
+            }
+        }
+    } else {
+        "Non-chat event"
+    };
+
+    let webhook =
+        rtmp_core::chat::automations::IncomingWebhook::from_event(platform.as_str(), &event);
+    if let Err(error) = app.chat.process_webhook(webhook).await {
+        let reason = format!("Automation processing failed: {error:#}");
+        tracing::error!(
+            method = "POST",
+            platform = platform.as_str(),
+            status = 500,
+            content_type = content_type.unwrap_or(""),
+            body_bytes,
+            reason = %reason,
+            "Webhook automation failed"
+        );
+        app.webhook_audit
+            .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                method: "POST",
+                platform: platform.as_str(),
+                outcome: rtmp_core::webhook_audit::WebhookOutcome::Error,
+                status_code: 500,
+                detail: Some(&reason),
+                content_type,
+                headers: &header_list,
+                body: &event.body,
+            });
+        return Err(internal_server_error(topcoat::Error::from_anyhow(error)).into());
+    }
+
+    app.webhook_audit
+        .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+            method: "POST",
+            platform: platform.as_str(),
+            outcome: rtmp_core::webhook_audit::WebhookOutcome::Accepted,
+            status_code: 200,
+            detail: Some(detail),
+            content_type,
+            headers: &header_list,
+            body: &event.body,
+        });
+    tracing::info!(
+        method = "POST",
+        platform = platform.as_str(),
+        status = 200,
+        content_type = content_type.unwrap_or(""),
+        body_bytes,
+        detail,
+        "Webhook accepted"
+    );
+    topcoat::router::StatusCode::OK.into_response(cx)
+}
+
+pub(crate) fn collect_request_headers(cx: &Cx) -> Vec<(String, String)> {
+    headers(cx)
         .iter()
         .filter_map(|(name, value)| {
             value
@@ -814,71 +1039,7 @@ async fn receive_webhook(cx: &Cx, body: Bytes) -> Result<Response> {
                 .ok()
                 .map(|value| (name.as_str().to_ascii_lowercase(), value.to_owned()))
         })
-        .collect();
-    let body_bytes = body.len();
-    let event = rtmp_core::chat::util::WebhookEvent {
-        headers,
-        body: body.to_vec(),
-    };
-    let platform = Platform::from_event(&event);
-    let settings = app.config.get().chat.clone();
-    let Some(platform) = platform else {
-        app.metrics.add_webhooks_rejected(1);
-        tracing::warn!("Rejected webhook without a recognized platform signature");
-        return Err(bad_request("Webhook signature is missing").into());
-    };
-    let message = match platform {
-        Platform::Kick => match rtmp_core::chat::kick::process_event(&settings, &event) {
-            Ok(message) => message,
-            Err(error) => {
-                app.metrics.add_webhooks_rejected(1);
-                tracing::warn!("Rejected Kick webhook: {error:#}");
-                return Err(bad_request("Rejected Kick webhook").into());
-            }
-        },
-        Platform::X => match rtmp_core::chat::x::process_event(&settings, &event) {
-            Ok(message) => message,
-            Err(error) => {
-                app.metrics.add_webhooks_rejected(1);
-                tracing::warn!("Rejected X webhook: {error:#}");
-                return Err(bad_request("Rejected X webhook").into());
-            }
-        },
-    };
-    let should_record_and_automate = if let Some(message) = message {
-        let outcome = app
-            .chat
-            .enqueue(message)
-            .await
-            .map_err(topcoat::Error::from_anyhow)
-            .map_err(internal_server_error)?;
-        match outcome {
-            rtmp_core::chat::EnqueueOutcome::Accepted
-            | rtmp_core::chat::EnqueueOutcome::Dropped => true,
-            rtmp_core::chat::EnqueueOutcome::Duplicate => {
-                tracing::info!(
-                    platform = platform.as_str(),
-                    "Ignored duplicate webhook event"
-                );
-                false
-            }
-        }
-    } else {
-        true
-    };
-    if should_record_and_automate {
-        app.webhook_audit
-            .record(platform.as_str(), event.header("content-type"), &event.body);
-        let webhook =
-            rtmp_core::chat::automations::IncomingWebhook::from_event(platform.as_str(), &event);
-        app.chat
-            .process_webhook(webhook)
-            .await
-            .map_err(topcoat::Error::from_anyhow)
-            .map_err(internal_server_error)?;
-    }
-    tracing::info!(platform = platform.as_str(), body_bytes, "Webhook accepted");
-    topcoat::router::StatusCode::OK.into_response(cx)
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -918,23 +1079,167 @@ struct WebhookCrcResponse {
 
 #[route(GET "/api/webhook", with(topcoat::router::BodyLimit::max(MAX_WEBHOOK_SIZE)))]
 async fn verify_webhook_crc(cx: &Cx) -> Result<Response> {
-    let query: WebhookCrcQuery =
-        parse_query_params(cx).map_err(|_| bad_request("Missing crc_token"))?;
-    if query.crc_token.is_empty() {
-        return Err(bad_request("Missing crc_token").into());
-    }
     let app: &AppHandle = context(cx);
+    let header_list = collect_request_headers(cx);
+    let content_type = header_list
+        .iter()
+        .find(|(name, _)| name == "content-type")
+        .map(|(_, value)| value.as_str());
+
+    let query: WebhookCrcQuery = match parse_query_params::<WebhookCrcQuery>(cx) {
+        Ok(query) if !query.crc_token.is_empty() => query,
+        _ => {
+            let detail = "Missing crc_token";
+            tracing::warn!(
+                method = "GET",
+                platform = "x",
+                status = 400,
+                reason = detail,
+                "Webhook CRC request rejected"
+            );
+            app.webhook_audit
+                .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                    method: "GET",
+                    platform: "x",
+                    outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
+                    status_code: 400,
+                    detail: Some(detail),
+                    content_type,
+                    headers: &header_list,
+                    body: b"",
+                });
+            return Err(bad_request(detail).into());
+        }
+    };
     let config = app.config.get();
-    let secret = config
+    let Some(secret) = config
         .chat
         .x_api_secret
         .as_deref()
         .filter(|secret| !secret.is_empty())
-        .ok_or_else(|| bad_request("X API secret key is not configured"))?;
-    let response_token = rtmp_core::chat::x::response_token(&query.crc_token, secret)
-        .map_err(topcoat::Error::from_anyhow)
-        .map_err(internal_server_error)?;
+    else {
+        let detail = "X API secret key is not configured";
+        tracing::warn!(
+            method = "GET",
+            platform = "x",
+            status = 400,
+            reason = detail,
+            "Webhook CRC request rejected"
+        );
+        app.webhook_audit
+            .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                method: "GET",
+                platform: "x",
+                outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
+                status_code: 400,
+                detail: Some(detail),
+                content_type,
+                headers: &header_list,
+                body: b"",
+            });
+        return Err(bad_request(detail).into());
+    };
+    let response_token = match rtmp_core::chat::x::response_token(&query.crc_token, secret) {
+        Ok(token) => token,
+        Err(error) => {
+            let reason = format!("Failed to compute CRC response: {error:#}");
+            tracing::error!(
+                method = "GET",
+                platform = "x",
+                status = 500,
+                reason = %reason,
+                "Webhook CRC request failed"
+            );
+            app.webhook_audit
+                .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                    method: "GET",
+                    platform: "x",
+                    outcome: rtmp_core::webhook_audit::WebhookOutcome::Error,
+                    status_code: 500,
+                    detail: Some(&reason),
+                    content_type,
+                    headers: &header_list,
+                    body: b"",
+                });
+            return Err(internal_server_error(topcoat::Error::from_anyhow(error)).into());
+        }
+    };
+    let detail = "CRC challenge verified";
+    tracing::info!(
+        method = "GET",
+        platform = "x",
+        status = 200,
+        detail,
+        "Webhook CRC challenge verified"
+    );
+    app.webhook_audit
+        .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+            method: "GET",
+            platform: "x",
+            outcome: rtmp_core::webhook_audit::WebhookOutcome::Accepted,
+            status_code: 200,
+            detail: Some(detail),
+            content_type,
+            headers: &header_list,
+            body: b"",
+        });
     Json(WebhookCrcResponse { response_token }).into_response(cx)
+}
+
+async fn reject_webhook_method(cx: &Cx) -> Result<Response> {
+    let app: &AppHandle = context(cx);
+    let req_method = topcoat::router::request::method(cx).as_str().to_owned();
+    let header_list = collect_request_headers(cx);
+    let content_type = header_list
+        .iter()
+        .find(|(name, _)| name == "content-type")
+        .map(|(_, value)| value.as_str());
+    let detail = "Unsupported HTTP method";
+    tracing::warn!(
+        method = %req_method,
+        platform = "unknown",
+        status = 405,
+        content_type = content_type.unwrap_or(""),
+        reason = detail,
+        "Webhook request rejected"
+    );
+    app.webhook_audit
+        .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+            method: &req_method,
+            platform: "unknown",
+            outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
+            status_code: topcoat::router::StatusCode::METHOD_NOT_ALLOWED.as_u16(),
+            detail: Some(detail),
+            content_type,
+            headers: &header_list,
+            body: b"",
+        });
+    (
+        topcoat::router::StatusCode::METHOD_NOT_ALLOWED,
+        [(topcoat::router::header::ALLOW, "GET, POST")],
+        detail,
+    )
+        .into_response(cx)
+}
+
+#[route(PUT "/api/webhook")]
+async fn webhook_put(cx: &Cx) -> Result<Response> {
+    reject_webhook_method(cx).await
+}
+
+#[route(PATCH "/api/webhook")]
+async fn webhook_patch(cx: &Cx) -> Result<Response> {
+    reject_webhook_method(cx).await
+}
+
+#[route(DELETE "/api/webhook")]
+async fn webhook_delete(cx: &Cx) -> Result<Response> {
+    reject_webhook_method(cx).await
+}
+
+#[route(OPTIONS "/api/webhook")]
+async fn webhook_options(cx: &Cx) -> Result<Response> {
+    reject_webhook_method(cx).await
 }
 
 #[cfg(test)]
@@ -1799,6 +2104,241 @@ mod tests {
             segment_resp.bytes().await.unwrap().as_ref(),
             b"fake-ts-payload"
         );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn webhook_audit_records_all_hits_including_failures_and_edge_cases() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-webhook-audit-test-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let config_path = temp_dir.join("config.sqlite3");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let (config_handle, _config) = rtmp_core::config::ConfigHandle::open(&config_path)
+            .await
+            .unwrap();
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let app_handle = AppHandle::new(metrics, config_handle, client.clone(), 1935)
+            .await
+            .unwrap();
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle.clone())
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        let webhook_url = format!("http://{local_addr}/api/webhook");
+
+        // 1. Unsigned POST (random probe) is rejected and still recorded with payload & headers.
+        let unsigned_resp = client
+            .post(&webhook_url)
+            .header("Content-Type", "text/plain")
+            .header("Authorization", "Bearer top-secret")
+            .header("X-Probe", "hello")
+            .body("hello server")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unsigned_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let latest = app_handle.webhook_audit.snapshot().remove(0);
+        assert_eq!(latest.method, "POST");
+        assert_eq!(latest.platform, "unknown");
+        assert_eq!(
+            latest.outcome,
+            rtmp_core::webhook_audit::WebhookOutcome::Rejected
+        );
+        assert_eq!(latest.status_code, 400);
+        assert_eq!(
+            latest.detail.as_deref(),
+            Some("Webhook signature is missing")
+        );
+        assert_eq!(latest.payload, "hello server");
+        assert!(
+            latest
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == "[redacted]")
+        );
+        assert!(
+            latest
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-probe" && v == "hello")
+        );
+
+        // 2. Signed X POST while X webhooks are disabled is rejected and recorded with reason.
+        let disabled_resp = client
+            .post(&webhook_url)
+            .header("Content-Type", "application/json")
+            .header("x-twitter-webhooks-signature", "sha256=invalid")
+            .body(r#"{"ping":true}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let latest = app_handle.webhook_audit.snapshot().remove(0);
+        assert_eq!(latest.platform, "x");
+        assert_eq!(
+            latest.outcome,
+            rtmp_core::webhook_audit::WebhookOutcome::Rejected
+        );
+        assert_eq!(latest.status_code, 400);
+        assert!(
+            latest
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("disabled")
+        );
+        assert_eq!(latest.payload, r#"{"ping":true}"#);
+
+        // 3. GET without crc_token is rejected and recorded.
+        let bad_crc_resp = client.get(&webhook_url).send().await.unwrap();
+        assert_eq!(bad_crc_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        let latest = app_handle.webhook_audit.snapshot().remove(0);
+        assert_eq!(latest.method, "GET");
+        assert_eq!(latest.platform, "x");
+        assert_eq!(
+            latest.outcome,
+            rtmp_core::webhook_audit::WebhookOutcome::Rejected
+        );
+        assert_eq!(latest.status_code, 400);
+        assert_eq!(latest.detail.as_deref(), Some("Missing crc_token"));
+
+        // Enable X webhooks and configure secret.
+        let mut x_config = app_handle.config.get().as_ref().clone();
+        x_config.chat.x_webhook_enabled = true;
+        x_config.chat.x_api_secret = Some("audit-secret".into());
+        app_handle
+            .config
+            .import(&serde_json::to_vec(&x_config).unwrap())
+            .await
+            .unwrap();
+
+        // 4. Valid GET CRC challenge is accepted and recorded.
+        let ok_crc_resp = client
+            .get(format!("{webhook_url}?crc_token=challenge-123"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_crc_resp.status(), reqwest::StatusCode::OK);
+        let latest = app_handle.webhook_audit.snapshot().remove(0);
+        assert_eq!(latest.method, "GET");
+        assert_eq!(latest.platform, "x");
+        assert_eq!(
+            latest.outcome,
+            rtmp_core::webhook_audit::WebhookOutcome::Accepted
+        );
+        assert_eq!(latest.status_code, 200);
+        assert_eq!(latest.detail.as_deref(), Some("CRC challenge verified"));
+
+        // 5. Valid X chat event is accepted and recorded, and duplicate delivery is also recorded.
+        let chat_body = r#"{"data":{"event_uuid":"evt-chat-1","event_type":"broadcast.chat","payload":{"message_id":"msg-1","message":"hello audit","author":{"data":{"id":"u1","username":"Tester"}}}}}"#;
+        let chat_sig = rtmp_core::chat::x::response_token(chat_body, "audit-secret").unwrap();
+        let first_chat = client
+            .post(&webhook_url)
+            .header("Content-Type", "application/json")
+            .header("x-twitter-webhooks-signature", &chat_sig)
+            .body(chat_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first_chat.status(), reqwest::StatusCode::OK);
+        let latest = app_handle.webhook_audit.snapshot().remove(0);
+        assert_eq!(
+            latest.outcome,
+            rtmp_core::webhook_audit::WebhookOutcome::Accepted
+        );
+        assert_eq!(latest.detail.as_deref(), Some("Chat message queued"));
+
+        let dup_chat = client
+            .post(&webhook_url)
+            .header("Content-Type", "application/json")
+            .header("x-twitter-webhooks-signature", &chat_sig)
+            .body(chat_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_chat.status(), reqwest::StatusCode::OK);
+        let latest = app_handle.webhook_audit.snapshot().remove(0);
+        assert_eq!(
+            latest.outcome,
+            rtmp_core::webhook_audit::WebhookOutcome::Duplicate
+        );
+        assert_eq!(latest.status_code, 200);
+        assert_eq!(latest.detail.as_deref(), Some("Duplicate event"));
+
+        // 6. Unsupported HTTP method (PUT) is still recorded.
+        let put_resp = client
+            .put(&webhook_url)
+            .body("ignored")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        let latest = app_handle.webhook_audit.snapshot().remove(0);
+        assert_eq!(latest.method, "PUT");
+        assert_eq!(
+            latest.outcome,
+            rtmp_core::webhook_audit::WebhookOutcome::Rejected
+        );
+        assert_eq!(latest.status_code, 405);
+
+        // 7. Oversized POST (> 128 KiB) rejected by BodyLimit is still recorded.
+        let oversized = vec![b'a'; MAX_WEBHOOK_SIZE + 1];
+        let oversized_resp = client
+            .post(&webhook_url)
+            .header("Content-Type", "application/octet-stream")
+            .body(oversized)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            oversized_resp.status(),
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let latest = app_handle.webhook_audit.snapshot().remove(0);
+        assert_eq!(latest.method, "POST");
+        assert_eq!(
+            latest.outcome,
+            rtmp_core::webhook_audit::WebhookOutcome::Rejected
+        );
+        assert_eq!(latest.status_code, 413);
+        assert_eq!(
+            latest.detail.as_deref(),
+            Some("Webhook body exceeds 128 KiB")
+        );
+
+        // 8. Comms page renders the audit entries with status badges and details.
+        let comms_html = client
+            .get(format!("http://{local_addr}/comms"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(comms_html.contains("400 Rejected"));
+        assert!(comms_html.contains("200 Duplicate"));
+        assert!(comms_html.contains("200 Accepted"));
+        assert!(comms_html.contains("Webhook signature is missing"));
+        assert!(comms_html.contains("CRC challenge verified"));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);
