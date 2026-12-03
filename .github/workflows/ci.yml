@@ -158,7 +158,7 @@ jobs:
         env:
           RELEASES: ${{ steps.release-plz.outputs.releases }}
         run: |
-          tag="$(jq -r '.[0].tag // empty' <<< "$RELEASES")"
+          tag="$(jq -r 'map(select(.package_name == "rtmp-proxy"))[0].tag // empty' <<< "$RELEASES")"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   release-pr:

@@ -7,10 +7,12 @@ git_release_draft = true
 
 # This application is distributed through GitHub releases, not crates.io.
 publish = false
+semver_check = false
 
 # Determine unpublished versions from Git tags matching v*
 git_only = true
 git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
 
 [[package]]
 name = "rtmp-proxy"
@@ -19,10 +21,15 @@ changelog_include = ["rtmp-core", "rtmp-web"]
 
 [[package]]
 name = "rtmp-core"
-release = false
+# Keep release enabled so release-plz tracks diffs in this workspace crate
+# and propagates them to rtmp-proxy's version and changelog, without creating
+# duplicate git tags, GitHub releases, or per-crate changelogs.
+git_tag_enable = false
+git_release_enable = false
 changelog_update = false
 
 [[package]]
 name = "rtmp-web"
-release = false
+git_tag_enable = false
+git_release_enable = false
 changelog_update = false
