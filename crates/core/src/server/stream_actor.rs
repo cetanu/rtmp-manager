@@ -400,17 +400,20 @@ fn spawn_preview_process(listen_port: u16, stream_key: &str, preview_dir: &Path)
         .spawn()
         .context("Failed to start HLS preview FFmpeg")?;
 
+    tracing::info!("HLS preview FFmpeg process started");
+
     if let Some(stderr) = preview_process.stderr.take() {
-        let stream_key = stream_key.to_owned();
+        let secrets = [source_url, stream_key.to_owned()];
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             loop {
                 match lines.next_line().await {
                     Ok(Some(line)) => {
-                        tracing::warn!(
-                            message = %redact_secrets(&line, std::slice::from_ref(&stream_key)),
-                            "HLS preview FFmpeg"
-                        );
+                        let detail = redact_secrets(&line, &secrets);
+                        let trimmed = detail.trim();
+                        if !trimmed.is_empty() {
+                            tracing::warn!(detail = %trimmed, "HLS preview FFmpeg diagnostic");
+                        }
                     }
                     Ok(None) => break,
                     Err(error) => {

@@ -81,7 +81,7 @@ fn install_systemd(work_dir: &Path, config_path: &Path) -> Result<()> {
 async fn main() -> Result<()> {
     let (_, log_layer) = rtmp_core::log_buffer::init();
     let mut log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "rtmp_proxy=info,rtmp_rs=off".into());
+        .unwrap_or_else(|_| "rtmp_proxy=info,rtmp_core=info,rtmp_web=info,rtmp_rs=off".into());
     if let Ok(directive) = "rtmp_rs=off".parse() {
         log_filter = log_filter.add_directive(directive);
     }

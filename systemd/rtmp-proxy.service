@@ -12,7 +12,7 @@ ExecStart={EXEC_START} --config {CONFIG_PATH}
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
-Environment=RUST_LOG=rtmp_proxy=info,rtmp_rs=info
+Environment=RUST_LOG=rtmp_proxy=info,rtmp_core=info,rtmp_web=info,rtmp_rs=off
 EnvironmentFile=-/etc/rtmp-proxy.env
 
 [Install]

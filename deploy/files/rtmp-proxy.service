@@ -11,7 +11,7 @@ ExecStart=/opt/apps/rtmp-proxy/current/rtmp-proxy --config /opt/apps/rtmp-proxy/
 Restart=always
 RestartSec=5s
 LimitNOFILE=65536
-Environment=RUST_LOG=rtmp_proxy=info,rtmp_rs=info
+Environment=RUST_LOG=rtmp_proxy=info,rtmp_core=info,rtmp_web=info,rtmp_rs=off
 Environment=PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin
 
 [Install]
