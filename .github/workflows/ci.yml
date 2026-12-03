@@ -66,8 +66,8 @@ jobs:
       - run: topcoat fmt --check --rustfmt src crates tests
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-  test:
-    name: Test release (${{ matrix.arch }})
+  build-release:
+    name: Build release (${{ matrix.arch }})
     needs: [commitlint, audit, check]
     strategy:
       matrix:
@@ -76,6 +76,54 @@ jobs:
             runner: ubuntu-22.04
           - arch: aarch64
             runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Topcoat CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: topcoat-cli@0.12.1
+      - name: Build release binary and assets
+        run: topcoat asset bundle --release --bin rtmp-proxy
+      - name: Build migration binary
+        run: cargo build --release --locked --bin migrate
+      - name: Preserve release build
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-build-${{ matrix.arch }}
+          path: |
+            target/release/rtmp-proxy
+            target/release/migrate
+            target/release/assets/
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    name: Test release (${{ matrix.arch }})
+    needs: [commitlint, audit, check, build-release]
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            suite: workspace
+          - arch: x86_64
+            runner: ubuntu-22.04
+            suite: browser
+          - arch: x86_64
+            runner: ubuntu-22.04
+            suite: rtmp
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            suite: workspace
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            suite: rtmp
     runs-on: ${{ matrix.runner }}
     services:
       rtmp:
@@ -89,37 +137,56 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Download release build
+        uses: actions/download-artifact@v4
+        with:
+          name: release-build-${{ matrix.arch }}
+          path: target/release
       - name: Install Topcoat CLI
+        if: matrix.suite == 'workspace'
         uses: taiki-e/install-action@v2
         with:
           tool: topcoat-cli@0.12.1
       - name: Install FFmpeg
+        if: matrix.suite == 'rtmp'
         run: sudo apt-get update && sudo apt-get install --yes ffmpeg
-      - name: Build release binary and assets
-        run: topcoat asset bundle --release --bin rtmp-proxy
-      - run: cargo test --workspace --release --all-targets --all-features --locked
       - uses: actions/setup-python@v6
-        if: matrix.arch == 'x86_64'
+        if: matrix.suite == 'browser'
         with:
           python-version: '3.13'
       - name: Install browser test dependencies
-        if: matrix.arch == 'x86_64'
+        if: matrix.suite == 'browser'
         run: |
           python -m pip install -r tests/browser/requirements.txt
           python -m playwright install --with-deps chromium
       - name: Check chat viewport layout
-        if: matrix.arch == 'x86_64'
+        if: matrix.suite == 'browser'
         run: |
-          cargo build --release --locked --bin migrate
           python tests/browser/chat_layout.py --profile release
+      - name: Test workspace
+        if: matrix.suite == 'workspace'
+        run: cargo test --workspace --all-targets --all-features --locked
       - name: Test FFmpeg publishing to RTMP
-        run: cargo test --release --locked server::relay::tests::direct_test_publishes_to_local_rtmp_server -- --ignored --exact
+        if: matrix.suite == 'rtmp'
+        run: cargo test --locked server::relay::tests::direct_test_publishes_to_local_rtmp_server -- --ignored --exact
+
+  package-release:
+    name: Package release (${{ matrix.arch }})
+    needs: [build-release, test]
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+          - arch: aarch64
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-build-${{ matrix.arch }}
+          path: release
       - name: Package tested release
         run: |
-          mkdir release
-          cp target/release/rtmp-proxy release/rtmp-proxy
-          cp -R target/release/assets release/assets
-          tar -C release -czf "rtmp-proxy-${{ matrix.arch }}.tar.gz" .
+          tar -C release -czf "rtmp-proxy-${{ matrix.arch }}.tar.gz" rtmp-proxy assets
           sha256sum "rtmp-proxy-${{ matrix.arch }}.tar.gz" > "rtmp-proxy-${{ matrix.arch }}.tar.gz.sha256"
       - name: Preserve tested release
         uses: actions/upload-artifact@v4
@@ -186,8 +253,8 @@ jobs:
 
   upload-binary:
     name: Upload tested Linux binaries
-    needs: [release, test]
-    if: always() && needs.test.result == 'success' && (needs.release.outputs.tag != '' || github.event.inputs.release_tag != '')
+    needs: [release, test, package-release]
+    if: always() && needs.test.result == 'success' && needs.package-release.result == 'success' && (needs.release.outputs.tag != '' || github.event.inputs.release_tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
