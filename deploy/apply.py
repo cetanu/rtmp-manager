@@ -5,15 +5,18 @@ from deployment import config, release, run, service, unit
 HERE = Path(__file__).resolve().parent
 app = config(HERE)['rtmp_proxy']
 ffmpeg = app['ffmpeg']
-ffmpeg_changed = release(ffmpeg['source_url'], ffmpeg['source_hash'], '/opt/ffmpeg', ffmpeg['archive_dir'] + '/bin/ffmpeg')
-for binary in ['ffmpeg', 'ffprobe']:
-    target = Path('/usr/local/bin') / binary
-    source = Path('/opt/ffmpeg/current') / ffmpeg['archive_dir'] / 'bin' / binary
-    if not target.is_symlink() or target.readlink() != source:
-        next_link = target.with_name('.' + binary + '.next')
-        next_link.unlink(missing_ok=True)
-        next_link.symlink_to(source)
-        next_link.replace(target)
+ffmpeg_changed = False
+if run('sh', '-c', 'command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null', check=False).returncode != 0:
+    run('install', '-d', '-m', '0755', '/usr/local/bin')
+    run('curl', '--fail', '--silent', '--show-error', '--location', ffmpeg['source_url'], '-o', '/tmp/ffmpeg.tar.xz')
+    run('tar', '-xJf', '/tmp/ffmpeg.tar.xz', '-C', '/tmp', '--wildcards', '*/ffmpeg', '*/ffprobe')
+    for binary in ['ffmpeg', 'ffprobe']:
+        source = next(Path('/tmp').glob('ffmpeg-*-static/' + binary))
+        target = Path('/usr/local/bin') / binary
+        source.replace(target)
+        target.chmod(0o755)
+    Path('/tmp/ffmpeg.tar.xz').unlink(missing_ok=True)
+    ffmpeg_changed = True
 shared = Path('/opt/apps/rtmp-proxy/shared')
 shared.mkdir(parents=True, exist_ok=True)
 shared.chmod(0o700)
