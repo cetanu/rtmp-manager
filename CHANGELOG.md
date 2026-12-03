@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.10](https://github.com/cetanu/rtmp-manager/compare/v0.12.9...v0.12.10) - 2026-12-03
+
+### Fixed
+
+- crash when finding ffmpeg binary
+
 ## [0.12.9](https://github.com/cetanu/rtmp-manager/compare/v0.12.8...v0.12.9) - 2026-12-03
 
 ### Fixed
