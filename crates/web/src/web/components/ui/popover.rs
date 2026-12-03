@@ -78,7 +78,7 @@ pub async fn popover_trigger(
 
 /// The panel's size, colors, border, spacing, and shadow.
 const PANEL: StaticClass = class!(
-    "w-72 rounded-lg border border-border bg-popover p-4 text-popover-foreground",
+    "w-72 rounded-sm border border-border bg-panel p-4 text-foreground",
     "shadow-sm outline-none",
 );
 
