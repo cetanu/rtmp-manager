@@ -852,7 +852,7 @@ async fn receive_webhook(cx: &Cx, body: Bytes) -> Result<Response> {
         return Err(bad_request(detail).into());
     };
     let message = match platform {
-        Platform::Kick => match rtmp_core::chat::kick::process_event(&settings, &event) {
+        Platform::Kick => match rtmp_core::chat::kick::process_event(&app.http_client, &settings, &event).await {
             Ok(message) => message,
             Err(error) => {
                 let reason = format!("{error:#}");

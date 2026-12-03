@@ -58,6 +58,10 @@ impl AppHandle {
         if kick_settings.kick_webhook_enabled {
             let http_client = handle.http_client.clone();
             tokio::spawn(async move {
+                if let Err(error) = crate::chat::kick::refresh_public_key(&http_client).await {
+                    tracing::warn!("Failed to fetch Kick webhook public key: {error:#}");
+                    return;
+                }
                 match crate::chat::kick::set_chat_subscription(&http_client, &kick_settings, true)
                     .await
                 {
@@ -110,6 +114,9 @@ impl AppHandle {
             return Ok(());
         }
         crate::chat::kick::set_chat_subscription(&self.http_client, &current.chat, enabled).await?;
+        if enabled {
+            crate::chat::kick::refresh_public_key(&self.http_client).await?;
+        }
         let (_, changed, _) = self.config.set_kick_webhook(enabled).await?;
         if changed {
             tracing::info!(enabled, "Kick webhook ingestion changed");

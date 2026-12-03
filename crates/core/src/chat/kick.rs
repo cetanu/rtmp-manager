@@ -8,10 +8,10 @@ use reqwest::{Client, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt::Display;
-use std::sync::LazyLock;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
 
-const KICK_PUBLIC_KEY: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq/+l1WnlRrGSolDMA+A86rAhMbQGmQ2SapVcGM3zq8ANXjnhDWocMqfWcTd95btDydITa10kDvHzw9WQOqp2MZI7ZyrfzJuz5nhTPCiJwTwnEtWft7nV14BYRDHvlfqPUaZ+1KR4OCaO/wWIk/rQL/TjY0M70gse8rlBkbo2a8rKhu69RQTRsoaf4DVhDPEeSeI5jVrRDGAMGL3cGuyY6CLKGdjVEM78g3JfYOvDU/RvfqD7L89TZ3iN94jrmWdGz34JNlEI5hqK8dd7C5EFBEbZ5jgB8s8ReQV8H+MkuffjdAj3ajDDX3DOJMIut1lBrUVD1AaSrGCKHooWoL2etwIDAQAB";
 
 #[derive(Debug, Deserialize)]
 struct KickChatEvent {
@@ -79,9 +79,12 @@ struct CreatedSubscription {
 const KICK_TOKEN_URL: &str = "https://id.kick.com/oauth/token";
 const KICK_CHANNELS_URL: &str = "https://api.kick.com/public/v1/channels";
 const KICK_SUBSCRIPTIONS_URL: &str = "https://api.kick.com/public/v1/events/subscriptions";
+const KICK_PUBLIC_KEY_URL: &str = "https://api.kick.com/public/v1/public-key";
+const KICK_PUBLIC_KEY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const KICK_TIMESTAMP_TOLERANCE: TimeDuration = TimeDuration::seconds(5 * 60);
 
-pub fn verify_webhook(
+pub async fn verify_webhook(
+    http_client: &Client,
     message_id: &str,
     timestamp: &str,
     body: &[u8],
@@ -90,26 +93,40 @@ pub fn verify_webhook(
     let signature = STANDARD
         .decode(signature)
         .context("Kick signature is not valid base64")?;
-    let public_key = kick_public_key()?;
+    let public_key = kick_public_key(http_client).await?;
     let payload = [message_id.as_bytes(), timestamp.as_bytes(), body].join(&b'.');
     public_key
         .verify_sig(&payload, &signature)
         .map_err(|_| anyhow::anyhow!("Kick webhook signature verification failed"))
 }
 
-fn kick_public_key() -> Result<&'static ParsedPublicKey> {
-    static PUBLIC_KEY: LazyLock<Result<ParsedPublicKey, String>> = LazyLock::new(|| {
-        let public_key = STANDARD
-            .decode(KICK_PUBLIC_KEY)
-            .map_err(|error| format!("Kick public key is invalid base64: {error}"))?;
-        ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key)
-            .map_err(|error| format!("Kick public key is invalid: {error}"))
-    });
+static PUBLIC_KEY: OnceLock<tokio::sync::RwLock<Option<(Instant, ParsedPublicKey)>>> = OnceLock::new();
 
-    match &*PUBLIC_KEY {
-        Ok(public_key) => Ok(public_key),
-        Err(error) => Err(anyhow::anyhow!(error.clone())),
+async fn kick_public_key(http_client: &Client) -> Result<ParsedPublicKey> {
+    let cache = PUBLIC_KEY.get_or_init(|| tokio::sync::RwLock::new(None));
+    if let Some((expires_at, key)) = cache.read().await.as_ref()
+        && *expires_at > Instant::now()
+    {
+        return Ok(key.clone());
     }
+
+    let response = http_client.get(KICK_PUBLIC_KEY_URL).send().await
+        .context("Failed to fetch Kick webhook public key")?
+        .error_for_status().context("Kick public key endpoint returned an error")?;
+    let pem = response.text().await.context("Failed to read Kick public key")?;
+    let public_key = pem.strip_prefix("-----BEGIN PUBLIC KEY-----")
+        .and_then(|pem| pem.strip_suffix("-----END PUBLIC KEY-----"))
+        .ok_or_else(|| anyhow::anyhow!("Kick public key is not a valid PEM public key"))?;
+    let public_key = STANDARD.decode(public_key.trim().replace(['\r', '\n'], ""))
+        .context("Kick public key is invalid base64")?;
+    let parsed = ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key)
+        .map_err(|error| anyhow::anyhow!("Kick public key is invalid: {error}"))?;
+    *cache.write().await = Some((Instant::now() + KICK_PUBLIC_KEY_TTL, parsed.clone()));
+    Ok(parsed)
+}
+
+pub async fn refresh_public_key(http_client: &Client) -> Result<()> {
+    kick_public_key(http_client).await.map(|_| ())
 }
 
 fn validate_timestamp(timestamp: &str) -> Result<()> {
@@ -144,7 +161,8 @@ pub fn parse_chat_event(body: &[u8]) -> Result<IncomingChatMessage> {
     })
 }
 
-pub fn process_event(
+pub async fn process_event(
+    http_client: &Client,
     config: &ChatSettings,
     event: &WebhookEvent,
 ) -> Result<Option<IncomingChatMessage>> {
@@ -161,7 +179,7 @@ pub fn process_event(
         .header("kick-event-signature")
         .context("Kick webhook is missing its signature")?;
     validate_timestamp(timestamp)?;
-    verify_webhook(message_id, timestamp, &event.body, signature)?;
+    verify_webhook(http_client, message_id, timestamp, &event.body, signature).await?;
     if event.header("kick-event-type") != Some("chat.message.sent")
         || event.header("kick-event-version") != Some("1")
     {
@@ -385,10 +403,10 @@ mod tests {
         assert_eq!(message.text, "Hello Kick");
     }
 
-    #[test]
-    fn parses_public_key_before_rejecting_invalid_signature() {
+    #[tokio::test]
+    async fn parses_public_key_before_rejecting_invalid_signature() {
         let signature = STANDARD.encode([0_u8; 256]);
-        let error = verify_webhook("message", "timestamp", b"{}", &signature).unwrap_err();
+        let error = verify_webhook(&Client::new(), "message", "timestamp", b"{}", &signature).await.unwrap_err();
         assert!(error.to_string().contains("signature verification failed"));
     }
 
