@@ -54,7 +54,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                 enctype="multipart/form-data"
                                 data-media-form=""
                             >
-                                <label class=(primary) for="alert-media-upload">
+                                <label class=(primary.clone()) for="alert-media-upload">
                                     "Upload"
                                 </label>
                                 <input
@@ -75,8 +75,40 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                         "Supported formats: PNG, GIF, JPEG, WebP, MP4, MP3, WAV or Ogg · Size limit: 10 MiB"
                     </p>
                     <p class="mb-4 text-xs text-muted-foreground">
-                        "Set the OBS browser source to your stream canvas size. Use position: #{x: 0, y: 0, width: 25, height: 30} in overlay.show to center an alert. X and Y are percentage offsets from the canvas center."
+                        "Set the OBS browser source to your stream canvas size. Choose Position on an image or video to drag and size it on a 16:9 canvas, then copy the generated script. Coordinates remain percentages of the canvas."
                     </p>
+                    <section
+                        data-position-editor=""
+                        class="mb-4 hidden rounded-sm border border-border bg-background/40 p-3"
+                        aria-label="Alert media position editor"
+                    >
+                        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+                            <p data-editor-title="" class="min-w-0 truncate text-sm font-medium"></p>
+                            <button type="button" data-editor-close="" class=(outline.clone())>"Close editor"</button>
+                        </div>
+                        <div class="grid gap-4 lg:grid-cols-[minmax(0,1fr)_16rem]">
+                        <div class="relative mx-auto w-full max-w-3xl overflow-hidden rounded-sm border border-white/20 bg-black" data-editor-canvas="" style="aspect-ratio:16/9;touch-action:none;background-image:linear-gradient(rgba(255,255,255,.08) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.08) 1px,transparent 1px),linear-gradient(rgba(255,255,255,.18) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.18) 1px,transparent 1px);background-size:10% 10%,10% 10%,50% 50%,50% 50%">
+                                <div data-editor-media="" class="absolute flex cursor-move items-center justify-center overflow-hidden border-2 border-signal bg-signal/10" style="left:37.5%;top:35%;width:25%;height:30%;touch-action:none">
+                                    <img data-editor-image="" class="h-full w-full object-contain pointer-events-none" alt="" />
+                                    <video data-editor-video="" class="hidden h-full w-full object-contain pointer-events-none" muted="muted" playsinline="playsinline" preload="metadata"></video>
+                                    <span data-editor-handle="" class="absolute bottom-0 right-0 h-4 w-4 cursor-nwse-resize border-l-2 border-t-2 border-white bg-signal"></span>
+                                </div>
+                            </div>
+                            <div class="flex flex-col gap-3">
+                                <label class="flex flex-col gap-1 text-xs text-muted-foreground">"Width (%)"
+                                    <input data-editor-width="" type="number" min="1" max="100" step="1" value="25" class="h-9 rounded-sm border border-input bg-background px-2 text-sm text-foreground" />
+                                </label>
+                                <label class="flex flex-col gap-1 text-xs text-muted-foreground">"Height (%)"
+                                    <input data-editor-height="" type="number" min="1" max="100" step="1" value="30" class="h-9 rounded-sm border border-input bg-background px-2 text-sm text-foreground" />
+                                </label>
+                                <p data-editor-values="" class="font-mono text-xs text-muted-foreground"></p>
+                                <pre data-editor-snippet="" class="overflow-x-auto whitespace-pre-wrap rounded-sm border border-border bg-black/30 p-2 text-[11px]"></pre>
+                                <button type="button" data-editor-copy="" class=(primary.clone())>"Copy script"</button>
+                                <p data-editor-status="" role="status" class="min-h-4 text-xs text-muted-foreground"></p>
+                                <p class="text-[11px] text-muted-foreground">"Drag the item to move it. Drag its lower-right handle to resize. Edges snap to the canvas."</p>
+                            </div>
+                        </div>
+                    </section>
                     <p
                         data-media-status=""
                         role="status"
@@ -96,6 +128,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                             for media in library {
                                 let image = media.content_type.starts_with("image/");
                                 let video = media.content_type.starts_with("video/");
+                                let visual = image || video;
                                 let url = format!("/api/alerts/media?name={}", media.name);
                                 let snippet = format!(
                                     "overlay.show(#{{ {}: \"{}\", position: #{{x: 0, y: 0, width: 50, height: 50}}, duration_ms: 8000 }});",
@@ -111,6 +144,10 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                 <article
                                     class="flex min-w-0 flex-col overflow-hidden rounded-sm border border-border bg-background/40"
                                     data-media-item=""
+                                    data-media-name=(media.name.clone())
+                                    data-media-url=(url.clone())
+                                    data-media-type=(if image { "image" } else if video { "video" } else { "sound" })
+                                    data-media-visual=(if visual { "true" } else { "false" })
                                 >
                                     <div
                                         class="flex h-36 items-center justify-center overflow-hidden bg-white/[0.03] p-3"
@@ -169,6 +206,15 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                         <div
                                             class="flex flex-wrap items-center justify-between gap-2"
                                         >
+                                            if visual {
+                                                <button
+                                                    type="button"
+                                                    data-edit-position=""
+                                                    class=(outline.clone())
+                                                >
+                                                    "Position"
+                                                </button>
+                                            }
                                             <form
                                                 method="post"
                                                 action=(format!(

@@ -125,6 +125,55 @@
   });
 
   document.addEventListener("click", async (event) => {
+    const editPosition = event.target.closest("[data-edit-position]");
+    if (editPosition) {
+      const library = editPosition.closest("[data-media-library]");
+      const item = editPosition.closest("[data-media-item]");
+      const editor = library.querySelector("[data-position-editor]");
+      const media = editor.querySelector("[data-editor-media]");
+      const image = editor.querySelector("[data-editor-image]");
+      const video = editor.querySelector("[data-editor-video]");
+      editor.dataset.mediaName = item.dataset.mediaName;
+      editor.dataset.mediaType = item.dataset.mediaType;
+      editor.querySelector("[data-editor-title]").textContent = `Position ${item.dataset.mediaName}`;
+      const src = item.dataset.mediaUrl;
+      image.classList.toggle("hidden", item.dataset.mediaType !== "image");
+      video.classList.toggle("hidden", item.dataset.mediaType !== "video");
+      video.pause();
+      if (item.dataset.mediaType === "image") image.src = src;
+      else if (item.dataset.mediaType === "video") { video.src = src; video.load(); }
+      editor.classList.remove("hidden");
+      media.style.left = "37.5%";
+      media.style.top = "35%";
+      media.style.width = "25%";
+      media.style.height = "30%";
+      editor.querySelector("[data-editor-width]").value = "25";
+      editor.querySelector("[data-editor-height]").value = "30";
+      editor.querySelector("[data-editor-status]").textContent = "";
+      editor.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      return;
+    }
+
+    const closeEditor = event.target.closest("[data-editor-close]");
+    if (closeEditor) {
+      const editor = closeEditor.closest("[data-position-editor]");
+      editor.classList.add("hidden");
+      editor.querySelector("[data-editor-video]").pause();
+      return;
+    }
+
+    const copyPosition = event.target.closest("[data-editor-copy]");
+    if (copyPosition) {
+      const editor = copyPosition.closest("[data-position-editor]");
+      try {
+        await navigator.clipboard.writeText(editor.querySelector("[data-editor-snippet]").textContent);
+        editor.querySelector("[data-editor-status]").textContent = "Script copied.";
+      } catch {
+        editor.querySelector("[data-editor-status]").textContent = "Clipboard unavailable. Select and copy the script above.";
+      }
+      return;
+    }
+
     const copy = event.target.closest("[data-copy-overlay], [data-copy-script]");
     if (copy) {
       const label = copy.textContent;
@@ -141,4 +190,90 @@
       return;
     }
   });
+
+  const mediaLibrary = (library) => {
+    if (!library || library.dataset.positionEditorBound) return;
+    library.dataset.positionEditorBound = "true";
+    const editor = library.querySelector("[data-position-editor]");
+    const canvas = editor.querySelector("[data-editor-canvas]");
+    const media = editor.querySelector("[data-editor-media]");
+    const widthInput = editor.querySelector("[data-editor-width]");
+    const heightInput = editor.querySelector("[data-editor-height]");
+    const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+    const dimensions = () => ({
+      width: clamp(Math.round(Number(widthInput.value) || 1), 1, 100),
+      height: clamp(Math.round(Number(heightInput.value) || 1), 1, 100),
+    });
+    const render = (left, top, width, height) => {
+      width = clamp(Math.round(width), 1, 100);
+      height = clamp(Math.round(height), 1, 100);
+      left = clamp(Math.round(left), 0, 100 - width);
+      top = clamp(Math.round(top), 0, 100 - height);
+      media.style.left = `${left}%`;
+      media.style.top = `${top}%`;
+      media.style.width = `${width}%`;
+      media.style.height = `${height}%`;
+      widthInput.value = String(width);
+      heightInput.value = String(height);
+      // Derive center offsets from the rectangle's top-left. These are the
+      // exact integer values accepted by AlertPosition validation.
+      const x = Math.round(left + width / 2 - 50);
+      const y = Math.round(top + height / 2 - 50);
+      // Center offsets are half-step values for odd sizes; moving the rectangle
+      // inward by one percent ensures the rounded integer script still fits.
+      const safeX = 2 * Math.abs(x) + width > 100 ? x - Math.sign(x) : x;
+      const safeY = 2 * Math.abs(y) + height > 100 ? y - Math.sign(y) : y;
+      const position = `x: ${safeX}, y: ${safeY}, width: ${width}, height: ${height}`;
+      editor.querySelector("[data-editor-values]").textContent = position;
+      const kind = editor.dataset.mediaType;
+      const name = editor.dataset.mediaName.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+      editor.querySelector("[data-editor-snippet]").textContent =
+        `overlay.show(#{ ${kind}: "${name}", position: #{${position}}, duration_ms: 8000 });`;
+    };
+    const readRect = () => {
+      const rect = media.getBoundingClientRect();
+      const bounds = canvas.getBoundingClientRect();
+      return {
+        left: (rect.left - bounds.left) / bounds.width * 100,
+        top: (rect.top - bounds.top) / bounds.height * 100,
+        width: rect.width / bounds.width * 100,
+        height: rect.height / bounds.height * 100,
+      };
+    };
+    const updateFromInputs = () => {
+      const rect = readRect();
+      const { width, height } = dimensions();
+      render(rect.left, rect.top, width, height);
+    };
+    widthInput.addEventListener("input", updateFromInputs);
+    heightInput.addEventListener("input", updateFromInputs);
+    let pointer = null;
+    media.addEventListener("pointerdown", (event) => {
+      if (event.target.closest("[data-editor-handle]")) return;
+      pointer = { id: event.pointerId, x: event.clientX, y: event.clientY, rect: readRect(), resize: false };
+      media.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+    media.querySelector("[data-editor-handle]").addEventListener("pointerdown", (event) => {
+      pointer = { id: event.pointerId, x: event.clientX, y: event.clientY, rect: readRect(), resize: true };
+      media.setPointerCapture(event.pointerId);
+      event.preventDefault();
+      event.stopPropagation();
+    });
+    media.addEventListener("pointermove", (event) => {
+      if (!pointer || pointer.id !== event.pointerId) return;
+      const bounds = canvas.getBoundingClientRect();
+      const dx = (event.clientX - pointer.x) / bounds.width * 100;
+      const dy = (event.clientY - pointer.y) / bounds.height * 100;
+      if (pointer.resize) render(pointer.rect.left, pointer.rect.top, pointer.rect.width + dx, pointer.rect.height + dy);
+      else render(pointer.rect.left + dx, pointer.rect.top + dy, pointer.rect.width, pointer.rect.height);
+    });
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      media.addEventListener(type, () => { pointer = null; });
+    }
+  };
+  const bindEditors = () => document.querySelectorAll("[data-media-library]").forEach(mediaLibrary);
+  bindEditors();
+  const observer = new MutationObserver(bindEditors);
+  observer.observe(document.body, { childList: true, subtree: true });
 })();
