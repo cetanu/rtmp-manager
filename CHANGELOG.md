@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.9](https://github.com/cetanu/rtmp-manager/compare/v0.12.8...v0.12.9) - 2026-12-03
+
+### Fixed
+
+- *(chat)* persist message size controls
+- *(chat)* improve acknowledge responsiveness
+
+### Other
+
+- download static ffmpeg binary instead of extracting
+
 ## [0.12.8](https://github.com/cetanu/rtmp-manager/compare/v0.12.7...v0.12.8) - 2026-12-03
 
 ### Added
