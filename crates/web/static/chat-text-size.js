@@ -11,8 +11,10 @@
 
   function loadSize() {
     try {
-      const raw = Number(localStorage.getItem(STORAGE_KEY));
-      if (Number.isFinite(raw) && raw >= MIN_PX && raw <= MAX_PX) {
+      const stored = localStorage.getItem(STORAGE_KEY);
+      if (stored === null || stored.trim() === "") return DEFAULT_PX;
+      const raw = Number(stored);
+      if (Number.isFinite(raw)) {
         return raw;
       }
     } catch {}
@@ -26,10 +28,8 @@
   }
 
   function syncButtons(size) {
-    const dec = document.getElementById("chat-text-size-decrease");
-    const inc = document.getElementById("chat-text-size-increase");
-    if (dec) dec.disabled = size <= MIN_PX;
-    if (inc) inc.disabled = size >= MAX_PX;
+    // Keep both buttons interactive at their limits so a click is never lost
+    // due to disabled-button styling or stale browser state.
   }
 
   function applySize(size) {
@@ -45,7 +45,9 @@
   });
 
   document.addEventListener("click", (event) => {
-    const button = event.target.closest("[data-chat-size-step]");
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest("[data-chat-size-step]");
     if (!button) return;
     const step = Number(button.getAttribute("data-chat-size-step"));
     if (!Number.isFinite(step) || step === 0) return;
