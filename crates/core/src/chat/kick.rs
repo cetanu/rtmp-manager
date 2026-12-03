@@ -94,9 +94,7 @@ pub async fn verify_webhook(
         .context("Kick signature is not valid base64")?;
     let public_key = kick_public_key(http_client).await?;
     let payload = [message_id.as_bytes(), timestamp.as_bytes(), body].join(&b'.');
-    public_key
-        .verify_sig(&payload, &signature)
-        .map_err(|_| anyhow::anyhow!("Kick webhook signature verification failed"))
+    verify_webhook_signature(&public_key, &payload, &signature)
 }
 
 static PUBLIC_KEY: OnceLock<tokio::sync::RwLock<Option<(Instant, ParsedPublicKey)>>> =
@@ -121,6 +119,12 @@ async fn kick_public_key(http_client: &Client) -> Result<ParsedPublicKey> {
         .text()
         .await
         .context("Failed to read Kick public key")?;
+    let parsed = parse_public_key(&pem)?;
+    *cache.write().await = Some((Instant::now() + KICK_PUBLIC_KEY_TTL, parsed.clone()));
+    Ok(parsed)
+}
+
+fn parse_public_key(pem: &str) -> Result<ParsedPublicKey> {
     let public_key = pem
         .strip_prefix("-----BEGIN PUBLIC KEY-----")
         .and_then(|pem| pem.strip_suffix("-----END PUBLIC KEY-----"))
@@ -130,8 +134,17 @@ async fn kick_public_key(http_client: &Client) -> Result<ParsedPublicKey> {
         .context("Kick public key is invalid base64")?;
     let parsed = ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key)
         .map_err(|error| anyhow::anyhow!("Kick public key is invalid: {error}"))?;
-    *cache.write().await = Some((Instant::now() + KICK_PUBLIC_KEY_TTL, parsed.clone()));
     Ok(parsed)
+}
+
+fn verify_webhook_signature(
+    public_key: &ParsedPublicKey,
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    public_key
+        .verify_sig(payload, signature)
+        .map_err(|_| anyhow::anyhow!("Kick webhook signature verification failed"))
 }
 
 pub async fn refresh_public_key(http_client: &Client) -> Result<()> {
@@ -412,12 +425,19 @@ mod tests {
         assert_eq!(message.text, "Hello Kick");
     }
 
-    #[tokio::test]
-    async fn parses_public_key_before_rejecting_invalid_signature() {
-        let signature = STANDARD.encode([0_u8; 256]);
-        let error = verify_webhook(&Client::new(), "message", "timestamp", b"{}", &signature)
-            .await
-            .unwrap_err();
+    #[test]
+    fn parses_public_key_before_rejecting_invalid_signature() {
+        use aws_lc_rs::signature::KeyPair as _;
+        use aws_lc_rs::{rsa::KeySize, signature::RsaKeyPair};
+
+        let key_pair = RsaKeyPair::generate(KeySize::Rsa2048).unwrap();
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
+            STANDARD.encode(key_pair.public_key().as_ref())
+        );
+        let public_key = parse_public_key(&pem).unwrap();
+        let error =
+            verify_webhook_signature(&public_key, b"message.timestamp.{}", &[0; 256]).unwrap_err();
         assert!(error.to_string().contains("signature verification failed"));
     }
 
