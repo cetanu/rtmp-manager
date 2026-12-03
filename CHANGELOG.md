@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.11](https://github.com/cetanu/rtmp-manager/compare/v0.12.10...v0.12.11) - 2026-12-03
+
+### Added
+
+- *(web)* improve alert media controls
+- editor for positioning media
+
+### Fixed
+
+- *(ci)* restore release binary execute permissions
+- remove hardcoded kick pubkey
+- *(logging)* ensure subprocess and crate logs appear on logs page
+- ffmpeg segfault
+
+### Other
+
+- speed up release validation
+- *(core)* avoid network in Kick signature test
+- formatting
+- webhook audit styling
+
 ## [0.12.10](https://github.com/cetanu/rtmp-manager/compare/v0.12.9...v0.12.10) - 2026-12-03
 
 ### Fixed
