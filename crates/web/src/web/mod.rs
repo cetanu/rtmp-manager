@@ -1494,7 +1494,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.status(), reqwest::StatusCode::OK);
-        assert!(updated.text().await.unwrap().contains("Repeats blocked"));
+        assert!(
+            updated
+                .text()
+                .await
+                .unwrap()
+                .contains("title=\"Allow repeats\"")
+        );
         for auth_with_token in [true, false] {
             let mut request = client.get(format!(
                 "http://{local_addr}/api/alerts/media?name=winner.gif"

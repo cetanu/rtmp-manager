@@ -97,6 +97,22 @@
   document.addEventListener("submit", async (event) => {
     const form = event.target.closest("[data-media-form]");
     if (!form) return;
+    const deleteButton = event.submitter?.closest("[data-delete-media]");
+    if (deleteButton && deleteButton.dataset.confirmed !== "true") {
+      event.preventDefault();
+      deleteButton.dataset.confirmed = "true";
+      deleteButton.title = "Click again to confirm deletion";
+      deleteButton.setAttribute("aria-label", `Confirm ${deleteButton.dataset.deleteLabel}`);
+      deleteButton.classList.add("border-destructive", "bg-destructive/20", "text-red-300");
+      setTimeout(() => {
+        if (!deleteButton.isConnected) return;
+        deleteButton.dataset.confirmed = "false";
+        deleteButton.title = "Delete media";
+        deleteButton.setAttribute("aria-label", deleteButton.dataset.deleteLabel);
+        deleteButton.classList.remove("border-destructive", "bg-destructive/20", "text-red-300");
+      }, 2500);
+      return;
+    }
     event.preventDefault();
     const library = form.closest("[data-media-library]");
     if (library.hasAttribute("aria-busy")) return;
@@ -143,13 +159,13 @@
       if (item.dataset.mediaType === "image") image.src = src;
       else if (item.dataset.mediaType === "video") { video.src = src; video.load(); }
       editor.classList.remove("hidden");
+      editor.classList.add("flex");
       media.style.left = "37.5%";
       media.style.top = "35%";
       media.style.width = "25%";
       media.style.height = "30%";
-      editor.querySelector("[data-editor-width]").value = "25";
-      editor.querySelector("[data-editor-height]").value = "30";
       editor.querySelector("[data-editor-status]").textContent = "";
+      editor.updatePosition?.(37.5, 35, 25, 30);
       editor.scrollIntoView({ behavior: "smooth", block: "nearest" });
       return;
     }
@@ -158,6 +174,7 @@
     if (closeEditor) {
       const editor = closeEditor.closest("[data-position-editor]");
       editor.classList.add("hidden");
+      editor.classList.remove("flex");
       editor.querySelector("[data-editor-video]").pause();
       return;
     }
@@ -168,6 +185,8 @@
       try {
         await navigator.clipboard.writeText(editor.querySelector("[data-editor-snippet]").textContent);
         editor.querySelector("[data-editor-status]").textContent = "Script copied.";
+        copyPosition.textContent = "Copied";
+        setTimeout(() => { if (copyPosition.isConnected) copyPosition.textContent = "Copy script"; }, 1500);
       } catch {
         editor.querySelector("[data-editor-status]").textContent = "Clipboard unavailable. Select and copy the script above.";
       }
@@ -176,12 +195,29 @@
 
     const copy = event.target.closest("[data-copy-overlay], [data-copy-script]");
     if (copy) {
-      const label = copy.textContent;
+      const label = copy.dataset.originalLabel ?? copy.textContent;
+      copy.dataset.originalLabel = label;
       try {
         const text = copy.dataset.copyScript ?? new URL(copy.dataset.copyOverlay, location.origin).href;
         await navigator.clipboard.writeText(text);
-        copy.textContent = "Copied";
-        setTimeout(() => { copy.textContent = label; }, 1500);
+        const copyIcon = copy.querySelector("[data-copy-icon]");
+        const checkIcon = copy.querySelector("[data-check-icon]");
+        if (copyIcon && checkIcon) {
+          copyIcon.classList.add("hidden");
+          checkIcon.classList.remove("hidden");
+          copy.classList.add("border-emerald-500/50", "text-emerald-400");
+          copy.setAttribute("aria-label", `Copied script for ${copy.dataset.mediaName ?? "media"}`);
+          setTimeout(() => {
+            if (!copy.isConnected) return;
+            copyIcon.classList.remove("hidden");
+            checkIcon.classList.add("hidden");
+            copy.classList.remove("border-emerald-500/50", "text-emerald-400");
+            copy.setAttribute("aria-label", copy.dataset.originalAriaLabel);
+          }, 1500);
+        } else {
+          copy.textContent = "Copied";
+          setTimeout(() => { if (copy.isConnected) copy.textContent = label; }, 1500);
+        }
       } catch {
         const status = copy.closest("[data-media-library]").querySelector("[data-media-status]");
         status.classList.remove("hidden");
@@ -197,13 +233,7 @@
     const editor = library.querySelector("[data-position-editor]");
     const canvas = editor.querySelector("[data-editor-canvas]");
     const media = editor.querySelector("[data-editor-media]");
-    const widthInput = editor.querySelector("[data-editor-width]");
-    const heightInput = editor.querySelector("[data-editor-height]");
     const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
-    const dimensions = () => ({
-      width: clamp(Math.round(Number(widthInput.value) || 1), 1, 100),
-      height: clamp(Math.round(Number(heightInput.value) || 1), 1, 100),
-    });
     const render = (left, top, width, height) => {
       width = clamp(Math.round(width), 1, 100);
       height = clamp(Math.round(height), 1, 100);
@@ -213,8 +243,6 @@
       media.style.top = `${top}%`;
       media.style.width = `${width}%`;
       media.style.height = `${height}%`;
-      widthInput.value = String(width);
-      heightInput.value = String(height);
       // Derive center offsets from the rectangle's top-left. These are the
       // exact integer values accepted by AlertPosition validation.
       const x = Math.round(left + width / 2 - 50);
@@ -240,13 +268,7 @@
         height: rect.height / bounds.height * 100,
       };
     };
-    const updateFromInputs = () => {
-      const rect = readRect();
-      const { width, height } = dimensions();
-      render(rect.left, rect.top, width, height);
-    };
-    widthInput.addEventListener("input", updateFromInputs);
-    heightInput.addEventListener("input", updateFromInputs);
+    editor.updatePosition = render;
     let pointer = null;
     media.addEventListener("pointerdown", (event) => {
       if (event.target.closest("[data-editor-handle]")) return;
