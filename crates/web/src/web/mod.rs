@@ -564,26 +564,12 @@ async fn acknowledge_chat_message(
     Json(request): Json<AcknowledgeChatMessage>,
 ) -> Result<Response> {
     let app: &AppHandle = context(cx);
-    if !app
-        .chat
+    app.chat
         .acknowledge(request.id)
         .await
-        .map_err(topcoat::Error::from_anyhow)?
-    {
-        return (
-            topcoat::router::StatusCode::CONFLICT,
-            "The displayed chat message has already changed",
-        )
-            .into_response(cx);
-    }
+        .map_err(topcoat::Error::from_anyhow)?;
 
-    Json(
-        app.chat
-            .snapshot()
-            .await
-            .map_err(topcoat::Error::from_anyhow)?,
-    )
-    .into_response(cx)
+    topcoat::router::StatusCode::NO_CONTENT.into_response(cx)
 }
 
 #[route(
@@ -1734,8 +1720,15 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(ack_resp.status(), reqwest::StatusCode::OK);
-        let snapshot_after_ack: rtmp_core::chat::ChatInboxSnapshot = ack_resp.json().await.unwrap();
+        assert_eq!(ack_resp.status(), reqwest::StatusCode::NO_CONTENT);
+        let snapshot_after_ack: rtmp_core::chat::ChatInboxSnapshot = client
+            .get(format!("http://{local_addr}/api/chat"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(snapshot_after_ack.messages.len(), 1);
         assert_eq!(snapshot_after_ack.messages[0].author, "CustomTester");
         assert_eq!(snapshot_after_ack.messages[0].text, "Testing custom text");

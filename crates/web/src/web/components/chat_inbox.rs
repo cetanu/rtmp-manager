@@ -12,23 +12,15 @@ use topcoat::{
 };
 
 #[procedure]
-async fn acknowledge_chat(cx: &Cx, displayed_id: String) -> Result<()> {
+async fn acknowledge_chat(cx: &Cx, displayed_id: String) -> Result<bool> {
     let app: &AppHandle = context(cx);
     let displayed_id = displayed_id.parse().map_err(|error| {
         topcoat::router::error::bad_request(format!("Invalid displayed chat message ID: {error}"))
     })?;
-    if !app
-        .chat
+    app.chat
         .acknowledge(displayed_id)
         .await
-        .map_err(topcoat::Error::from_anyhow)?
-    {
-        return Err(topcoat::router::error::bad_request(
-            "The displayed message changed before it could be acknowledged",
-        )
-        .into());
-    }
-    Ok(())
+        .map_err(topcoat::Error::from_anyhow)
 }
 
 #[procedure]
