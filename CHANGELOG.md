@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.8](https://github.com/cetanu/rtmp-manager/compare/v0.12.7...v0.12.8) - 2026-12-03
+
+### Added
+
+- *(web)* log and audit all incoming webhook requests
+
+### Fixed
+
+- *(release)* track workspace crates in release-plz without duplicate releases
+- *(web)* emit snake_case StreamState in data-preview-state for HLS preview
+- *(web)* keep current view when starting a test stream
+
 ## [0.12.7](https://github.com/cetanu/rtmp-manager/compare/v0.12.6...v0.12.7) - 2026-11-30
 
 ### Fixed
