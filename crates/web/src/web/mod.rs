@@ -852,34 +852,36 @@ async fn receive_webhook(cx: &Cx, body: Bytes) -> Result<Response> {
         return Err(bad_request(detail).into());
     };
     let message = match platform {
-        Platform::Kick => match rtmp_core::chat::kick::process_event(&app.http_client, &settings, &event).await {
-            Ok(message) => message,
-            Err(error) => {
-                let reason = format!("{error:#}");
-                app.metrics.add_webhooks_rejected(1);
-                tracing::warn!(
-                    method = "POST",
-                    platform = platform.as_str(),
-                    status = 400,
-                    content_type = content_type.unwrap_or(""),
-                    body_bytes,
-                    reason = %reason,
-                    "Rejected Kick webhook"
-                );
-                app.webhook_audit
-                    .record(rtmp_core::webhook_audit::WebhookAuditRecord {
-                        method: "POST",
-                        platform: platform.as_str(),
-                        outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
-                        status_code: 400,
-                        detail: Some(&reason),
-                        content_type,
-                        headers: &header_list,
-                        body: &event.body,
-                    });
-                return Err(bad_request("Rejected Kick webhook").into());
+        Platform::Kick => {
+            match rtmp_core::chat::kick::process_event(&app.http_client, &settings, &event).await {
+                Ok(message) => message,
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    app.metrics.add_webhooks_rejected(1);
+                    tracing::warn!(
+                        method = "POST",
+                        platform = platform.as_str(),
+                        status = 400,
+                        content_type = content_type.unwrap_or(""),
+                        body_bytes,
+                        reason = %reason,
+                        "Rejected Kick webhook"
+                    );
+                    app.webhook_audit
+                        .record(rtmp_core::webhook_audit::WebhookAuditRecord {
+                            method: "POST",
+                            platform: platform.as_str(),
+                            outcome: rtmp_core::webhook_audit::WebhookOutcome::Rejected,
+                            status_code: 400,
+                            detail: Some(&reason),
+                            content_type,
+                            headers: &header_list,
+                            body: &event.body,
+                        });
+                    return Err(bad_request("Rejected Kick webhook").into());
+                }
             }
-        },
+        }
         Platform::X => match rtmp_core::chat::x::process_event(&settings, &event) {
             Ok(message) => message,
             Err(error) => {

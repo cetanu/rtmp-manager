@@ -122,8 +122,10 @@ async fn audit_entries(cx: &Cx) -> Result<impl View> {
                                 .detail
                                 .clone()
                                 .unwrap_or_else(|| "—".into());
-                            let (payload_text, is_formatted_json) =
-                                format_payload(&entry.payload, entry.body_bytes);
+                            let (payload_text, is_formatted_json) = format_payload(
+                                &entry.payload,
+                                entry.body_bytes,
+                            );
                             let is_truncated = entry.payload.len() < entry.body_bytes;
                             let payload_meta = match (
                                 entry.body_bytes == 0,
@@ -251,13 +253,9 @@ async fn audit_entries(cx: &Cx) -> Result<impl View> {
 
                                                 if !entry.headers.is_empty() {
                                                     <div class="flex flex-col gap-2">
-                                                        <div
-                                                            class="flex items-center justify-between gap-2"
-                                                        >
+                                                        <div class="flex items-center justify-between gap-2">
                                                             <span class="hud-label">"Headers"</span>
-                                                            <span
-                                                                class="font-mono text-[11px] text-muted-foreground"
-                                                            >
+                                                            <span class="font-mono text-[11px] text-muted-foreground">
                                                                 (format!("{} headers", entry.headers.len()))
                                                             </span>
                                                         </div>
@@ -269,16 +267,8 @@ async fn audit_entries(cx: &Cx) -> Result<impl View> {
                                                                     <div
                                                                         class="grid grid-cols-1 gap-x-4 gap-y-0.5 px-3.5 py-2 sm:grid-cols-[minmax(10rem,16rem)_1fr]"
                                                                     >
-                                                                        <dt
-                                                                            class="break-all text-muted-foreground"
-                                                                        >
-                                                                            (name)
-                                                                        </dt>
-                                                                        <dd
-                                                                            class="break-all text-foreground"
-                                                                        >
-                                                                            (value)
-                                                                        </dd>
+                                                                        <dt class="break-all text-muted-foreground">(name)</dt>
+                                                                        <dd class="break-all text-foreground">(value)</dd>
                                                                     </div>
                                                                 }
                                                             </dl>
@@ -287,13 +277,9 @@ async fn audit_entries(cx: &Cx) -> Result<impl View> {
                                                 }
 
                                                 <div class="flex flex-col gap-2">
-                                                    <div
-                                                        class="flex items-center justify-between gap-2"
-                                                    >
+                                                    <div class="flex items-center justify-between gap-2">
                                                         <span class="hud-label">"Payload"</span>
-                                                        <span
-                                                            class="font-mono text-[11px] text-muted-foreground"
-                                                        >
+                                                        <span class="font-mono text-[11px] text-muted-foreground">
                                                             (payload_meta)
                                                         </span>
                                                     </div>

@@ -12,7 +12,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use time::{Duration as TimeDuration, OffsetDateTime, format_description::well_known::Rfc3339};
 
-
 #[derive(Debug, Deserialize)]
 struct KickChatEvent {
     message_id: String,
@@ -100,7 +99,8 @@ pub async fn verify_webhook(
         .map_err(|_| anyhow::anyhow!("Kick webhook signature verification failed"))
 }
 
-static PUBLIC_KEY: OnceLock<tokio::sync::RwLock<Option<(Instant, ParsedPublicKey)>>> = OnceLock::new();
+static PUBLIC_KEY: OnceLock<tokio::sync::RwLock<Option<(Instant, ParsedPublicKey)>>> =
+    OnceLock::new();
 
 async fn kick_public_key(http_client: &Client) -> Result<ParsedPublicKey> {
     let cache = PUBLIC_KEY.get_or_init(|| tokio::sync::RwLock::new(None));
@@ -110,14 +110,23 @@ async fn kick_public_key(http_client: &Client) -> Result<ParsedPublicKey> {
         return Ok(key.clone());
     }
 
-    let response = http_client.get(KICK_PUBLIC_KEY_URL).send().await
+    let response = http_client
+        .get(KICK_PUBLIC_KEY_URL)
+        .send()
+        .await
         .context("Failed to fetch Kick webhook public key")?
-        .error_for_status().context("Kick public key endpoint returned an error")?;
-    let pem = response.text().await.context("Failed to read Kick public key")?;
-    let public_key = pem.strip_prefix("-----BEGIN PUBLIC KEY-----")
+        .error_for_status()
+        .context("Kick public key endpoint returned an error")?;
+    let pem = response
+        .text()
+        .await
+        .context("Failed to read Kick public key")?;
+    let public_key = pem
+        .strip_prefix("-----BEGIN PUBLIC KEY-----")
         .and_then(|pem| pem.strip_suffix("-----END PUBLIC KEY-----"))
         .ok_or_else(|| anyhow::anyhow!("Kick public key is not a valid PEM public key"))?;
-    let public_key = STANDARD.decode(public_key.trim().replace(['\r', '\n'], ""))
+    let public_key = STANDARD
+        .decode(public_key.trim().replace(['\r', '\n'], ""))
         .context("Kick public key is invalid base64")?;
     let parsed = ParsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key)
         .map_err(|error| anyhow::anyhow!("Kick public key is invalid: {error}"))?;
@@ -406,7 +415,9 @@ mod tests {
     #[tokio::test]
     async fn parses_public_key_before_rejecting_invalid_signature() {
         let signature = STANDARD.encode([0_u8; 256]);
-        let error = verify_webhook(&Client::new(), "message", "timestamp", b"{}", &signature).await.unwrap_err();
+        let error = verify_webhook(&Client::new(), "message", "timestamp", b"{}", &signature)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("signature verification failed"));
     }
 
