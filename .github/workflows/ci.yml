@@ -162,6 +162,7 @@ jobs:
       - name: Check chat viewport layout
         if: matrix.suite == 'browser'
         run: |
+          chmod +x target/release/migrate target/release/rtmp-proxy
           python tests/browser/chat_layout.py --profile release
       - name: Test workspace
         if: matrix.suite == 'workspace'
@@ -186,6 +187,7 @@ jobs:
           path: release
       - name: Package tested release
         run: |
+          chmod +x release/rtmp-proxy
           tar -C release -czf "rtmp-proxy-${{ matrix.arch }}.tar.gz" rtmp-proxy assets
           sha256sum "rtmp-proxy-${{ matrix.arch }}.tar.gz" > "rtmp-proxy-${{ matrix.arch }}.tar.gz.sha256"
       - name: Preserve tested release
