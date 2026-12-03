@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import shutil
 from pathlib import Path
 from deployment import config, release, run, service, unit
 
@@ -6,7 +7,7 @@ HERE = Path(__file__).resolve().parent
 app = config(HERE)['rtmp_proxy']
 ffmpeg = app['ffmpeg']
 ffmpeg_changed = False
-if run('sh', '-c', 'command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null', check=False).returncode != 0:
+if not (shutil.which('ffmpeg') and shutil.which('ffprobe')):
     run('install', '-d', '-m', '0755', '/usr/local/bin')
     run('curl', '--fail', '--silent', '--show-error', '--location', ffmpeg['source_url'], '-o', '/tmp/ffmpeg.tar.xz')
     run('tar', '-xJf', '/tmp/ffmpeg.tar.xz', '-C', '/tmp', '--wildcards', '*/ffmpeg', '*/ffprobe')
