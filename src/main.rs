@@ -164,5 +164,42 @@ async fn main() -> Result<()> {
         });
     }
 
-    run_rtmp_server(rtmp_listen, app).await
+    let rtmp_app = app.clone();
+    let result = tokio::select! {
+        res = run_rtmp_server(rtmp_listen, rtmp_app) => res,
+        _ = shutdown_signal() => Ok(()),
+    };
+
+    app.telemetry.shutdown().await;
+    result
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!("Failed to install Ctrl+C signal handler: {error}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(error) => {
+                warn!("Failed to install SIGTERM signal handler: {error}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => info!("Received Ctrl+C, shutting down"),
+        _ = terminate => info!("Received SIGTERM, shutting down"),
+    }
 }

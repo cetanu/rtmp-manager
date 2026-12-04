@@ -9,13 +9,21 @@ use crate::config::{ConfigHandle, StoredConfig};
 use crate::log_buffer;
 use crate::metrics::Metrics;
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 const TELEMETRY_STATE_ROW_ID: i64 = 2;
+#[cfg(not(debug_assertions))]
+const DEFAULT_POSTHOG_API_KEY: Option<&str> =
+    Some("phc_yokFA6NnkVGodYwM62zFALUt2YQrHuTmaH6wPEsGW8kq");
+#[cfg(debug_assertions)]
+const DEFAULT_POSTHOG_API_KEY: Option<&str> = None;
 const DEFAULT_POSTHOG_HOST: &str = "https://us.i.posthog.com";
 const COMPILE_TIME_POSTHOG_API_KEY: Option<&str> = option_env!("RTMP_MANAGER_POSTHOG_API_KEY");
 const COMPILE_TIME_POSTHOG_HOST: Option<&str> = option_env!("RTMP_MANAGER_POSTHOG_HOST");
@@ -23,6 +31,13 @@ const COMPILE_TIME_POSTHOG_HOST: Option<&str> = option_env!("RTMP_MANAGER_POSTHO
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(6);
+
+#[derive(Debug)]
+struct ReporterHandle {
+    shutdown_tx: watch::Sender<bool>,
+    join_handle: JoinHandle<()>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct StoredTelemetryState {
@@ -36,14 +51,16 @@ pub struct PostHogConfig {
 }
 
 impl PostHogConfig {
-    /// Resolves the PostHog API key and host from runtime env vars or compile-time defaults.
-    /// Returns `None` when no API key is configured.
+    /// Resolves the PostHog API key and host from runtime env vars, compile-time
+    /// env vars, or the built-in release default. Returns `None` in debug builds
+    /// when no key is explicitly configured.
     pub fn from_env() -> Option<Self> {
         let api_key = std::env::var("RTMP_MANAGER_POSTHOG_API_KEY")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| {
                 COMPILE_TIME_POSTHOG_API_KEY
+                    .or(DEFAULT_POSTHOG_API_KEY)
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .map(str::to_owned)
@@ -112,6 +129,7 @@ pub struct Telemetry {
     media_uploaded_bytes: AtomicU64,
     config_exports_redacted: AtomicU64,
     config_exports_encrypted: AtomicU64,
+    reporter: Mutex<Option<ReporterHandle>>,
 }
 
 impl Telemetry {
@@ -134,6 +152,7 @@ impl Telemetry {
             media_uploaded_bytes: AtomicU64::new(0),
             config_exports_redacted: AtomicU64::new(0),
             config_exports_encrypted: AtomicU64::new(0),
+            reporter: Mutex::new(None),
         }
     }
 
@@ -196,19 +215,63 @@ impl Telemetry {
             return;
         };
 
+        self.spawn_reporter_with_config(
+            config_handle,
+            metrics,
+            http_client,
+            posthog,
+            STARTUP_DELAY,
+            HEARTBEAT_INTERVAL,
+        );
+    }
+
+    fn spawn_reporter_with_config(
+        self: &Arc<Self>,
+        config_handle: ConfigHandle,
+        metrics: Arc<Metrics>,
+        http_client: Client,
+        posthog: PostHogConfig,
+        startup_delay: Duration,
+        interval: Duration,
+    ) {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let telemetry = Arc::clone(self);
-        tokio::spawn(async move {
+        let join_handle = tokio::spawn(async move {
             run_reporter_loop(
                 telemetry,
                 config_handle,
                 metrics,
                 http_client,
                 posthog,
-                STARTUP_DELAY,
-                HEARTBEAT_INTERVAL,
+                startup_delay,
+                interval,
+                shutdown_rx,
             )
             .await;
         });
+
+        let previous = self.reporter.lock().replace(ReporterHandle {
+            shutdown_tx,
+            join_handle,
+        });
+        if let Some(prev) = previous {
+            prev.join_handle.abort();
+        }
+    }
+
+    /// Signals the background reporter to flush any unsent counters and waits
+    /// (up to `SHUTDOWN_FLUSH_TIMEOUT`) for the final `instance_shutdown` event to complete.
+    pub async fn shutdown(&self) {
+        let Some(handle) = self.reporter.lock().take() else {
+            return;
+        };
+        let _ = handle.shutdown_tx.send(true);
+        if tokio::time::timeout(SHUTDOWN_FLUSH_TIMEOUT, handle.join_handle)
+            .await
+            .is_err()
+        {
+            tracing::debug!("Timed out waiting for telemetry shutdown flush");
+        }
     }
 }
 
@@ -513,6 +576,11 @@ async fn send_event(
     }
 }
 
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+    shutdown_rx.wait_for(|&shutdown| shutdown).await.is_ok()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_reporter_loop(
     telemetry: Arc<Telemetry>,
     config_handle: ConfigHandle,
@@ -521,20 +589,40 @@ async fn run_reporter_loop(
     posthog: PostHogConfig,
     startup_delay: Duration,
     interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut last_reported = CumulativeTotals::default();
 
-    tokio::time::sleep(startup_delay).await;
-    send_event(
-        &telemetry,
-        &config_handle,
-        &metrics,
-        &http_client,
-        &posthog,
-        "instance_started",
-        &mut last_reported,
-    )
-    .await;
+    tokio::select! {
+        biased;
+        should_flush = wait_for_shutdown(&mut shutdown_rx) => {
+            if should_flush {
+                send_event(
+                    &telemetry,
+                    &config_handle,
+                    &metrics,
+                    &http_client,
+                    &posthog,
+                    "instance_shutdown",
+                    &mut last_reported,
+                )
+                .await;
+            }
+            return;
+        }
+        _ = tokio::time::sleep(startup_delay) => {
+            send_event(
+                &telemetry,
+                &config_handle,
+                &metrics,
+                &http_client,
+                &posthog,
+                "instance_started",
+                &mut last_reported,
+            )
+            .await;
+        }
+    }
 
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -542,17 +630,36 @@ async fn run_reporter_loop(
     ticker.tick().await;
 
     loop {
-        ticker.tick().await;
-        send_event(
-            &telemetry,
-            &config_handle,
-            &metrics,
-            &http_client,
-            &posthog,
-            "instance_heartbeat",
-            &mut last_reported,
-        )
-        .await;
+        tokio::select! {
+            biased;
+            should_flush = wait_for_shutdown(&mut shutdown_rx) => {
+                if should_flush {
+                    send_event(
+                        &telemetry,
+                        &config_handle,
+                        &metrics,
+                        &http_client,
+                        &posthog,
+                        "instance_shutdown",
+                        &mut last_reported,
+                    )
+                    .await;
+                }
+                return;
+            }
+            _ = ticker.tick() => {
+                send_event(
+                    &telemetry,
+                    &config_handle,
+                    &metrics,
+                    &http_client,
+                    &posthog,
+                    "instance_heartbeat",
+                    &mut last_reported,
+                )
+                .await;
+            }
+        }
     }
 }
 
@@ -731,6 +838,129 @@ mod tests {
         let next_deltas = current.delta_since(&current);
         assert_eq!(next_deltas.streams_started, 0);
         assert_eq!(next_deltas.chat_messages_received, 0);
+
+        std::fs::remove_dir_all(db_path.parent().unwrap()).unwrap();
+    }
+
+    async fn spawn_mock_posthog() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+
+                    while buf.len() < header_end + content_length {
+                        let n = socket.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+
+                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(
+                        &buf[header_end..header_end + content_length],
+                    ) {
+                        let _ = tx.send(json);
+                    }
+
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), rx)
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_pending_deltas() {
+        let db_path = temp_db_path("telemetry-shutdown");
+        let db = crate::db::connect(&db_path).await.unwrap();
+        crate::db::run_migrations(&db).await.unwrap();
+        let (config_handle, _) = ConfigHandle::open_with_database(&db_path, db.clone())
+            .await
+            .unwrap();
+
+        let (host, mut rx) = spawn_mock_posthog().await;
+        let telemetry = Telemetry::load_or_create(&db).await.unwrap();
+        let metrics = Arc::new(Metrics::default());
+
+        telemetry.spawn_reporter_with_config(
+            config_handle,
+            Arc::clone(&metrics),
+            Client::new(),
+            PostHogConfig {
+                api_key: "phc_test_key".into(),
+                host,
+            },
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+        );
+
+        let started = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for instance_started")
+            .expect("channel closed");
+        assert_eq!(started["event"], "instance_started");
+        assert_eq!(started["properties"]["streams_started"], 0);
+
+        telemetry.record_stream_started();
+        telemetry.record_stream_started();
+        telemetry.record_config_export_redacted();
+        metrics.add_chat_messages_received(19);
+
+        telemetry.shutdown().await;
+
+        let shutdown = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("timed out waiting for instance_shutdown")
+            .expect("channel closed");
+        assert_eq!(shutdown["event"], "instance_shutdown");
+        assert_eq!(shutdown["api_key"], "phc_test_key");
+        assert_eq!(shutdown["properties"]["streams_started"], 2);
+        assert_eq!(shutdown["properties"]["config_exports_redacted"], 1);
+        assert_eq!(shutdown["properties"]["chat_messages_received"], 19);
+
+        // Second shutdown call is a safe no-op.
+        telemetry.shutdown().await;
 
         std::fs::remove_dir_all(db_path.parent().unwrap()).unwrap();
     }
