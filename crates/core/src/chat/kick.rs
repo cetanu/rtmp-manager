@@ -38,6 +38,11 @@ struct KickApiResponse<T> {
 }
 
 #[derive(Deserialize)]
+struct KickPublicKey {
+    public_key: String,
+}
+
+#[derive(Deserialize)]
 struct KickApiError {
     message: Option<String>,
     error: Option<String>,
@@ -115,13 +120,19 @@ async fn kick_public_key(http_client: &Client) -> Result<ParsedPublicKey> {
         .context("Failed to fetch Kick webhook public key")?
         .error_for_status()
         .context("Kick public key endpoint returned an error")?;
-    let pem = response
-        .text()
+    let body = response
+        .bytes()
         .await
         .context("Failed to read Kick public key")?;
-    let parsed = parse_public_key(&pem)?;
+    let parsed = parse_public_key_response(&body)?;
     *cache.write().await = Some((Instant::now() + KICK_PUBLIC_KEY_TTL, parsed.clone()));
     Ok(parsed)
+}
+
+fn parse_public_key_response(body: &[u8]) -> Result<ParsedPublicKey> {
+    let response: KickApiResponse<KickPublicKey> =
+        serde_json::from_slice(body).context("Invalid Kick public key response")?;
+    parse_public_key(&response.data.public_key)
 }
 
 fn parse_public_key(pem: &str) -> Result<ParsedPublicKey> {
@@ -426,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_public_key_before_rejecting_invalid_signature() {
+    fn parses_public_key_response_before_rejecting_invalid_signature() {
         use aws_lc_rs::signature::KeyPair as _;
         use aws_lc_rs::{rsa::KeySize, signature::RsaKeyPair};
 
@@ -435,7 +446,12 @@ mod tests {
             "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
             STANDARD.encode(key_pair.public_key().as_ref())
         );
-        let public_key = parse_public_key(&pem).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "data": {"public_key": pem},
+            "message": "OK"
+        }))
+        .unwrap();
+        let public_key = parse_public_key_response(&body).unwrap();
         let error =
             verify_webhook_signature(&public_key, b"message.timestamp.{}", &[0; 256]).unwrap_err();
         assert!(error.to_string().contains("signature verification failed"));
