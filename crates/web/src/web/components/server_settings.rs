@@ -1,5 +1,7 @@
 use crate::web::components::configuration_form::settings_section;
-use crate::web::components::ui::form::{clearable_secret_field, form_field, switch_field};
+use crate::web::components::ui::form::{
+    clearable_secret_field, field_description, form_field, switch_field,
+};
 use crate::web::components::ui::input::input;
 use rtmp_core::server::state::AppHandle;
 use topcoat::{
@@ -83,6 +85,17 @@ pub async fn server_settings(cx: &Cx) -> Result<impl View> {
                     name: "server[srt_enabled]",
                     label_text: "Enable SRT Ingest",
                     checked: config.server.srt_enabled
+                )
+            </div>
+            <div class="flex flex-col gap-1.5">
+                switch_field(
+                    control_id: "server_telemetry_enabled",
+                    name: "server[telemetry_enabled]",
+                    label_text: "Send Anonymous Usage Telemetry",
+                    checked: config.server.telemetry_enabled
+                )
+                field_description(
+                    "Sends periodic anonymous feature counts and app version. Never includes stream keys, URLs, chat text, or IP addresses. Can also be disabled via DO_NOT_TRACK=1."
                 )
             </div>
         )

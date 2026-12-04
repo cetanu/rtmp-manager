@@ -24,6 +24,8 @@ pub struct LogEntry {
 pub struct LogBuffer {
     entries: Mutex<VecDeque<LogEntry>>,
     next_id: AtomicU64,
+    error_count: AtomicU64,
+    warn_count: AtomicU64,
     sender: broadcast::Sender<LogEntry>,
 }
 
@@ -45,8 +47,18 @@ impl LogBuffer {
         Self {
             entries: Mutex::new(VecDeque::with_capacity(CAPACITY)),
             next_id: AtomicU64::new(1),
+            error_count: AtomicU64::new(0),
+            warn_count: AtomicU64::new(0),
             sender,
         }
+    }
+
+    pub fn error_count(&self) -> u64 {
+        self.error_count.load(Ordering::Relaxed)
+    }
+
+    pub fn warn_count(&self) -> u64 {
+        self.warn_count.load(Ordering::Relaxed)
     }
 
     pub fn snapshot(&self) -> Vec<LogEntry> {
@@ -79,6 +91,15 @@ pub struct LogLayer {
 impl<S: Subscriber> Layer<S> for LogLayer {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let metadata = event.metadata();
+        match *metadata.level() {
+            tracing::Level::ERROR => {
+                self.buffer.error_count.fetch_add(1, Ordering::Relaxed);
+            }
+            tracing::Level::WARN => {
+                self.buffer.warn_count.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
         self.buffer.push(LogEntry {

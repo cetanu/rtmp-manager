@@ -2,6 +2,7 @@ use crate::chat::ChatHandle;
 use crate::config::ConfigHandle;
 use crate::metrics::Metrics;
 use crate::server::stream_actor::StreamHandle;
+use crate::telemetry::Telemetry;
 use crate::webhook_audit::WebhookAudit;
 use anyhow::Result;
 use reqwest::Client;
@@ -16,6 +17,7 @@ pub struct AppHandle {
     pub chat: ChatHandle,
     pub config: ConfigHandle,
     pub metrics: Arc<Metrics>,
+    pub telemetry: Arc<Telemetry>,
     pub http_client: Client,
     pub webhook_audit: Arc<WebhookAudit>,
 }
@@ -28,9 +30,11 @@ impl AppHandle {
         listen_port: u16,
     ) -> Result<Self> {
         let initial_config = config_handle.get();
+        let telemetry = Telemetry::load_or_create(config_handle.database()).await?;
         let stream = StreamHandle::spawn(
             listen_port,
             Arc::clone(&metrics),
+            Arc::clone(&telemetry),
             http_client.clone(),
             config_handle.subscribe(),
         )
@@ -43,12 +47,19 @@ impl AppHandle {
             Arc::clone(&metrics),
             stream.subscribe_status(),
         )
-        .await?;
+        .await?
+        .with_telemetry(Arc::clone(&telemetry));
+        telemetry.spawn_reporter(
+            config_handle.clone(),
+            Arc::clone(&metrics),
+            http_client.clone(),
+        );
         let handle = Self {
             stream,
             chat,
             config: config_handle,
             metrics,
+            telemetry,
             http_client,
             webhook_audit: Arc::new(WebhookAudit::new()),
         };

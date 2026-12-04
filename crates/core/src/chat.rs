@@ -1380,11 +1380,16 @@ pub struct ChatHandle {
     sender: mpsc::Sender<ChatCommand>,
     state_rx: watch::Receiver<ChatState>,
     metrics: Arc<Metrics>,
+    telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     test_message_sequence: Arc<AtomicU64>,
     automation: automations::AutomationEngine,
 }
 
 impl ChatHandle {
+    pub fn with_telemetry(mut self, telemetry: Arc<crate::telemetry::Telemetry>) -> Self {
+        self.telemetry = Some(telemetry);
+        self
+    }
     pub fn subscribe_alerts(&self) -> tokio::sync::broadcast::Receiver<automations::alerts::Alert> {
         self.automation.subscribe_alerts()
     }
@@ -1513,6 +1518,7 @@ impl ChatHandle {
             sender,
             state_rx,
             metrics,
+            telemetry: None,
             test_message_sequence: Arc::new(AtomicU64::new(1)),
             automation: automation.clone(),
         };
@@ -1673,15 +1679,22 @@ impl ChatHandle {
         message: String,
         duration_secs: u64,
     ) -> Result<ChatInboxSnapshot> {
-        self.call(
-            |respond_to| ChatCommand::StartPomodoro {
-                message,
-                duration_secs,
-                respond_to,
-            },
-            "Chat actor dropped start_pomodoro response",
-        )
-        .await
+        let result = self
+            .call(
+                |respond_to| ChatCommand::StartPomodoro {
+                    message,
+                    duration_secs,
+                    respond_to,
+                },
+                "Chat actor dropped start_pomodoro response",
+            )
+            .await;
+        if result.is_ok()
+            && let Some(telemetry) = &self.telemetry
+        {
+            telemetry.record_focus_mode_activated();
+        }
+        result
     }
 
     pub async fn stop_pomodoro(&self) -> Result<ChatInboxSnapshot> {
@@ -1698,16 +1711,23 @@ impl ChatHandle {
         options: Vec<String>,
         results_secs: u64,
     ) -> Result<ChatInboxSnapshot> {
-        self.call(
-            |respond_to| ChatCommand::StartPoll {
-                question,
-                options,
-                results_secs,
-                respond_to,
-            },
-            "Chat actor dropped start_poll response",
-        )
-        .await
+        let result = self
+            .call(
+                |respond_to| ChatCommand::StartPoll {
+                    question,
+                    options,
+                    results_secs,
+                    respond_to,
+                },
+                "Chat actor dropped start_poll response",
+            )
+            .await;
+        if result.is_ok()
+            && let Some(telemetry) = &self.telemetry
+        {
+            telemetry.record_poll_mode_activated();
+        }
+        result
     }
 
     pub async fn stop_poll(&self) -> Result<ChatInboxSnapshot> {

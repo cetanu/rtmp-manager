@@ -318,7 +318,7 @@ fn detect_content_type(name: &str, bytes: &[u8]) -> Result<&'static str> {
     }
 }
 
-pub async fn upload(db: &toasty::Db, name: String, bytes: &[u8]) -> Result<()> {
+pub async fn upload(db: &toasty::Db, name: String, bytes: &[u8]) -> Result<&'static str> {
     validate_name(&name)?;
     let content_type = detect_content_type(&name, bytes)?;
     let library = list(db).await?;
@@ -338,7 +338,7 @@ pub async fn upload(db: &toasty::Db, name: String, bytes: &[u8]) -> Result<()> {
     })
     .exec(&mut db.clone())
     .await?;
-    Ok(())
+    Ok(content_type)
 }
 
 pub async fn validate_import(items: Vec<ExportedMedia>) -> Result<Vec<ExportedMedia>> {

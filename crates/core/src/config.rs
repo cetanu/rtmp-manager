@@ -38,6 +38,9 @@ pub struct ServerSettings {
         message = "Ingest stream key must contain only ASCII letters, numbers, hyphens, or underscores"
     )]
     pub ingest_stream_key: String,
+
+    #[serde(default = "default_true")]
+    pub telemetry_enabled: bool,
 }
 
 fn default_listen() -> SocketAddr {
@@ -69,6 +72,7 @@ impl Default for ServerSettings {
             api_listen: default_api_listen(),
             test_stream_duration_secs: default_test_stream_duration_secs(),
             ingest_stream_key: String::new(),
+            telemetry_enabled: true,
         }
     }
 }
@@ -397,6 +401,7 @@ fn merge_server(config: &mut AppConfig, form: ServerForm) -> Result<()> {
             Some(config.server.ingest_stream_key.clone()),
         )
         .unwrap_or_default(),
+        telemetry_enabled: form.telemetry_enabled,
     };
     Ok(())
 }
@@ -822,6 +827,8 @@ pub struct ServerForm {
     pub ingest_stream_key: Option<String>,
     #[serde(default)]
     pub clear_ingest_stream_key: bool,
+    #[serde(default)]
+    pub telemetry_enabled: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -956,10 +963,10 @@ impl ConfigForm {
 
 #[derive(Debug, toasty::Model)]
 #[table = "app_config"]
-struct StoredConfig {
+pub(crate) struct StoredConfig {
     #[key]
-    id: i64,
-    data: String,
+    pub(crate) id: i64,
+    pub(crate) data: String,
 }
 
 /// Toasty-backed SQLite configuration storage.
@@ -1364,6 +1371,7 @@ mod tests {
                 api_listen: "10.0.0.1:3000".parse().unwrap(),
                 test_stream_duration_secs: 15,
                 ingest_stream_key: "existing-ingest-key".into(),
+                telemetry_enabled: true,
             },
             notifications: NotificationSettings {
                 discord_webhook: Some("https://192.0.2.1/hook".into()),

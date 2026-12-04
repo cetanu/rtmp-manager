@@ -5,6 +5,7 @@ use crate::server::preview::{
     StreamState, StreamStatus, create_preview_dir, valid_preview_file_name,
 };
 use crate::server::relay::{RelayProcess, cancel_relays, run_direct_test, spawn_relay};
+use crate::telemetry::Telemetry;
 use crate::util::redact_secrets;
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
@@ -23,6 +24,7 @@ struct StagedStream {
     preview_process: Child,
     preview_failed: bool,
     published: bool,
+    published_at: Option<std::time::Instant>,
     consecutive_restart_failures: u8,
 }
 
@@ -50,6 +52,7 @@ pub struct StreamActor {
     active_relays: HashMap<String, Vec<RelayProcess>>,
     listen_port: u16,
     metrics: Arc<Metrics>,
+    telemetry: Arc<Telemetry>,
     http_client: Client,
     config_rx: watch::Receiver<Arc<AppConfig>>,
     status_tx: watch::Sender<StreamStatus>,
@@ -228,6 +231,7 @@ impl StreamActor {
             preview_process,
             preview_failed: false,
             published: false,
+            published_at: None,
             consecutive_restart_failures: 0,
         });
         // Best-effort initial playlist check; health loop refreshes it.
@@ -249,6 +253,8 @@ impl StreamActor {
             bail!("The staged stream is already published");
         }
         stream.published = true;
+        stream.published_at = Some(std::time::Instant::now());
+        self.telemetry.record_stream_started();
         let stream_key = stream.stream_key.clone();
 
         let config = self.config_rx.borrow().clone();
@@ -302,6 +308,9 @@ impl StreamActor {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("No stream is currently staged"))?;
         stream.published = false;
+        if let Some(started) = stream.published_at.take() {
+            self.telemetry.record_stream_duration(started.elapsed());
+        }
         let stream_key = stream.stream_key.clone();
 
         if let Some(relays) = self.active_relays.remove(&stream_key) {
@@ -327,6 +336,9 @@ impl StreamActor {
 
     async fn end_current_stream(&mut self) {
         if let Some(mut stream) = self.staged.take() {
+            if let Some(started) = stream.published_at.take() {
+                self.telemetry.record_stream_duration(started.elapsed());
+            }
             let _ = stream.preview_process.kill().await;
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;
@@ -345,6 +357,9 @@ impl StreamActor {
 
     async fn cleanup(&mut self) {
         if let Some(mut stream) = self.staged.take() {
+            if let Some(started) = stream.published_at.take() {
+                self.telemetry.record_stream_duration(started.elapsed());
+            }
             let _ = stream.preview_process.kill().await;
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;
@@ -442,6 +457,7 @@ impl StreamHandle {
     pub async fn spawn(
         listen_port: u16,
         metrics: Arc<Metrics>,
+        telemetry: Arc<Telemetry>,
         http_client: Client,
         config_rx: watch::Receiver<Arc<AppConfig>>,
     ) -> Result<Self> {
@@ -482,6 +498,7 @@ impl StreamHandle {
             active_relays: HashMap::new(),
             listen_port,
             metrics,
+            telemetry,
             http_client,
             config_rx,
             status_tx,

@@ -390,6 +390,7 @@ async fn get_config(cx: &Cx) -> Result<Response> {
         .await
         .map_err(topcoat::Error::from_anyhow)
         .map_err(internal_server_error)?;
+    app.telemetry.record_config_export_redacted();
     (
         [(topcoat::router::header::CACHE_CONTROL, "no-store, private")],
         Json(exported),
@@ -454,6 +455,7 @@ async fn export_config_secrets(cx: &Cx, body: Bytes) -> Result<Response> {
     .await
     .map_err(|_| bad_request("Backup export failed"))?
     .map_err(|_| bad_request("Unable to export: check your backup passphrase"))?;
+    app.telemetry.record_config_export_encrypted();
     (
         [
             (topcoat::router::header::CACHE_CONTROL, "no-store, private"),

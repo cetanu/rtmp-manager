@@ -141,9 +141,10 @@ async fn upload_alert_media(cx: &Cx, mut multipart: Multipart) -> Result<Respons
         }
         let name = field.file_name().unwrap_or_default().to_owned();
         let bytes = field.bytes().await?;
-        alerts::upload(app.config.database(), name, &bytes)
+        let content_type = alerts::upload(app.config.database(), name, &bytes)
             .await
             .map_err(|e| bad_request(e.to_string()))?;
+        app.telemetry.record_media_upload(content_type, bytes.len());
         return media_library_response(cx).await;
     }
     Err(bad_request("Select a media file").into())

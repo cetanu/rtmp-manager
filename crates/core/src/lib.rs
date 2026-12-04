@@ -6,5 +6,6 @@ pub mod log_buffer;
 pub mod metrics;
 pub mod notifications;
 pub mod server;
+pub mod telemetry;
 pub mod util;
 pub mod webhook_audit;

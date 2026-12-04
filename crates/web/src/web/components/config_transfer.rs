@@ -106,12 +106,13 @@ pub async fn config_transfer(cx: &Cx) -> Result<impl View> {
 pub async fn exported_config(cx: &Cx, open: bool) -> Result<impl View> {
     let app: &AppHandle = context(cx);
     let config_json = if open {
-        Some(
-            app.config
-                .export_json()
-                .await
-                .map_err(topcoat::Error::from_anyhow)?,
-        )
+        let json = app
+            .config
+            .export_json()
+            .await
+            .map_err(topcoat::Error::from_anyhow)?;
+        app.telemetry.record_config_export_redacted();
+        Some(json)
     } else {
         None
     };
