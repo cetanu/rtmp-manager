@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.13](https://github.com/cetanu/rtmp-manager/compare/v0.12.12...v0.12.13) - 2026-12-04
+
+### Added
+
+- cut back on telemetry, focus on what will help dev
+
+### Fixed
+
+- show actual error for failed procedure
+- hardcode posthog public api key
+- *(kick)* decode webhook public key response
+
+### Other
+
+- clippy lints
+- formatting
+- move telemetry to its own panel
+
 ## [0.12.12](https://github.com/cetanu/rtmp-manager/compare/v0.12.11...v0.12.12) - 2026-12-04
 
 ### Added
