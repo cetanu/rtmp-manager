@@ -249,7 +249,9 @@ impl CumulativeTotals {
         Self {
             streams_started: telemetry.streams_started.load(Ordering::Relaxed),
             chat_overlay_connections: telemetry.chat_overlay_connections.load(Ordering::Relaxed),
-            alerts_overlay_connections: telemetry.alerts_overlay_connections.load(Ordering::Relaxed),
+            alerts_overlay_connections: telemetry
+                .alerts_overlay_connections
+                .load(Ordering::Relaxed),
             automations_executed: metrics.current_automations_executed(),
             automations_failed: metrics.current_automations_failed(),
             relay_failures: telemetry.relay_failures.load(Ordering::Relaxed),
@@ -355,10 +357,7 @@ async fn build_properties(
             .await
             .map(|items| items.iter().filter(|a| a.enabled).count())
             .unwrap_or(0);
-        let media_total_count = alerts::list(db)
-            .await
-            .map(|items| items.len())
-            .unwrap_or(0);
+        let media_total_count = alerts::list(db).await.map(|items| items.len()).unwrap_or(0);
         (Some(automations_enabled), Some(media_total_count))
     } else {
         (None, None)
@@ -372,8 +371,7 @@ async fn build_properties(
         arch: include_environment.then_some(std::env::consts::ARCH),
         ffmpeg_major_version: include_environment.then(|| telemetry.ffmpeg_major_version.clone()),
         streams_started: include_usage.then_some(deltas.streams_started),
-        targets_enabled: include_usage
-            .then(|| config.targets.iter().filter(|t| t.enabled).count()),
+        targets_enabled: include_usage.then(|| config.targets.iter().filter(|t| t.enabled).count()),
         automations_enabled,
         automations_executed: include_usage.then_some(deltas.automations_executed),
         media_total_count,

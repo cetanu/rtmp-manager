@@ -27,7 +27,9 @@ pub async fn telemetry_settings(cx: &Cx) -> Result<impl View> {
                     )
                 </div>
                 <div class="flex flex-col gap-3 border-l border-border pl-4">
-                    <div class="hud-label text-muted-foreground">"Included categories"</div>
+                    <div class="hud-label text-muted-foreground">
+                        "Included categories"
+                    </div>
                     <div class="flex flex-col gap-1">
                         switch_field(
                             control_id: "server_telemetry_environment",
@@ -35,9 +37,7 @@ pub async fn telemetry_settings(cx: &Cx) -> Result<impl View> {
                             label_text: "Environment",
                             checked: config.server.telemetry_environment
                         )
-                        field_description(
-                            "OS, CPU architecture, FFmpeg major version"
-                        )
+                        field_description("OS, CPU architecture, FFmpeg major version")
                     </div>
                     <div class="flex flex-col gap-1">
                         switch_field(

@@ -29,11 +29,7 @@ pub fn spawn_relay(
 ) -> RelayProcess {
     let (cancel, cancel_rx) = watch::channel(false);
     let task = tokio::spawn(supervise_relay(
-        metrics,
-        telemetry,
-        source_url,
-        target,
-        cancel_rx,
+        metrics, telemetry, source_url, target, cancel_rx,
     ));
     RelayProcess { cancel, task }
 }
