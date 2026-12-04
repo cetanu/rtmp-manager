@@ -3090,7 +3090,7 @@ dependencies = [
 
 [[package]]
 name = "rtmp-core"
-version = "0.12.12"
+version = "0.12.13"
 dependencies = [
  "age",
  "anyhow",
@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "rtmp-proxy"
-version = "0.12.12"
+version = "0.12.13"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3151,7 +3151,7 @@ dependencies = [
 
 [[package]]
 name = "rtmp-web"
-version = "0.12.12"
+version = "0.12.13"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
