@@ -1,19 +1,17 @@
 use crate::web::components::configuration_form::settings_section;
-use crate::web::components::ui::floating::{FloatingAlign, FloatingSide};
 use crate::web::components::ui::form::{field_description, switch_field};
-use crate::web::components::ui::popover::{popover, popover_content, popover_trigger};
 use rtmp_core::server::state::AppHandle;
 use topcoat::{
     Result,
     context::{Cx, context},
-    view::{View, attributes, component, element_id, view},
+    view::{View, component, element_id, view},
 };
 
 #[component]
 pub async fn telemetry_settings(cx: &Cx) -> Result<impl View> {
     let app: &AppHandle = context(cx);
     let config = app.config.get();
-    let details_id = element_id(cx);
+    let _details_id = element_id(cx);
     Ok(view! {
         settings_section(
             title: "Telemetry",
