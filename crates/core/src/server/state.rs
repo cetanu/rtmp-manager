@@ -49,11 +49,7 @@ impl AppHandle {
         )
         .await?
         .with_telemetry(Arc::clone(&telemetry));
-        telemetry.spawn_reporter(
-            config_handle.clone(),
-            Arc::clone(&metrics),
-            http_client.clone(),
-        );
+        telemetry.spawn_reporter(config_handle.clone(), Arc::clone(&metrics));
         let handle = Self {
             stream,
             chat,

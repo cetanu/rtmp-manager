@@ -30,6 +30,8 @@ parking_lot = "0.12"
 aws-lc-rs = "1.17.3"
 srt-tokio = "0.4.4"
 jmespath = "0.5.0"
+uuid = "1"
+mixpanel-rs = "0.3.1"
 
 
 [dev-dependencies]

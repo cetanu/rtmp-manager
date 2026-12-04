@@ -4,14 +4,13 @@ use rtmp_core::server::state::AppHandle;
 use topcoat::{
     Result,
     context::{Cx, context},
-    view::{View, component, element_id, view},
+    view::{View, component, view},
 };
 
 #[component]
 pub async fn telemetry_settings(cx: &Cx) -> Result<impl View> {
     let app: &AppHandle = context(cx);
     let config = app.config.get();
-    let _details_id = element_id(cx);
     Ok(view! {
         settings_section(
             title: "Telemetry",
