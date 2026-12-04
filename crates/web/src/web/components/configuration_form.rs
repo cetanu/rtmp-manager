@@ -6,6 +6,7 @@ use crate::web::components::chat_settings::{
 use crate::web::components::notifications::notifications;
 use crate::web::components::server_settings::server_settings;
 use crate::web::components::targets::targets;
+use crate::web::components::telemetry_settings::telemetry_settings;
 use crate::web::components::web_auth::web_auth;
 use topcoat::context::Cx;
 use topcoat::{
@@ -19,6 +20,7 @@ const SETTINGS_SECTIONS: &[(&str, &str)] = &[
     ("platforms", "Platforms"),
     ("chat-tools", "Chat & overlays"),
     ("notifications", "Notifications"),
+    ("telemetry", "Telemetry"),
 ];
 
 #[component]
@@ -93,6 +95,9 @@ pub async fn configuration_form(cx: &Cx, active_page: &'static str) -> Result<im
                                     }
                                     "notifications" => {
                                         notifications()
+                                    }
+                                    "telemetry" => {
+                                        telemetry_settings()
                                     }
                                     _ => {
 

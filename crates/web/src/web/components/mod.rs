@@ -16,6 +16,7 @@ pub mod publishing_controls;
 pub mod server_settings;
 pub mod stream_preview;
 pub mod targets;
+pub mod telemetry_settings;
 pub mod ui;
 pub mod web_auth;
 pub mod webhook_audit;
