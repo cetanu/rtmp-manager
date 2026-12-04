@@ -110,6 +110,10 @@ impl Metrics {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
+        self.record_sample_at(timestamp_ms);
+    }
+
+    fn record_sample_at(&self, timestamp_ms: u128) {
         let bytes = self.ingest_bytes.load(Ordering::Relaxed);
         let previous = self.last_sample_ingest_bytes.swap(bytes, Ordering::Relaxed);
         let now_ms: u64 = timestamp_ms
@@ -259,7 +263,6 @@ impl TargetBitrate {
 #[cfg(test)]
 mod tests {
     use super::{Metrics, calculate_ingest_bps};
-    use std::sync::atomic::Ordering;
 
     #[test]
     fn chat_outcomes_are_included_in_history_and_live_samples() {
@@ -285,15 +288,12 @@ mod tests {
         let metrics = Metrics::default();
         metrics.add_chat_messages_received(3);
         metrics.add_ingest_bytes(125);
-        metrics.record_sample();
+        metrics.record_sample_at(1_000);
         assert_eq!(metrics.history()[0].ingest_bps, 0);
         assert_eq!(metrics.history()[0].chat_messages_received, 3);
 
-        metrics
-            .last_sample_timestamp_ms
-            .fetch_sub(1_000, Ordering::Relaxed);
         metrics.add_ingest_bytes(125);
-        metrics.record_sample();
+        metrics.record_sample_at(2_000);
         assert_eq!(metrics.history()[1].ingest_bps, 1_000);
     }
 
