@@ -41,6 +41,15 @@ pub struct ServerSettings {
 
     #[serde(default = "default_true")]
     pub telemetry_enabled: bool,
+
+    #[serde(default = "default_true")]
+    pub telemetry_environment: bool,
+
+    #[serde(default = "default_true")]
+    pub telemetry_usage: bool,
+
+    #[serde(default = "default_true")]
+    pub telemetry_errors: bool,
 }
 
 fn default_listen() -> SocketAddr {
@@ -73,6 +82,9 @@ impl Default for ServerSettings {
             test_stream_duration_secs: default_test_stream_duration_secs(),
             ingest_stream_key: String::new(),
             telemetry_enabled: true,
+            telemetry_environment: true,
+            telemetry_usage: true,
+            telemetry_errors: true,
         }
     }
 }
@@ -402,6 +414,9 @@ fn merge_server(config: &mut AppConfig, form: ServerForm) -> Result<()> {
         )
         .unwrap_or_default(),
         telemetry_enabled: form.telemetry_enabled,
+        telemetry_environment: form.telemetry_environment,
+        telemetry_usage: form.telemetry_usage,
+        telemetry_errors: form.telemetry_errors,
     };
     Ok(())
 }
@@ -829,6 +844,12 @@ pub struct ServerForm {
     pub clear_ingest_stream_key: bool,
     #[serde(default)]
     pub telemetry_enabled: bool,
+    #[serde(default)]
+    pub telemetry_environment: bool,
+    #[serde(default)]
+    pub telemetry_usage: bool,
+    #[serde(default)]
+    pub telemetry_errors: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1372,6 +1393,9 @@ mod tests {
                 test_stream_duration_secs: 15,
                 ingest_stream_key: "existing-ingest-key".into(),
                 telemetry_enabled: true,
+                telemetry_environment: true,
+                telemetry_usage: true,
+                telemetry_errors: true,
             },
             notifications: NotificationSettings {
                 discord_webhook: Some("https://192.0.2.1/hook".into()),

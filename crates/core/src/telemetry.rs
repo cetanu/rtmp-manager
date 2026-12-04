@@ -1,20 +1,20 @@
 //! Anonymous, opt-out product telemetry sent to PostHog.
 //!
 //! No PII, secrets, URLs, stream keys, usernames, chat text, or raw error
-//! messages are ever collected. Only aggregate counts, booleans, app version,
-//! and OS/architecture are reported on a periodic heartbeat.
+//! messages are ever collected. Each telemetry category (environment, feature
+//! usage, and error categories) can be individually toggled in Settings.
 
-use crate::chat::automations::{self, AutomationTrigger, alerts};
+use crate::chat::automations::{self, alerts};
 use crate::config::{ConfigHandle, StoredConfig};
-use crate::log_buffer;
 use crate::metrics::Metrics;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -26,6 +26,7 @@ const STARTUP_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(6);
+const FFMPEG_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 struct ReporterHandle {
@@ -85,44 +86,41 @@ pub fn env_opted_out() -> bool {
     false
 }
 
-/// Shared, lock-free usage counters recorded across the application.
+/// Shared, lock-free usage and error counters recorded across the application.
 #[derive(Debug)]
 pub struct Telemetry {
     installation_id: String,
-    started_at: Instant,
+    ffmpeg_major_version: String,
     streams_started: AtomicU64,
-    stream_duration_secs: AtomicU64,
-    focus_mode_activations: AtomicU64,
-    poll_mode_activations: AtomicU64,
-    media_uploads_image: AtomicU64,
-    media_uploads_video: AtomicU64,
-    media_uploads_audio: AtomicU64,
-    media_uploaded_bytes: AtomicU64,
-    config_exports_redacted: AtomicU64,
-    config_exports_encrypted: AtomicU64,
+    chat_overlay_connections: AtomicU64,
+    alerts_overlay_connections: AtomicU64,
+    relay_failures: AtomicU64,
+    preview_failures: AtomicU64,
+    chat_errors: AtomicU64,
     reporter: Mutex<Option<ReporterHandle>>,
 }
 
 impl Telemetry {
     pub async fn load_or_create(db: &toasty::Db) -> Result<Arc<Self>> {
         let installation_id = load_or_create_installation_id(db).await?;
-        Ok(Arc::new(Self::with_installation_id(installation_id)))
+        let ffmpeg_major_version = detect_ffmpeg_major_version().await;
+        Ok(Arc::new(Self::new(installation_id, ffmpeg_major_version)))
     }
 
     pub fn with_installation_id(installation_id: String) -> Self {
+        Self::new(installation_id, "unknown".to_owned())
+    }
+
+    fn new(installation_id: String, ffmpeg_major_version: String) -> Self {
         Self {
             installation_id,
-            started_at: Instant::now(),
+            ffmpeg_major_version,
             streams_started: AtomicU64::new(0),
-            stream_duration_secs: AtomicU64::new(0),
-            focus_mode_activations: AtomicU64::new(0),
-            poll_mode_activations: AtomicU64::new(0),
-            media_uploads_image: AtomicU64::new(0),
-            media_uploads_video: AtomicU64::new(0),
-            media_uploads_audio: AtomicU64::new(0),
-            media_uploaded_bytes: AtomicU64::new(0),
-            config_exports_redacted: AtomicU64::new(0),
-            config_exports_encrypted: AtomicU64::new(0),
+            chat_overlay_connections: AtomicU64::new(0),
+            alerts_overlay_connections: AtomicU64::new(0),
+            relay_failures: AtomicU64::new(0),
+            preview_failures: AtomicU64::new(0),
+            chat_errors: AtomicU64::new(0),
             reporter: Mutex::new(None),
         }
     }
@@ -135,38 +133,26 @@ impl Telemetry {
         self.streams_started.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_stream_duration(&self, duration: Duration) {
-        self.stream_duration_secs
-            .fetch_add(duration.as_secs(), Ordering::Relaxed);
-    }
-
-    pub fn record_focus_mode_activated(&self) {
-        self.focus_mode_activations.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_poll_mode_activated(&self) {
-        self.poll_mode_activations.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_media_upload(&self, content_type: &str, bytes: usize) {
-        if content_type.starts_with("image/") {
-            self.media_uploads_image.fetch_add(1, Ordering::Relaxed);
-        } else if content_type.starts_with("video/") {
-            self.media_uploads_video.fetch_add(1, Ordering::Relaxed);
-        } else if content_type.starts_with("audio/") {
-            self.media_uploads_audio.fetch_add(1, Ordering::Relaxed);
-        }
-        self.media_uploaded_bytes
-            .fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    pub fn record_config_export_redacted(&self) {
-        self.config_exports_redacted.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_config_export_encrypted(&self) {
-        self.config_exports_encrypted
+    pub fn record_chat_overlay_connected(&self) {
+        self.chat_overlay_connections
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_alerts_overlay_connected(&self) {
+        self.alerts_overlay_connections
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_relay_failure(&self) {
+        self.relay_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_preview_failure(&self) {
+        self.preview_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_chat_error(&self) {
+        self.chat_errors.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Spawns the background PostHog heartbeat reporter task.
@@ -248,48 +234,28 @@ impl Telemetry {
 #[derive(Debug, Default, Clone, Copy)]
 struct CumulativeTotals {
     streams_started: u64,
-    stream_duration_secs: u64,
-    errors_count: u64,
-    warnings_count: u64,
-    webhooks_received: u64,
-    webhooks_rejected: u64,
+    chat_overlay_connections: u64,
+    alerts_overlay_connections: u64,
     automations_executed: u64,
     automations_failed: u64,
-    chat_messages_received: u64,
-    media_uploads_image: u64,
-    media_uploads_video: u64,
-    media_uploads_audio: u64,
-    media_uploaded_bytes: u64,
-    focus_mode_activations: u64,
-    poll_mode_activations: u64,
-    config_exports_redacted: u64,
-    config_exports_encrypted: u64,
+    relay_failures: u64,
+    preview_failures: u64,
+    chat_errors: u64,
+    webhooks_rejected: u64,
 }
 
 impl CumulativeTotals {
     fn snapshot(telemetry: &Telemetry, metrics: &Metrics) -> Self {
-        let (errors_count, warnings_count) = log_buffer::global()
-            .map(|buf| (buf.error_count(), buf.warn_count()))
-            .unwrap_or((0, 0));
-
         Self {
             streams_started: telemetry.streams_started.load(Ordering::Relaxed),
-            stream_duration_secs: telemetry.stream_duration_secs.load(Ordering::Relaxed),
-            errors_count,
-            warnings_count,
-            webhooks_received: metrics.current_webhooks_received(),
-            webhooks_rejected: metrics.current_webhooks_rejected(),
+            chat_overlay_connections: telemetry.chat_overlay_connections.load(Ordering::Relaxed),
+            alerts_overlay_connections: telemetry.alerts_overlay_connections.load(Ordering::Relaxed),
             automations_executed: metrics.current_automations_executed(),
             automations_failed: metrics.current_automations_failed(),
-            chat_messages_received: metrics.current_chat_messages_received(),
-            media_uploads_image: telemetry.media_uploads_image.load(Ordering::Relaxed),
-            media_uploads_video: telemetry.media_uploads_video.load(Ordering::Relaxed),
-            media_uploads_audio: telemetry.media_uploads_audio.load(Ordering::Relaxed),
-            media_uploaded_bytes: telemetry.media_uploaded_bytes.load(Ordering::Relaxed),
-            focus_mode_activations: telemetry.focus_mode_activations.load(Ordering::Relaxed),
-            poll_mode_activations: telemetry.poll_mode_activations.load(Ordering::Relaxed),
-            config_exports_redacted: telemetry.config_exports_redacted.load(Ordering::Relaxed),
-            config_exports_encrypted: telemetry.config_exports_encrypted.load(Ordering::Relaxed),
+            relay_failures: telemetry.relay_failures.load(Ordering::Relaxed),
+            preview_failures: telemetry.preview_failures.load(Ordering::Relaxed),
+            chat_errors: telemetry.chat_errors.load(Ordering::Relaxed),
+            webhooks_rejected: metrics.current_webhooks_rejected(),
         }
     }
 
@@ -298,50 +264,26 @@ impl CumulativeTotals {
             streams_started: self
                 .streams_started
                 .saturating_sub(previous.streams_started),
-            stream_duration_secs: self
-                .stream_duration_secs
-                .saturating_sub(previous.stream_duration_secs),
-            errors_count: self.errors_count.saturating_sub(previous.errors_count),
-            warnings_count: self.warnings_count.saturating_sub(previous.warnings_count),
-            webhooks_received: self
-                .webhooks_received
-                .saturating_sub(previous.webhooks_received),
-            webhooks_rejected: self
-                .webhooks_rejected
-                .saturating_sub(previous.webhooks_rejected),
+            chat_overlay_connections: self
+                .chat_overlay_connections
+                .saturating_sub(previous.chat_overlay_connections),
+            alerts_overlay_connections: self
+                .alerts_overlay_connections
+                .saturating_sub(previous.alerts_overlay_connections),
             automations_executed: self
                 .automations_executed
                 .saturating_sub(previous.automations_executed),
             automations_failed: self
                 .automations_failed
                 .saturating_sub(previous.automations_failed),
-            chat_messages_received: self
-                .chat_messages_received
-                .saturating_sub(previous.chat_messages_received),
-            media_uploads_image: self
-                .media_uploads_image
-                .saturating_sub(previous.media_uploads_image),
-            media_uploads_video: self
-                .media_uploads_video
-                .saturating_sub(previous.media_uploads_video),
-            media_uploads_audio: self
-                .media_uploads_audio
-                .saturating_sub(previous.media_uploads_audio),
-            media_uploaded_bytes: self
-                .media_uploaded_bytes
-                .saturating_sub(previous.media_uploaded_bytes),
-            focus_mode_activations: self
-                .focus_mode_activations
-                .saturating_sub(previous.focus_mode_activations),
-            poll_mode_activations: self
-                .poll_mode_activations
-                .saturating_sub(previous.poll_mode_activations),
-            config_exports_redacted: self
-                .config_exports_redacted
-                .saturating_sub(previous.config_exports_redacted),
-            config_exports_encrypted: self
-                .config_exports_encrypted
-                .saturating_sub(previous.config_exports_encrypted),
+            relay_failures: self.relay_failures.saturating_sub(previous.relay_failures),
+            preview_failures: self
+                .preview_failures
+                .saturating_sub(previous.preview_failures),
+            chat_errors: self.chat_errors.saturating_sub(previous.chat_errors),
+            webhooks_rejected: self
+                .webhooks_rejected
+                .saturating_sub(previous.webhooks_rejected),
         }
     }
 }
@@ -356,50 +298,45 @@ struct PostHogCapturePayload<'a> {
 
 #[derive(Debug, Serialize)]
 struct TelemetryProperties {
-    #[serde(rename = "$ip")]
-    ip: Option<&'static str>,
+    #[serde(rename = "$geoip_disable")]
+    geoip_disable: bool,
     #[serde(rename = "$process_person_profile")]
     process_person_profile: bool,
     app_version: &'static str,
-    os: &'static str,
-    arch: &'static str,
-    uptime_secs: u64,
-    // Config snapshot
-    targets_total: usize,
-    targets_enabled: usize,
-    srt_enabled: bool,
-    chat_queue_enabled: bool,
-    chat_twitch_configured: bool,
-    chat_youtube_enabled: bool,
-    chat_x_webhook_enabled: bool,
-    chat_kick_webhook_enabled: bool,
-    // Automation & media library snapshot
-    automations_total: usize,
-    automations_enabled: usize,
-    automations_chat_count: usize,
-    automations_webhook_count: usize,
-    media_total_count: usize,
-    media_image_count: usize,
-    media_video_count: usize,
-    media_audio_count: usize,
-    // Period deltas
-    streams_started: u64,
-    stream_duration_secs: u64,
-    errors_count: u64,
-    warnings_count: u64,
-    webhooks_received: u64,
-    webhooks_rejected: u64,
-    automations_executed: u64,
-    automations_failed: u64,
-    chat_messages_received: u64,
-    media_uploads_image: u64,
-    media_uploads_video: u64,
-    media_uploads_audio: u64,
-    media_uploaded_bytes: u64,
-    focus_mode_activations: u64,
-    poll_mode_activations: u64,
-    config_exports_redacted: u64,
-    config_exports_encrypted: u64,
+
+    // Environment (toggled via `server.telemetry_environment`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    os: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arch: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ffmpeg_major_version: Option<String>,
+
+    // Feature usage (toggled via `server.telemetry_usage`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    streams_started: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    targets_enabled: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automations_enabled: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automations_executed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_total_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_overlay_connected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alerts_overlay_connected: Option<bool>,
+
+    // Error categories (toggled via `server.telemetry_errors`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay_failures: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_failures: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    automations_failed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_errors: Option<u64>,
 }
 
 async fn build_properties(
@@ -408,91 +345,45 @@ async fn build_properties(
     deltas: CumulativeTotals,
 ) -> TelemetryProperties {
     let config = config_handle.get();
-    let db = config_handle.database();
+    let include_environment = config.server.telemetry_environment;
+    let include_usage = config.server.telemetry_usage;
+    let include_errors = config.server.telemetry_errors;
 
-    let (automations_total, automations_enabled, automations_chat_count, automations_webhook_count) =
-        match automations::export_all(db).await {
-            Ok(items) => {
-                let total = items.len();
-                let enabled = items.iter().filter(|a| a.enabled).count();
-                let chat = items
-                    .iter()
-                    .filter(|a| a.trigger == AutomationTrigger::Chat)
-                    .count();
-                let webhook = items
-                    .iter()
-                    .filter(|a| a.trigger == AutomationTrigger::Webhook)
-                    .count();
-                (total, enabled, chat, webhook)
-            }
-            Err(_) => (0, 0, 0, 0),
-        };
-
-    let (media_total_count, media_image_count, media_video_count, media_audio_count) =
-        match alerts::list(db).await {
-            Ok(items) => {
-                let total = items.len();
-                let image = items
-                    .iter()
-                    .filter(|m| m.content_type.starts_with("image/"))
-                    .count();
-                let video = items
-                    .iter()
-                    .filter(|m| m.content_type.starts_with("video/"))
-                    .count();
-                let audio = items
-                    .iter()
-                    .filter(|m| m.content_type.starts_with("audio/"))
-                    .count();
-                (total, image, video, audio)
-            }
-            Err(_) => (0, 0, 0, 0),
-        };
+    let (automations_enabled, media_total_count) = if include_usage {
+        let db = config_handle.database();
+        let automations_enabled = automations::export_all(db)
+            .await
+            .map(|items| items.iter().filter(|a| a.enabled).count())
+            .unwrap_or(0);
+        let media_total_count = alerts::list(db)
+            .await
+            .map(|items| items.len())
+            .unwrap_or(0);
+        (Some(automations_enabled), Some(media_total_count))
+    } else {
+        (None, None)
+    };
 
     TelemetryProperties {
-        ip: None,
+        geoip_disable: true,
         process_person_profile: false,
         app_version: env!("CARGO_PKG_VERSION"),
-        os: std::env::consts::OS,
-        arch: std::env::consts::ARCH,
-        uptime_secs: telemetry.started_at.elapsed().as_secs(),
-        targets_total: config.targets.len(),
-        targets_enabled: config.targets.iter().filter(|t| t.enabled).count(),
-        srt_enabled: config.server.srt_enabled,
-        chat_queue_enabled: config.chat.queue_mode,
-        chat_twitch_configured: config
-            .chat
-            .twitch_channel
-            .as_deref()
-            .is_some_and(|c| !c.trim().is_empty()),
-        chat_youtube_enabled: config.chat.youtube_polling_enabled,
-        chat_x_webhook_enabled: config.chat.x_webhook_enabled,
-        chat_kick_webhook_enabled: config.chat.kick_webhook_enabled,
-        automations_total,
+        os: include_environment.then_some(std::env::consts::OS),
+        arch: include_environment.then_some(std::env::consts::ARCH),
+        ffmpeg_major_version: include_environment.then(|| telemetry.ffmpeg_major_version.clone()),
+        streams_started: include_usage.then_some(deltas.streams_started),
+        targets_enabled: include_usage
+            .then(|| config.targets.iter().filter(|t| t.enabled).count()),
         automations_enabled,
-        automations_chat_count,
-        automations_webhook_count,
+        automations_executed: include_usage.then_some(deltas.automations_executed),
         media_total_count,
-        media_image_count,
-        media_video_count,
-        media_audio_count,
-        streams_started: deltas.streams_started,
-        stream_duration_secs: deltas.stream_duration_secs,
-        errors_count: deltas.errors_count,
-        warnings_count: deltas.warnings_count,
-        webhooks_received: deltas.webhooks_received,
-        webhooks_rejected: deltas.webhooks_rejected,
-        automations_executed: deltas.automations_executed,
-        automations_failed: deltas.automations_failed,
-        chat_messages_received: deltas.chat_messages_received,
-        media_uploads_image: deltas.media_uploads_image,
-        media_uploads_video: deltas.media_uploads_video,
-        media_uploads_audio: deltas.media_uploads_audio,
-        media_uploaded_bytes: deltas.media_uploaded_bytes,
-        focus_mode_activations: deltas.focus_mode_activations,
-        poll_mode_activations: deltas.poll_mode_activations,
-        config_exports_redacted: deltas.config_exports_redacted,
-        config_exports_encrypted: deltas.config_exports_encrypted,
+        chat_overlay_connected: include_usage.then_some(deltas.chat_overlay_connections > 0),
+        alerts_overlay_connected: include_usage.then_some(deltas.alerts_overlay_connections > 0),
+        relay_failures: include_errors.then_some(deltas.relay_failures),
+        preview_failures: include_errors.then_some(deltas.preview_failures),
+        automations_failed: include_errors.then_some(deltas.automations_failed),
+        chat_errors: include_errors
+            .then_some(deltas.chat_errors.saturating_add(deltas.webhooks_rejected)),
     }
 }
 
@@ -506,7 +397,10 @@ async fn send_event(
     last_reported: &mut CumulativeTotals,
 ) -> bool {
     if !config_handle.get().server.telemetry_enabled {
-        tracing::debug!(event = event_name, "Telemetry skipped: disabled in server settings");
+        tracing::debug!(
+            event = event_name,
+            "Telemetry skipped: disabled in server settings"
+        );
         return false;
     }
 
@@ -634,6 +528,50 @@ async fn run_reporter_loop(
     }
 }
 
+async fn detect_ffmpeg_major_version() -> String {
+    let output = tokio::time::timeout(
+        FFMPEG_VERSION_TIMEOUT,
+        tokio::process::Command::new("ffmpeg")
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await;
+
+    match output {
+        Ok(Ok(out)) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_ffmpeg_major_version(&stdout)
+        }
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => "missing".to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn parse_ffmpeg_major_version(stdout: &str) -> String {
+    let Some(first_line) = stdout.lines().next() else {
+        return "unknown".to_owned();
+    };
+    let Some(rest) = first_line.strip_prefix("ffmpeg version ") else {
+        return "unknown".to_owned();
+    };
+    let Some(token) = rest.split_whitespace().next() else {
+        return "unknown".to_owned();
+    };
+    let normalized = token.strip_prefix('n').unwrap_or(token);
+    if normalized.starts_with("N-") || normalized.eq_ignore_ascii_case("git") {
+        return "git".to_owned();
+    }
+    let major = normalized.split('.').next().unwrap_or("");
+    if !major.is_empty() && major.chars().all(|c| c.is_ascii_digit()) {
+        major.to_owned()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
 async fn load_or_create_installation_id(db: &toasty::Db) -> Result<String> {
     let mut database = db.clone();
     if let Some(record) =
@@ -735,6 +673,24 @@ mod tests {
         assert_ne!(id, generate_uuid_v4().unwrap());
     }
 
+    #[test]
+    fn parses_ffmpeg_major_versions() {
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version 7.1.1 Copyright (c) 2000-2024"),
+            "7"
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version n6.1.2-1ubuntu1 Copyright"),
+            "6"
+        );
+        assert_eq!(
+            parse_ffmpeg_major_version("ffmpeg version N-117482-g1234567890 Copyright"),
+            "git"
+        );
+        assert_eq!(parse_ffmpeg_major_version(""), "unknown");
+        assert_eq!(parse_ffmpeg_major_version("unexpected output"), "unknown");
+    }
+
     #[tokio::test]
     async fn installation_id_persists_across_reloads_and_excludes_config_export() {
         let db_path = temp_db_path("telemetry-id");
@@ -755,7 +711,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn properties_reflect_snapshots_and_deltas() {
+    async fn properties_reflect_snapshots_deltas_and_category_toggles() {
         let db_path = temp_db_path("telemetry-props");
         let db = crate::db::connect(&db_path).await.unwrap();
         crate::db::run_migrations(&db).await.unwrap();
@@ -763,52 +719,69 @@ mod tests {
             .await
             .unwrap();
 
-        let telemetry = Telemetry::load_or_create(&db).await.unwrap();
+        let telemetry = Telemetry::new("test-id".into(), "7".into());
         let metrics = Metrics::default();
 
         telemetry.record_stream_started();
-        telemetry.record_stream_duration(Duration::from_secs(125));
-        telemetry.record_focus_mode_activated();
-        telemetry.record_poll_mode_activated();
-        telemetry.record_media_upload("image/png", 2048);
-        telemetry.record_media_upload("video/mp4", 4096);
-        telemetry.record_media_upload("audio/mpeg", 1024);
-        telemetry.record_config_export_redacted();
-        telemetry.record_config_export_encrypted();
-        metrics.add_webhooks_received(7);
+        telemetry.record_chat_overlay_connected();
+        telemetry.record_alerts_overlay_connected();
+        telemetry.record_relay_failure();
+        telemetry.record_preview_failure();
+        telemetry.record_chat_error();
         metrics.add_webhooks_rejected(2);
         metrics.add_automations_executed(5);
         metrics.add_automations_failed(1);
-        metrics.add_chat_messages_received(42);
 
         let baseline = CumulativeTotals::default();
         let current = CumulativeTotals::snapshot(&telemetry, &metrics);
         let deltas = current.delta_since(&baseline);
         let props = build_properties(&telemetry, &config_handle, deltas).await;
 
-        assert_eq!(props.streams_started, 1);
-        assert_eq!(props.stream_duration_secs, 125);
-        assert_eq!(props.focus_mode_activations, 1);
-        assert_eq!(props.poll_mode_activations, 1);
-        assert_eq!(props.media_uploads_image, 1);
-        assert_eq!(props.media_uploads_video, 1);
-        assert_eq!(props.media_uploads_audio, 1);
-        assert_eq!(props.media_uploaded_bytes, 7168);
-        assert_eq!(props.config_exports_redacted, 1);
-        assert_eq!(props.config_exports_encrypted, 1);
-        assert_eq!(props.webhooks_received, 7);
-        assert_eq!(props.webhooks_rejected, 2);
-        assert_eq!(props.automations_executed, 5);
-        assert_eq!(props.automations_failed, 1);
-        assert_eq!(props.chat_messages_received, 42);
-        assert!(props.chat_queue_enabled);
-        assert_eq!(props.ip, None);
+        assert!(props.geoip_disable);
         assert!(!props.process_person_profile);
+        assert_eq!(props.os, Some(std::env::consts::OS));
+        assert_eq!(props.arch, Some(std::env::consts::ARCH));
+        assert_eq!(props.ffmpeg_major_version.as_deref(), Some("7"));
+        let json = serde_json::to_value(&props).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("in_container"));
+        assert_eq!(props.streams_started, Some(1));
+        assert_eq!(props.automations_executed, Some(5));
+        assert_eq!(props.chat_overlay_connected, Some(true));
+        assert_eq!(props.alerts_overlay_connected, Some(true));
+        assert_eq!(props.relay_failures, Some(1));
+        assert_eq!(props.preview_failures, Some(1));
+        assert_eq!(props.automations_failed, Some(1));
+        assert_eq!(props.chat_errors, Some(3));
+
+        // Disabling individual categories omits those keys from the serialized JSON.
+        let mut updated = (*config_handle.get()).clone();
+        updated.server.telemetry_environment = false;
+        updated.server.telemetry_usage = false;
+        updated.server.telemetry_errors = false;
+        config_handle
+            .import(&serde_json::to_vec(&updated).unwrap())
+            .await
+            .unwrap();
+
+        let minimal = build_properties(&telemetry, &config_handle, deltas).await;
+        let json = serde_json::to_value(&minimal).unwrap();
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 3);
+        assert_eq!(obj.get("$geoip_disable"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            obj.get("$process_person_profile"),
+            Some(&serde_json::json!(false))
+        );
+        assert!(obj.contains_key("app_version"));
+        assert!(!obj.contains_key("os"));
+        assert!(!obj.contains_key("streams_started"));
+        assert!(!obj.contains_key("relay_failures"));
 
         // Next delta after advancing baseline should be zero.
         let next_deltas = current.delta_since(&current);
         assert_eq!(next_deltas.streams_started, 0);
-        assert_eq!(next_deltas.chat_messages_received, 0);
+        assert_eq!(next_deltas.relay_failures, 0);
+        assert_eq!(next_deltas.chat_errors, 0);
 
         std::fs::remove_dir_all(db_path.parent().unwrap()).unwrap();
     }
@@ -912,11 +885,12 @@ mod tests {
             .expect("channel closed");
         assert_eq!(started["event"], "instance_started");
         assert_eq!(started["properties"]["streams_started"], 0);
+        assert_eq!(started["properties"]["$geoip_disable"], true);
 
         telemetry.record_stream_started();
         telemetry.record_stream_started();
-        telemetry.record_config_export_redacted();
-        metrics.add_chat_messages_received(19);
+        telemetry.record_relay_failure();
+        telemetry.record_chat_overlay_connected();
 
         telemetry.shutdown().await;
 
@@ -927,8 +901,9 @@ mod tests {
         assert_eq!(shutdown["event"], "instance_shutdown");
         assert_eq!(shutdown["api_key"], "phc_test_key");
         assert_eq!(shutdown["properties"]["streams_started"], 2);
-        assert_eq!(shutdown["properties"]["config_exports_redacted"], 1);
-        assert_eq!(shutdown["properties"]["chat_messages_received"], 19);
+        assert_eq!(shutdown["properties"]["relay_failures"], 1);
+        assert_eq!(shutdown["properties"]["chat_overlay_connected"], true);
+        assert_eq!(shutdown["properties"]["alerts_overlay_connected"], false);
 
         // Second shutdown call is a safe no-op.
         telemetry.shutdown().await;

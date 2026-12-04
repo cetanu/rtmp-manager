@@ -1679,22 +1679,15 @@ impl ChatHandle {
         message: String,
         duration_secs: u64,
     ) -> Result<ChatInboxSnapshot> {
-        let result = self
-            .call(
-                |respond_to| ChatCommand::StartPomodoro {
-                    message,
-                    duration_secs,
-                    respond_to,
-                },
-                "Chat actor dropped start_pomodoro response",
-            )
-            .await;
-        if result.is_ok()
-            && let Some(telemetry) = &self.telemetry
-        {
-            telemetry.record_focus_mode_activated();
-        }
-        result
+        self.call(
+            |respond_to| ChatCommand::StartPomodoro {
+                message,
+                duration_secs,
+                respond_to,
+            },
+            "Chat actor dropped start_pomodoro response",
+        )
+        .await
     }
 
     pub async fn stop_pomodoro(&self) -> Result<ChatInboxSnapshot> {
@@ -1711,23 +1704,16 @@ impl ChatHandle {
         options: Vec<String>,
         results_secs: u64,
     ) -> Result<ChatInboxSnapshot> {
-        let result = self
-            .call(
-                |respond_to| ChatCommand::StartPoll {
-                    question,
-                    options,
-                    results_secs,
-                    respond_to,
-                },
-                "Chat actor dropped start_poll response",
-            )
-            .await;
-        if result.is_ok()
-            && let Some(telemetry) = &self.telemetry
-        {
-            telemetry.record_poll_mode_activated();
-        }
-        result
+        self.call(
+            |respond_to| ChatCommand::StartPoll {
+                question,
+                options,
+                results_secs,
+                respond_to,
+            },
+            "Chat actor dropped start_poll response",
+        )
+        .await
     }
 
     pub async fn stop_poll(&self) -> Result<ChatInboxSnapshot> {
@@ -1759,6 +1745,12 @@ impl ChatHandle {
         response.await.context(response_context)?
     }
 
+    pub fn record_chat_error(&self) {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.record_chat_error();
+        }
+    }
+
     pub fn update_youtube_status(
         &self,
         state: YouTubeIngestState,
@@ -1766,6 +1758,9 @@ impl ChatHandle {
         last_success_at_unix_ms: Option<u64>,
         newly_received: Option<u64>,
     ) {
+        if state == YouTubeIngestState::Error {
+            self.record_chat_error();
+        }
         let _ = self.sender.try_send(ChatCommand::UpdateYouTubeStatus {
             state,
             detail: detail.into(),

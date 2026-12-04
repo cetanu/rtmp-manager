@@ -13,6 +13,7 @@ const ANONYMOUS_NICK_RANGE: u64 = 90_000;
 pub async fn run(chat: ChatHandle, channel: String) {
     loop {
         if let Err(error) = read_connection(&chat, &channel).await {
+            chat.record_chat_error();
             tracing::warn!(
                 channel,
                 "Twitch IRC connection ended: {error:#}. Reconnecting in 5 seconds"

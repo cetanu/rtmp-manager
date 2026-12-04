@@ -24,7 +24,6 @@ struct StagedStream {
     preview_process: Child,
     preview_failed: bool,
     published: bool,
-    published_at: Option<std::time::Instant>,
     consecutive_restart_failures: u8,
 }
 
@@ -123,6 +122,7 @@ impl StreamActor {
         };
 
         if process_exited {
+            self.telemetry.record_preview_failure();
             let Some(stream_key) = self.staged.as_ref().map(|stream| stream.stream_key.clone())
             else {
                 return;
@@ -224,14 +224,19 @@ impl StreamActor {
         create_preview_dir(&self.preview_dir).await?;
 
         let preview_process =
-            spawn_preview_process(self.listen_port, &stream_key, &self.preview_dir)?;
+            match spawn_preview_process(self.listen_port, &stream_key, &self.preview_dir) {
+                Ok(process) => process,
+                Err(error) => {
+                    self.telemetry.record_preview_failure();
+                    return Err(error);
+                }
+            };
 
         self.staged = Some(StagedStream {
             stream_key,
             preview_process,
             preview_failed: false,
             published: false,
-            published_at: None,
             consecutive_restart_failures: 0,
         });
         // Best-effort initial playlist check; health loop refreshes it.
@@ -253,7 +258,6 @@ impl StreamActor {
             bail!("The staged stream is already published");
         }
         stream.published = true;
-        stream.published_at = Some(std::time::Instant::now());
         self.telemetry.record_stream_started();
         let stream_key = stream.stream_key.clone();
 
@@ -276,6 +280,7 @@ impl StreamActor {
         for target in active_targets {
             relays.push(spawn_relay(
                 Arc::clone(&self.metrics),
+                Arc::clone(&self.telemetry),
                 source_url.clone(),
                 target,
             ));
@@ -308,9 +313,6 @@ impl StreamActor {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("No stream is currently staged"))?;
         stream.published = false;
-        if let Some(started) = stream.published_at.take() {
-            self.telemetry.record_stream_duration(started.elapsed());
-        }
         let stream_key = stream.stream_key.clone();
 
         if let Some(relays) = self.active_relays.remove(&stream_key) {
@@ -336,9 +338,6 @@ impl StreamActor {
 
     async fn end_current_stream(&mut self) {
         if let Some(mut stream) = self.staged.take() {
-            if let Some(started) = stream.published_at.take() {
-                self.telemetry.record_stream_duration(started.elapsed());
-            }
             let _ = stream.preview_process.kill().await;
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;
@@ -357,9 +356,6 @@ impl StreamActor {
 
     async fn cleanup(&mut self) {
         if let Some(mut stream) = self.staged.take() {
-            if let Some(started) = stream.published_at.take() {
-                self.telemetry.record_stream_duration(started.elapsed());
-            }
             let _ = stream.preview_process.kill().await;
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;

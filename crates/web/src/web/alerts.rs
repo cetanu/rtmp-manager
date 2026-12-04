@@ -35,6 +35,7 @@ async fn alert_events(
     cx: &Cx,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent>> + use<>>> {
     let app: &AppHandle = context(cx);
+    app.telemetry.record_alerts_overlay_connected();
     // A new connection starts with future alerts only; reconnecting never replays old sounds.
     let receiver = app.chat.subscribe_alerts();
     let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
@@ -141,10 +142,9 @@ async fn upload_alert_media(cx: &Cx, mut multipart: Multipart) -> Result<Respons
         }
         let name = field.file_name().unwrap_or_default().to_owned();
         let bytes = field.bytes().await?;
-        let content_type = alerts::upload(app.config.database(), name, &bytes)
+        alerts::upload(app.config.database(), name, &bytes)
             .await
             .map_err(|e| bad_request(e.to_string()))?;
-        app.telemetry.record_media_upload(content_type, bytes.len());
         return media_library_response(cx).await;
     }
     Err(bad_request("Select a media file").into())

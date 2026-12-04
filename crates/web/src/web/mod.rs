@@ -390,7 +390,6 @@ async fn get_config(cx: &Cx) -> Result<Response> {
         .await
         .map_err(topcoat::Error::from_anyhow)
         .map_err(internal_server_error)?;
-    app.telemetry.record_config_export_redacted();
     (
         [(topcoat::router::header::CACHE_CONTROL, "no-store, private")],
         Json(exported),
@@ -455,7 +454,6 @@ async fn export_config_secrets(cx: &Cx, body: Bytes) -> Result<Response> {
     .await
     .map_err(|_| bad_request("Backup export failed"))?
     .map_err(|_| bad_request("Unable to export: check your backup passphrase"))?;
-    app.telemetry.record_config_export_encrypted();
     (
         [
             (topcoat::router::header::CACHE_CONTROL, "no-store, private"),
@@ -740,6 +738,7 @@ async fn overlay_events(
     cx: &Cx,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent>> + use<>>> {
     let app: &AppHandle = context(cx);
+    app.telemetry.record_chat_overlay_connected();
     let chat = app.chat.clone();
     let chat_changes = app.chat.subscribe_changes();
     let initial_revision = chat_changes.borrow().revision;

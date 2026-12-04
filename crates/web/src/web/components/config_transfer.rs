@@ -111,7 +111,6 @@ pub async fn exported_config(cx: &Cx, open: bool) -> Result<impl View> {
             .export_json()
             .await
             .map_err(topcoat::Error::from_anyhow)?;
-        app.telemetry.record_config_export_redacted();
         Some(json)
     } else {
         None

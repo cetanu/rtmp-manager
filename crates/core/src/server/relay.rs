@@ -1,5 +1,6 @@
 use crate::config::{MAX_TARGET_COUNT, MAX_TEST_STREAM_DURATION_SECS, TargetConfig};
 use crate::metrics::Metrics;
+use crate::telemetry::Telemetry;
 use crate::util::redact_secrets;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -22,11 +23,18 @@ pub struct RelayProcess {
 
 pub fn spawn_relay(
     metrics: Arc<Metrics>,
+    telemetry: Arc<Telemetry>,
     source_url: String,
     target: TargetConfig,
 ) -> RelayProcess {
     let (cancel, cancel_rx) = watch::channel(false);
-    let task = tokio::spawn(supervise_relay(metrics, source_url, target, cancel_rx));
+    let task = tokio::spawn(supervise_relay(
+        metrics,
+        telemetry,
+        source_url,
+        target,
+        cancel_rx,
+    ));
     RelayProcess { cancel, task }
 }
 
@@ -369,6 +377,7 @@ fn direct_test_timeout(duration_secs: u64) -> Duration {
 
 async fn supervise_relay(
     metrics: Arc<Metrics>,
+    telemetry: Arc<Telemetry>,
     source_url: String,
     target: TargetConfig,
     mut cancel: watch::Receiver<bool>,
@@ -420,6 +429,7 @@ async fn supervise_relay(
         let mut child = match child {
             Ok(child) => child,
             Err(error) => {
+                telemetry.record_relay_failure();
                 tracing::error!(name = %target.name, attempt, %error, "Failed to start target relay FFmpeg");
                 if wait_for_retry(&mut cancel, retry_seconds).await {
                     break;
@@ -510,6 +520,7 @@ async fn supervise_relay(
         let Some(exit) = exit else {
             break;
         };
+        telemetry.record_relay_failure();
         match exit {
             Ok(status) if status.success() => {
                 tracing::warn!(name = %target.name, %status, "Stream target relay exited")
