@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.14](https://github.com/cetanu/rtmp-manager/compare/v0.12.13...v0.12.14) - 2026-12-04
+
+### Fixed
+
+- remove mixpanel-rs because vuln
+
+### Other
+
+- update Cargo.lock dependencies
+- use mixpanel sdk
+
 ## [0.12.13](https://github.com/cetanu/rtmp-manager/compare/v0.12.12...v0.12.13) - 2026-12-04
 
 ### Added
