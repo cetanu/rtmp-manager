@@ -90,30 +90,24 @@ async fn send_test_chat(cx: &Cx) -> Result<()> {
 #[procedure]
 async fn set_chat_toggle(cx: &Cx, platform: String, enabled: bool) -> Result<String> {
     let app: &AppHandle = context(cx);
-    match platform.as_str() {
-        "queue" => app
-            .set_queue_mode(enabled)
-            .await
-            .map_err(topcoat::Error::from_anyhow)?,
-        "youtube" => app
-            .set_youtube_polling(enabled)
-            .await
-            .map_err(topcoat::Error::from_anyhow)?,
-        "x" => app
-            .set_x_webhook(enabled)
-            .await
-            .map_err(topcoat::Error::from_anyhow)?,
-        "kick" => app
-            .set_kick_webhook(enabled)
-            .await
-            .map_err(topcoat::Error::from_anyhow)?,
+    let result = match platform.as_str() {
+        "queue" => app.set_queue_mode(enabled).await,
+        "youtube" => app.set_youtube_polling(enabled).await,
+        "x" => app.set_x_webhook(enabled).await,
+        "kick" => app.set_kick_webhook(enabled).await,
         _ => {
             return Err(
                 topcoat::router::error::bad_request("Unsupported chat toggle platform").into(),
             );
         }
+    };
+    match result {
+        Ok(()) => Ok(String::new()),
+        Err(error) => {
+            tracing::error!("Failed to update {platform} chat toggle: {error:#}");
+            Ok(format!("{error:#}"))
+        }
     }
-    Ok(String::new())
 }
 
 #[procedure]
