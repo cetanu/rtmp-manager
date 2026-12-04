@@ -8,7 +8,6 @@ use crate::chat::automations::{self, alerts};
 use crate::config::{AppConfig, ConfigHandle, StoredConfig};
 use crate::metrics::Metrics;
 use anyhow::{Context, Result};
-use mixpanel_rs::Mixpanel;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,6 +21,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 const TELEMETRY_STATE_ROW_ID: i64 = 2;
+const MIXPANEL_TRACK_URL: &str = "https://api.mixpanel.com/track?ip=0&verbose=1";
 const MIXPANEL_PROJECT_TOKEN: &str = "5874fad6ab4b51cc281493a8bacb75e2";
 
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
@@ -146,11 +146,22 @@ impl Telemetry {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let telemetry = Arc::clone(self);
         let join_handle = tokio::spawn(async move {
+            let client = match reqwest::Client::builder()
+                // Keep failed deltas for the next report.
+                .retry(reqwest::retry::never())
+                .build()
+            {
+                Ok(client) => client,
+                Err(_) => {
+                    tracing::debug!("Could not initialize telemetry HTTP client");
+                    return;
+                }
+            };
             Reporter {
                 telemetry,
                 config,
                 metrics,
-                mixpanel: Mixpanel::init(MIXPANEL_PROJECT_TOKEN, Some(mixpanel_config())),
+                client,
                 last_reported: CumulativeTotals::default(),
             }
             .run(shutdown_rx)
@@ -246,18 +257,13 @@ struct Reporter {
     telemetry: Arc<Telemetry>,
     config: ConfigHandle,
     metrics: Arc<Metrics>,
-    mixpanel: Mixpanel,
+    client: reqwest::Client,
     last_reported: CumulativeTotals,
 }
 
-fn mixpanel_config() -> mixpanel_rs::Config {
-    mixpanel_rs::Config {
-        geolocate: false,
-        verbose: true,
-        // Keep failed deltas for the next report instead of retrying in the SDK.
-        max_retries: 0,
-        ..Default::default()
-    }
+#[derive(Deserialize)]
+struct TrackResponse {
+    status: u8,
 }
 
 impl Reporter {
@@ -294,19 +300,26 @@ impl Reporter {
 
         let current = CumulativeTotals::snapshot(&self.telemetry, &self.metrics);
         let deltas = current.delta_since(&self.last_reported);
-        let properties = self.properties(&config, deltas).await;
+        let mut properties = self.properties(&config, deltas).await;
+        properties.insert("token".into(), MIXPANEL_PROJECT_TOKEN.into());
+        properties.insert("mp_lib".into(), "rust".into());
+        let payload = json!([{ "event": event, "properties": properties }]);
 
-        match time::timeout(
-            REQUEST_TIMEOUT,
-            self.mixpanel.track(event, Some(properties)),
-        )
-        .await
-        {
-            Ok(Ok(())) => {
+        let request = async {
+            let response = self
+                .client
+                .post(MIXPANEL_TRACK_URL)
+                .json(&payload)
+                .send()
+                .await?;
+            response.error_for_status()?.json::<TrackResponse>().await
+        };
+        match time::timeout(REQUEST_TIMEOUT, request).await {
+            Ok(Ok(TrackResponse { status: 1 })) => {
                 self.last_reported = current;
                 tracing::debug!(event, "Mixpanel accepted telemetry event");
             }
-            Ok(Err(_)) => tracing::debug!(event, "Mixpanel telemetry delivery failed"),
+            Ok(_) => tracing::debug!(event, "Mixpanel telemetry delivery failed"),
             Err(_) => tracing::debug!(event, "Mixpanel telemetry request timed out"),
         }
     }
