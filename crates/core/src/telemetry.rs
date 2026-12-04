@@ -19,14 +19,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 const TELEMETRY_STATE_ROW_ID: i64 = 2;
-#[cfg(not(debug_assertions))]
-const DEFAULT_POSTHOG_API_KEY: Option<&str> =
-    Some("phc_yokFA6NnkVGodYwM62zFALUt2YQrHuTmaH6wPEsGW8kq");
-#[cfg(debug_assertions)]
-const DEFAULT_POSTHOG_API_KEY: Option<&str> = None;
-const DEFAULT_POSTHOG_HOST: &str = "https://us.i.posthog.com";
-const COMPILE_TIME_POSTHOG_API_KEY: Option<&str> = option_env!("RTMP_MANAGER_POSTHOG_API_KEY");
-const COMPILE_TIME_POSTHOG_HOST: Option<&str> = option_env!("RTMP_MANAGER_POSTHOG_HOST");
+const POSTHOG_API_KEY: &str = "phc_yokFA6NnkVGodYwM62zFALUt2YQrHuTmaH6wPEsGW8kq";
+const POSTHOG_HOST: &str = "https://us.i.posthog.com";
 
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -50,41 +44,18 @@ pub struct PostHogConfig {
     pub host: String,
 }
 
-impl PostHogConfig {
-    /// Resolves the PostHog API key and host from runtime env vars, compile-time
-    /// env vars, or the built-in release default. Returns `None` in debug builds
-    /// when no key is explicitly configured.
-    pub fn from_env() -> Option<Self> {
-        let api_key = std::env::var("RTMP_MANAGER_POSTHOG_API_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                COMPILE_TIME_POSTHOG_API_KEY
-                    .or(DEFAULT_POSTHOG_API_KEY)
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-            })?;
-
-        let host = std::env::var("RTMP_MANAGER_POSTHOG_HOST")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                COMPILE_TIME_POSTHOG_HOST
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| DEFAULT_POSTHOG_HOST.to_owned());
-
-        Some(Self {
-            api_key,
-            host: host.trim_end_matches('/').to_owned(),
-        })
+impl Default for PostHogConfig {
+    fn default() -> Self {
+        Self {
+            api_key: POSTHOG_API_KEY.to_owned(),
+            host: POSTHOG_HOST.to_owned(),
+        }
     }
+}
 
+impl PostHogConfig {
     pub fn capture_url(&self) -> String {
-        format!("{}/capture/", self.host)
+        format!("{}/capture/", self.host.trim_end_matches('/'))
     }
 }
 
@@ -199,7 +170,7 @@ impl Telemetry {
     }
 
     /// Spawns the background PostHog heartbeat reporter task.
-    /// Does nothing if no PostHog API key is configured or telemetry is disabled via env.
+    /// Does nothing if telemetry is disabled via `DO_NOT_TRACK` or `RTMP_MANAGER_TELEMETRY`.
     pub fn spawn_reporter(
         self: &Arc<Self>,
         config_handle: ConfigHandle,
@@ -207,13 +178,12 @@ impl Telemetry {
         http_client: Client,
     ) {
         if env_opted_out() {
-            tracing::debug!("Telemetry disabled by environment variable");
+            tracing::info!("Telemetry disabled by environment variable");
             return;
         }
-        let Some(posthog) = PostHogConfig::from_env() else {
-            tracing::debug!("Telemetry inactive: no PostHog API key configured");
-            return;
-        };
+
+        let posthog = PostHogConfig::default();
+        tracing::debug!(host = %posthog.host, "Starting anonymous telemetry reporter");
 
         self.spawn_reporter_with_config(
             config_handle,
@@ -536,6 +506,7 @@ async fn send_event(
     last_reported: &mut CumulativeTotals,
 ) -> bool {
     if !config_handle.get().server.telemetry_enabled {
+        tracing::debug!(event = event_name, "Telemetry skipped: disabled in server settings");
         return false;
     }
 

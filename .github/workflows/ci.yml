@@ -89,9 +89,6 @@ jobs:
         with:
           tool: topcoat-cli@0.12.1
       - name: Build release binary and assets
-        env:
-          RTMP_MANAGER_POSTHOG_API_KEY: ${{ vars.RTMP_MANAGER_POSTHOG_API_KEY }}
-          RTMP_MANAGER_POSTHOG_HOST: ${{ vars.RTMP_MANAGER_POSTHOG_HOST }}
         run: topcoat asset bundle --release --bin rtmp-proxy
       - name: Build migration binary
         run: cargo build --release --locked --bin migrate
