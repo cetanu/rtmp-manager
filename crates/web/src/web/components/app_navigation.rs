@@ -2,7 +2,7 @@ use topcoat::{
     Result,
     context::Cx,
     router::{HrefTarget, href},
-    runtime::{connected, link_attrs, prefetch_mode, shard},
+    runtime::{connected, link_attrs, prefetch_mode},
     view::{View, component, emit, live, view},
 };
 
@@ -72,7 +72,9 @@ pub async fn app_navigation(cx: &Cx, active_page: &'static str) -> Result<impl V
     })
 }
 
-#[shard]
+// The page's render scope persists across navigation. Keep the heartbeat in
+// that scope so replacing the page's shards doesn't close the shared socket.
+#[component]
 async fn connection_status(cx: &Cx) -> Result<impl View> {
     Ok(live! {
         loop {
