@@ -1,6 +1,8 @@
-use crate::config::{AppConfig, MAX_TARGET_COUNT, MAX_TEST_STREAM_DURATION_SECS, TargetConfig};
+use crate::config::{
+    AppConfig, ConfigHandle, MAX_TARGET_COUNT, MAX_TEST_STREAM_DURATION_SECS, TargetConfig,
+};
 use crate::metrics::Metrics;
-use crate::notifications::{NotificationDispatcher, NotificationTarget};
+use crate::notifications::Notifications;
 use crate::server::preview::{
     StreamState, StreamStatus, create_preview_dir, valid_preview_file_name,
 };
@@ -52,7 +54,7 @@ pub struct StreamActor {
     listen_port: u16,
     metrics: Arc<Metrics>,
     telemetry: Arc<Telemetry>,
-    http_client: Client,
+    notifications: Notifications,
     config_rx: watch::Receiver<Arc<AppConfig>>,
     status_tx: watch::Sender<StreamStatus>,
     preview_playlist_ready: bool,
@@ -62,8 +64,15 @@ impl StreamActor {
     pub async fn run(mut self, mut receiver: mpsc::Receiver<StreamCommand>) {
         let mut status_check = Box::pin(tokio::time::sleep(Duration::from_secs(5)));
 
+        let mut inactivity_check = tokio::time::interval(Duration::from_secs(30));
+        inactivity_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         loop {
             tokio::select! {
+                _ = inactivity_check.tick() => {
+                    let config = self.config_rx.borrow().clone();
+                    self.notifications.check_inactivity(&config.notification_rules).await;
+                }
                 _ = &mut status_check => {
                     self.check_preview_process_health().await;
                     status_check.as_mut().reset(
@@ -268,40 +277,23 @@ impl StreamActor {
             .filter(|target| target.enabled)
             .cloned()
             .collect::<Vec<_>>();
-        let notification_targets = active_targets
-            .iter()
-            .map(NotificationTarget::from)
-            .collect::<Vec<_>>();
-        let dispatcher =
-            NotificationDispatcher::new(&config.notifications, self.http_client.clone());
-
         let source_url = format!("rtmp://127.0.0.1:{}/live/{stream_key}", self.listen_port);
         let mut relays = Vec::new();
-        for target in active_targets {
+        for target in &active_targets {
             relays.push(spawn_relay(
                 Arc::clone(&self.metrics),
                 Arc::clone(&self.telemetry),
                 source_url.clone(),
-                target,
+                target.clone(),
             ));
         }
 
         self.active_relays.insert(stream_key, relays);
         self.update_status();
 
-        // Bound notification dispatch so a slow webhook can't leak a detached task
-        // that fires `went-live` after the stream stopped.
-        tokio::spawn(async move {
-            match tokio::time::timeout(
-                Duration::from_secs(10),
-                dispatcher.dispatch(&notification_targets),
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(_) => tracing::warn!("Going-live notification dispatch timed out"),
-            }
-        });
+        self.notifications
+            .started(&config.notification_rules, &active_targets)
+            .await;
 
         tracing::info!("Staged stream published to enabled targets");
         Ok(())
@@ -312,8 +304,11 @@ impl StreamActor {
             .staged
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("No stream is currently staged"))?;
-        stream.published = false;
+        let was_publishing = std::mem::replace(&mut stream.published, false);
         let stream_key = stream.stream_key.clone();
+        if was_publishing {
+            self.notifications.ended().await;
+        }
 
         if let Some(relays) = self.active_relays.remove(&stream_key) {
             cancel_relays(relays).await;
@@ -338,6 +333,9 @@ impl StreamActor {
 
     async fn end_current_stream(&mut self) {
         if let Some(mut stream) = self.staged.take() {
+            if stream.published {
+                self.notifications.ended().await;
+            }
             let _ = stream.preview_process.kill().await;
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;
@@ -356,6 +354,9 @@ impl StreamActor {
 
     async fn cleanup(&mut self) {
         if let Some(mut stream) = self.staged.take() {
+            if stream.published {
+                self.notifications.ended().await;
+            }
             let _ = stream.preview_process.kill().await;
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;
@@ -455,8 +456,9 @@ impl StreamHandle {
         metrics: Arc<Metrics>,
         telemetry: Arc<Telemetry>,
         http_client: Client,
-        config_rx: watch::Receiver<Arc<AppConfig>>,
+        config: &ConfigHandle,
     ) -> Result<Self> {
+        let notifications = Notifications::load(config.database().clone(), http_client).await?;
         // `SystemTime` can fail on clock skew; fall back to a pid + random suffix
         // instead of failing server startup.
         let unique = SystemTime::now()
@@ -495,8 +497,8 @@ impl StreamHandle {
             listen_port,
             metrics,
             telemetry,
-            http_client,
-            config_rx,
+            notifications,
+            config_rx: config.subscribe(),
             status_tx,
             preview_playlist_ready: false,
         };

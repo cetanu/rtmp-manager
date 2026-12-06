@@ -38,6 +38,12 @@ class SettingsPanels extends HTMLElement {
     }, true);
   }
 
+  connectedCallback() {
+    if (window.location.hash === "#notifications") {
+      this.#select(this.querySelector("#settings-tab-notifications"));
+    }
+  }
+
   #select(selected) {
     for (const tab of this.querySelectorAll('[role="tab"]')) {
       const active = tab === selected;

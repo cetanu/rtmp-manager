@@ -1,5 +1,4 @@
 use crate::web::components::ui::button::{ButtonVariant, button};
-use rtmp_core::notifications::{NotificationDispatcher, NotificationTarget};
 use rtmp_core::server::state::AppHandle;
 use topcoat::{
     Result,
@@ -42,32 +41,6 @@ async fn trigger_test_stream(cx: &Cx) -> Result<String> {
     Ok(start_test_stream(app))
 }
 
-#[procedure]
-async fn send_test_webhooks(cx: &Cx) -> Result<()> {
-    let app: &AppHandle = context(cx);
-    let config = app.config.get();
-    let active_targets = config
-        .targets
-        .iter()
-        .filter(|target| target.enabled)
-        .map(NotificationTarget::from)
-        .collect::<Vec<_>>();
-
-    if active_targets.is_empty() {
-        return Err(topcoat::router::error::bad_request(
-            "Enable at least one target before sending test webhooks",
-        )
-        .into());
-    }
-
-    let dispatcher = NotificationDispatcher::new(&config.notifications, app.http_client.clone());
-
-    tokio::spawn(async move {
-        dispatcher.dispatch(&active_targets).await;
-    });
-    Ok(())
-}
-
 #[component]
 pub async fn actions_panel(cx: &Cx) -> Result<impl View> {
     let testing = signal(cx, || false);
@@ -90,19 +63,6 @@ pub async fn actions_panel(cx: &Cx) -> Result<impl View> {
                         })
                     },
                     "Test Stream"
-                )
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(testing.get())
-                        @click=$(async |_event: Event| {
-                            testing.set(true);
-                            send_test_webhooks().await;
-                            testing.set(false);
-                        })
-                    },
-                    "Test Webhooks"
                 )
                 <p
                     :hidden=$(test_error.get().is_empty())

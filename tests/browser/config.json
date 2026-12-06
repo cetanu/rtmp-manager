@@ -9,12 +9,7 @@
     "username": "local",
     "password": "local-testing"
   },
-  "notifications": {
-    "discord_webhook": null,
-    "live_message": "Local test stream",
-    "webhook_url": null
-  },
-  "chat": {},
+  "notification_rules": [],
   "targets": [
     {
       "name": "Local MediaMTX",

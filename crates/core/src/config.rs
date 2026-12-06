@@ -1,4 +1,7 @@
 use crate::chat::automations::{self, AutomationDefinition, alerts::ExportedMedia};
+use crate::notifications::{
+    MAX_NOTIFICATION_RULES, NotificationFormat, NotificationRule, NotificationTrigger,
+};
 use crate::util::non_empty;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -85,28 +88,6 @@ impl Default for ServerSettings {
             telemetry_environment: true,
             telemetry_usage: true,
             telemetry_errors: true,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
-pub struct NotificationSettings {
-    pub discord_webhook: Option<String>,
-    #[serde(default = "default_live_message")]
-    pub live_message: String,
-    pub webhook_url: Option<String>,
-}
-
-fn default_live_message() -> String {
-    "Stream is LIVE".to_string()
-}
-
-impl Default for NotificationSettings {
-    fn default() -> Self {
-        Self {
-            discord_webhook: None,
-            live_message: default_live_message(),
-            webhook_url: None,
         }
     }
 }
@@ -257,7 +238,7 @@ pub struct AppConfig {
     pub server: ServerSettings,
 
     #[serde(default)]
-    pub notifications: NotificationSettings,
+    pub notification_rules: Vec<NotificationRule>,
 
     #[serde(default)]
     pub targets: Vec<TargetConfig>,
@@ -307,8 +288,9 @@ impl AppConfig {
     pub fn redacted(&self) -> Self {
         let mut redacted = self.clone();
         redacted.server.ingest_stream_key.clear();
-        redacted.notifications.discord_webhook = None;
-        redacted.notifications.webhook_url = None;
+        for rule in &mut redacted.notification_rules {
+            rule.webhook_url = None;
+        }
         for target in &mut redacted.targets {
             target.stream_key.clear();
         }
@@ -333,7 +315,7 @@ impl AppConfig {
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         validate_web_auth(&self.web_auth)?;
         validate_chat(&self.chat)?;
-        validate_notifications(&self.notifications)?;
+        validate_notification_rules(&self.notification_rules)?;
         validate_targets(&self.targets)?;
         Ok(())
     }
@@ -345,9 +327,6 @@ impl AppConfig {
         if let Some(server) = form.server {
             merge_server(&mut config, server)?;
         }
-        if let Some(notification_fields) = form.notifications {
-            merge_notifications(&mut config, notification_fields);
-        }
         if let Some(auth_fields) = form.web_auth {
             merge_web_auth(&mut config, auth_fields)?;
         }
@@ -357,7 +336,7 @@ impl AppConfig {
         if let Some(target_fields) = form.targets {
             merge_targets(&mut config, target_fields)?;
         }
-        apply_action(&mut config.targets, form.action.unwrap_or(FormAction::Save))?;
+        apply_action(&mut config, form.action.unwrap_or(FormAction::Save))?;
 
         Ok(config)
     }
@@ -383,7 +362,13 @@ fn parse_imported_bundle(body: &[u8]) -> Result<RawImportedConfig> {
         .as_object()
         .context("The JSON configuration must be an object")?;
 
-    for field in ["server", "notifications", "targets", "web_auth", "chat"] {
+    for field in [
+        "server",
+        "notification_rules",
+        "targets",
+        "web_auth",
+        "chat",
+    ] {
         if !object.contains_key(field) {
             bail!("JSON configuration is missing required field '{field}'");
         }
@@ -419,24 +404,6 @@ fn merge_server(config: &mut AppConfig, form: ServerForm) -> Result<()> {
         telemetry_errors: form.telemetry_errors,
     };
     Ok(())
-}
-
-fn merge_notifications(config: &mut AppConfig, form: NotificationsForm) {
-    config.notifications = NotificationSettings {
-        discord_webhook: updated_secret(
-            form.discord_webhook,
-            form.clear_discord_webhook,
-            config.notifications.discord_webhook.clone(),
-        ),
-        live_message: form
-            .live_message
-            .unwrap_or_else(|| config.notifications.live_message.clone()),
-        webhook_url: updated_secret(
-            form.webhook_url,
-            form.clear_webhook_url,
-            config.notifications.webhook_url.clone(),
-        ),
-    };
 }
 
 fn merge_web_auth(config: &mut AppConfig, form: WebAuthForm) -> Result<()> {
@@ -595,9 +562,9 @@ fn merge_targets(config: &mut AppConfig, forms: Vec<TargetForm>) -> Result<()> {
     Ok(())
 }
 
-fn apply_action(targets: &mut Vec<TargetConfig>, action: FormAction) -> Result<()> {
+fn apply_action(config: &mut AppConfig, action: FormAction) -> Result<()> {
     match action {
-        FormAction::AddTarget => targets.push(TargetConfig {
+        FormAction::AddTarget => config.targets.push(TargetConfig {
             name: "New Target".to_string(),
             url: "".to_string(),
             stream_key: "".to_string(),
@@ -605,8 +572,11 @@ fn apply_action(targets: &mut Vec<TargetConfig>, action: FormAction) -> Result<(
             enabled: false,
         }),
         FormAction::RemoveTarget(index) => {
-            anyhow::ensure!(index < targets.len(), "Target {index} does not exist");
-            targets.remove(index);
+            anyhow::ensure!(
+                index < config.targets.len(),
+                "Target {index} does not exist"
+            );
+            config.targets.remove(index);
         }
         FormAction::Save => {}
     }
@@ -696,12 +666,39 @@ fn validate_chat(chat: &ChatSettings) -> Result<()> {
     Ok(())
 }
 
-fn validate_notifications(notifications: &NotificationSettings) -> Result<()> {
-    if let Some(url) = notifications.discord_webhook.as_deref() {
-        validate_outbound_url(url, &["http", "https"], "Discord webhook")?;
-    }
-    if let Some(url) = notifications.webhook_url.as_deref() {
-        validate_outbound_url(url, &["http", "https"], "Webhook URL")?;
+fn validate_notification_rules(rules: &[NotificationRule]) -> Result<()> {
+    anyhow::ensure!(
+        rules.len() <= MAX_NOTIFICATION_RULES,
+        "At most {MAX_NOTIFICATION_RULES} notification rules may be configured"
+    );
+    let mut ids = std::collections::HashSet::new();
+    for rule in rules {
+        anyhow::ensure!(
+            rule.id.len() == 32
+                && rule.id.bytes().all(|b| b.is_ascii_hexdigit())
+                && ids.insert(&rule.id),
+            "Notification rule IDs must be unique and contain 32 hexadecimal characters"
+        );
+        anyhow::ensure!(
+            !rule.name.trim().is_empty() && rule.name.chars().count() <= 100,
+            "Notification rule names must contain 1–100 characters"
+        );
+        anyhow::ensure!(
+            rule.message.chars().count() <= 2000,
+            "Notification messages are limited to 2000 characters"
+        );
+        anyhow::ensure!(
+            (1..=365).contains(&rule.inactive_days),
+            "Inactivity threshold must be between 1 and 365 days"
+        );
+        if let Some(url) = rule.webhook_url.as_deref() {
+            validate_outbound_url(url, &["http", "https"], "Notification webhook")?;
+        } else {
+            anyhow::ensure!(
+                !rule.enabled,
+                "Enabled notification rules require a webhook URL"
+            );
+        }
     }
     Ok(())
 }
@@ -852,14 +849,16 @@ pub struct ServerForm {
     pub telemetry_errors: bool,
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct NotificationsForm {
-    pub discord_webhook: Option<String>,
-    #[serde(default)]
-    pub clear_discord_webhook: bool,
-    pub live_message: Option<String>,
+pub struct NotificationRuleInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub enabled: bool,
+    pub trigger: NotificationTrigger,
+    pub inactive_days: Option<u16>,
+    pub repeat_daily: bool,
+    pub format: NotificationFormat,
+    pub message: String,
     pub webhook_url: Option<String>,
-    #[serde(default)]
     pub clear_webhook_url: bool,
 }
 
@@ -962,7 +961,6 @@ pub struct ConfigForm {
     pub server: Option<ServerForm>,
     pub web_auth: Option<WebAuthForm>,
     pub chat: Option<ChatForm>,
-    pub notifications: Option<NotificationsForm>,
     pub targets: Option<Vec<TargetForm>>,
     pub action: Option<FormAction>,
     pub return_to: Option<String>,
@@ -973,7 +971,6 @@ impl ConfigForm {
         self.server.is_none()
             && self.web_auth.is_none()
             && self.chat.is_none()
-            && self.notifications.is_none()
             && self.targets.is_none()
             && !matches!(
                 self.action,
@@ -1191,6 +1188,53 @@ impl ConfigHandle {
         self.save_updated(current_config, updated).await
     }
 
+    pub async fn save_notification_rule(&self, input: NotificationRuleInput) -> Result<()> {
+        let _guard = self.update_lock.lock().await;
+        let current = self.get();
+        let mut updated = (*current).clone();
+        let rule = if let Some(id) = input.id {
+            updated
+                .notification_rules
+                .iter_mut()
+                .find(|rule| rule.id == id)
+                .context("Notification rule no longer exists")?
+        } else {
+            anyhow::ensure!(
+                updated.notification_rules.len() < MAX_NOTIFICATION_RULES,
+                "At most {MAX_NOTIFICATION_RULES} notification rules may be configured"
+            );
+            updated.notification_rules.push(NotificationRule::new()?);
+            updated.notification_rules.last_mut().unwrap()
+        };
+        rule.name = input.name.trim().to_owned();
+        rule.enabled = input.enabled && !input.clear_webhook_url;
+        rule.trigger = input.trigger;
+        if input.trigger == NotificationTrigger::StreamInactive {
+            rule.inactive_days = input
+                .inactive_days
+                .context("Enter the number of days before sending an inactivity reminder")?;
+            rule.repeat_daily = input.repeat_daily;
+        }
+        rule.format = input.format;
+        rule.message = input.message;
+        rule.webhook_url = updated_secret(
+            input.webhook_url,
+            input.clear_webhook_url,
+            rule.webhook_url.take(),
+        );
+        self.save_updated(current, updated).await?;
+        Ok(())
+    }
+
+    pub async fn delete_notification_rule(&self, id: &str) -> Result<()> {
+        let _guard = self.update_lock.lock().await;
+        let current = self.get();
+        let mut updated = (*current).clone();
+        updated.notification_rules.retain(|rule| rule.id != id);
+        self.save_updated(current, updated).await?;
+        Ok(())
+    }
+
     pub async fn set_queue_mode(&self, enabled: bool) -> Result<(Arc<AppConfig>, bool, bool)> {
         self.set_chat_flag(enabled, |chat, enabled| {
             chat.queue_mode = enabled;
@@ -1328,11 +1372,17 @@ fn restore_redacted_secrets(current: &AppConfig, mut imported: AppConfig) -> App
     if imported.server.ingest_stream_key.is_empty() {
         imported.server.ingest_stream_key = current.server.ingest_stream_key.clone();
     }
-    if imported.notifications.discord_webhook.is_none() {
-        imported.notifications.discord_webhook = current.notifications.discord_webhook.clone();
-    }
-    if imported.notifications.webhook_url.is_none() {
-        imported.notifications.webhook_url = current.notifications.webhook_url.clone();
+    for rule in &mut imported.notification_rules {
+        if rule.webhook_url.is_none() {
+            rule.webhook_url = current
+                .notification_rules
+                .iter()
+                .find(|existing| existing.id == rule.id)
+                .and_then(|existing| existing.webhook_url.clone());
+            if rule.webhook_url.is_none() {
+                rule.enabled = false;
+            }
+        }
     }
     if imported.web_auth.backup_passphrase_hash.is_empty() {
         imported.web_auth.backup_passphrase_hash = current.web_auth.backup_passphrase_hash.clone();
@@ -1397,11 +1447,17 @@ mod tests {
                 telemetry_usage: true,
                 telemetry_errors: true,
             },
-            notifications: NotificationSettings {
-                discord_webhook: Some("https://192.0.2.1/hook".into()),
-                live_message: "Still live".into(),
-                webhook_url: Some("https://192.0.2.2/hook".into()),
-            },
+            notification_rules: vec![NotificationRule {
+                id: "12345678901234567890123456789012".into(),
+                name: "Go live".into(),
+                enabled: true,
+                trigger: NotificationTrigger::StreamStarted,
+                inactive_days: 7,
+                repeat_daily: false,
+                format: NotificationFormat::Discord,
+                webhook_url: Some("https://192.0.2.1/hook".into()),
+                message: "Still live".into(),
+            }],
             targets: vec![TargetConfig {
                 name: "Twitch".into(),
                 url: "rtmps://192.0.2.3/app".into(),
@@ -1504,7 +1560,8 @@ mod tests {
         let (store, mut config) = ConfigStore::open(&database_path).await.unwrap();
         config.server.test_stream_duration_secs = 30;
         config.server.ingest_stream_key = "new-ingest-key".into();
-        config.notifications.live_message = "saved in sqlite".into();
+        config.notification_rules = populated_config().notification_rules;
+        config.notification_rules[0].message = "saved in sqlite".into();
         config.web_auth = WebAuthSettings {
             backup_passphrase_hash: String::new(),
             username: "operator".into(),
@@ -1518,7 +1575,7 @@ mod tests {
         let (_, reloaded) = ConfigStore::open(&database_path).await.unwrap();
         assert_eq!(reloaded.server.test_stream_duration_secs, 30);
         assert_eq!(reloaded.server.ingest_stream_key, "new-ingest-key");
-        assert_eq!(reloaded.notifications.live_message, "saved in sqlite");
+        assert_eq!(reloaded.notification_rules[0].message, "saved in sqlite");
         assert_eq!(reloaded.web_auth.username, "operator");
         assert_eq!(reloaded.web_auth.password, "correct horse battery staple");
         assert_eq!(reloaded.web_auth.overlay_token, "overlay-token-for-tests");
@@ -1662,7 +1719,7 @@ mod tests {
         assert_eq!(updated.server.api_listen, "10.0.0.1:3000".parse().unwrap());
         assert_eq!(updated.server.test_stream_duration_secs, 15);
         assert_eq!(updated.server.ingest_stream_key, "existing-ingest-key");
-        assert_eq!(updated.notifications.live_message, "Still live");
+        assert_eq!(updated.notification_rules[0].message, "Still live");
         assert_eq!(updated.targets.len(), 1);
         assert_eq!(updated.targets[0].stream_key, "secret");
         assert_eq!(updated.web_auth.password, "correct horse battery staple");
@@ -1763,10 +1820,7 @@ mod tests {
         let form: ConfigForm = serde_qs::Config::new()
             .use_form_encoding(true)
             .deserialize_str(
-                "notifications%5Blive_message%5D=Updated&\
-                 notifications%5Bdiscord_webhook%5D=&\
-                 notifications%5Bwebhook_url%5D=&\
-                 targets%5B0%5D%5Bname%5D=Twitch&\
+                "targets%5B0%5D%5Bname%5D=Twitch&\
                  targets%5B0%5D%5Boriginal_index%5D=0&\
                  targets%5B0%5D%5Burl%5D=rtmps%3A%2F%2F192.0.2.3%2Fapp&\
                  targets%5B0%5D%5Bstream_key%5D=&action=save",
@@ -1775,14 +1829,6 @@ mod tests {
         let updated = populated_config().merge_form(form).unwrap();
 
         assert_eq!(updated.targets[0].stream_key, "secret");
-        assert_eq!(
-            updated.notifications.discord_webhook.as_deref(),
-            Some("https://192.0.2.1/hook")
-        );
-        assert_eq!(
-            updated.notifications.webhook_url.as_deref(),
-            Some("https://192.0.2.2/hook")
-        );
     }
 
     #[test]
@@ -1810,20 +1856,52 @@ mod tests {
         updated.validate().unwrap();
     }
 
-    #[test]
-    fn explicit_clear_removes_webhook_credentials() {
-        let form: ConfigForm = serde_qs::Config::new()
-            .use_form_encoding(true)
-            .deserialize_str(
-                "notifications%5Blive_message%5D=Updated&\
-                 notifications%5Bclear_discord_webhook%5D=true&\
-                 notifications%5Bclear_webhook_url%5D=true&action=save",
-            )
+    #[tokio::test]
+    async fn notification_edits_preserve_or_clear_the_saved_url() {
+        let directory = std::env::temp_dir().join(format!(
+            "rtmp-rule-edit-{}",
+            NotificationRule::new().unwrap().id
+        ));
+        fs::create_dir(&directory).unwrap();
+        let (handle, _) = ConfigHandle::open(directory.join("config.sqlite3"))
+            .await
             .unwrap();
-        let updated = populated_config().merge_form(form).unwrap();
-
-        assert!(updated.notifications.discord_webhook.is_none());
-        assert!(updated.notifications.webhook_url.is_none());
+        let input = |id, webhook_url, clear_webhook_url| NotificationRuleInput {
+            id,
+            name: "Go live".into(),
+            enabled: true,
+            trigger: NotificationTrigger::StreamStarted,
+            inactive_days: None,
+            repeat_daily: false,
+            format: NotificationFormat::Discord,
+            webhook_url,
+            clear_webhook_url,
+            message: "Updated".into(),
+        };
+        handle
+            .save_notification_rule(input(None, Some("https://192.0.2.1/hook".into()), false))
+            .await
+            .unwrap();
+        let id = handle.get().notification_rules[0].id.clone();
+        handle
+            .save_notification_rule(input(Some(id.clone()), None, false))
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.get().notification_rules[0].webhook_url.as_deref(),
+            Some("https://192.0.2.1/hook")
+        );
+        handle
+            .save_notification_rule(input(Some(id.clone()), None, true))
+            .await
+            .unwrap();
+        let config = handle.get();
+        assert!(config.notification_rules[0].webhook_url.is_none());
+        assert!(!config.notification_rules[0].enabled);
+        handle.delete_notification_rule(&id).await.unwrap();
+        assert!(handle.get().notification_rules.is_empty());
+        drop(handle);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -1967,12 +2045,31 @@ mod tests {
         let imported = AppConfig::parse_imported(&json).unwrap();
 
         assert_eq!(imported.server.api_listen, original.server.api_listen);
-        assert_eq!(
-            imported.notifications.discord_webhook,
-            original.notifications.discord_webhook
-        );
+        assert_eq!(imported.notification_rules, original.notification_rules);
         assert_eq!(imported.targets[0].stream_key, "secret");
         assert!(imported.targets[0].enabled);
+    }
+
+    #[test]
+    fn redacted_notification_urls_are_restored_by_rule_id() {
+        let original = AppConfig {
+            notification_rules: populated_config().notification_rules,
+            ..AppConfig::default()
+        };
+        let mut exported = original.redacted();
+        assert!(exported.notification_rules[0].webhook_url.is_none());
+        exported
+            .notification_rules
+            .insert(0, NotificationRule::new().unwrap());
+        let restored = restore_redacted_secrets(&original, exported.clone());
+        assert!(restored.notification_rules[0].webhook_url.is_none());
+        assert_eq!(
+            restored.notification_rules[1],
+            original.notification_rules[0]
+        );
+        let imported_elsewhere = restore_redacted_secrets(&AppConfig::default(), exported);
+        assert!(!imported_elsewhere.notification_rules[1].enabled);
+        imported_elsewhere.validate().unwrap();
     }
 
     #[test]
@@ -1982,10 +2079,10 @@ mod tests {
             AppConfig::parse_imported(incomplete)
                 .unwrap_err()
                 .to_string()
-                .contains("notifications")
+                .contains("notification_rules")
         );
 
-        let legacy_export = br#"{"server": {}, "notifications": {}, "targets": []}"#;
+        let legacy_export = br#"{"server": {}, "notification_rules": [], "targets": []}"#;
         assert!(
             AppConfig::parse_imported(legacy_export)
                 .unwrap_err()
@@ -1995,7 +2092,7 @@ mod tests {
 
         let invalid_target = br#"{
             "server": {},
-            "notifications": {},
+            "notification_rules": [],
             "web_auth": {},
             "chat": {},
             "targets": [{

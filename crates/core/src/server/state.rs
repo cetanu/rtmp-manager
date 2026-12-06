@@ -36,7 +36,7 @@ impl AppHandle {
             Arc::clone(&metrics),
             Arc::clone(&telemetry),
             http_client.clone(),
-            config_handle.subscribe(),
+            &config_handle,
         )
         .await?;
         let chat = ChatHandle::spawn_with_database(
