@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use toasty::Executor;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 pub mod automations;
@@ -30,7 +30,9 @@ pub use types::{
 const INBOX_PREVIEW_LIMIT: usize = 10;
 const SEEN_ID_RETENTION_MULTIPLIER: usize = 4;
 const ACTOR_COMMAND_CAPACITY: usize = 64;
+const OVERLAY_CHANGE_CHANNEL_CAPACITY: usize = 256;
 const STATUS_DETAIL_LIMIT: usize = 240;
+static NEXT_CHAT_HANDLE_ID: AtomicU64 = AtomicU64::new(1);
 pub const POMODORO_MIN_DURATION_SECS: u64 = 60;
 pub const POMODORO_MAX_DURATION_SECS: u64 = 45 * 60;
 pub const POMODORO_DEFAULT_MESSAGE: &str = "Focus mode — chat paused";
@@ -196,6 +198,35 @@ pub struct ChatInboxSnapshot {
     pub pomodoro: Option<PomodoroState>,
     #[serde(default)]
     pub poll: Option<PollState>,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum ChatOverlayChange {
+    Append {
+        revision: u64,
+        message: ChatMessage,
+        highlighted: bool,
+    },
+    Reset {
+        revision: u64,
+    },
+}
+
+impl ChatOverlayChange {
+    pub fn revision(&self) -> u64 {
+        match self {
+            Self::Append { revision, .. } | Self::Reset { revision } => *revision,
+        }
+    }
+}
+
+struct EnqueueResult {
+    outcome: EnqueueOutcome,
+    inserted: Option<ChatMessage>,
+    evicted: bool,
+    queued_after: usize,
 }
 
 pub fn validate_pomodoro(message: &str, duration_secs: u64) -> Result<(String, u64)> {
@@ -296,12 +327,24 @@ impl ChatInbox {
     }
 
     pub async fn enqueue(&mut self, incoming: IncomingChatMessage) -> Result<EnqueueOutcome> {
+        Ok(self.enqueue_with_effect(incoming).await?.outcome)
+    }
+
+    async fn enqueue_with_effect(
+        &mut self,
+        incoming: IncomingChatMessage,
+    ) -> Result<EnqueueResult> {
         let incoming = incoming.normalized()?;
         let mut database = self.database.clone();
         let mut transaction = database.transaction().await?;
 
         if !claim_message(&mut transaction, &incoming).await? {
-            return Ok(EnqueueOutcome::Duplicate);
+            return Ok(EnqueueResult {
+                outcome: EnqueueOutcome::Duplicate,
+                inserted: None,
+                evicted: false,
+                queued_after: 0,
+            });
         }
         let next_seen_count = trim_seen_after_claim(
             &mut transaction,
@@ -311,35 +354,70 @@ impl ChatInbox {
         .await?;
 
         let message_count = count_messages(&mut transaction).await?;
+        let mut evicted = false;
         if self.queue_mode && message_count >= self.capacity {
             increment_dropped(&mut transaction, 1).await?;
             if self.capacity == 1 {
                 transaction.commit().await?;
                 self.seen_count = next_seen_count;
-                return Ok(EnqueueOutcome::Dropped);
+                return Ok(EnqueueResult {
+                    outcome: EnqueueOutcome::Dropped,
+                    inserted: None,
+                    evicted: false,
+                    queued_after: message_count,
+                });
             }
             let mut messages = ordered_messages(&mut transaction, 2).await?;
             remove_oldest_waiting(&mut messages, &mut transaction).await?;
+            evicted = true;
         }
 
         let emoji_data = (!incoming.parts.is_empty())
             .then(|| serde_json::to_string(&incoming.parts))
             .transpose()?;
-        toasty::create!(StoredChatMessage {
+        let received_at_unix_ms = now_unix_ms();
+        let created = toasty::create!(StoredChatMessage {
             source: incoming.source.to_string(),
-            external_id: incoming.external_id,
-            author: incoming.author,
-            text: incoming.text,
+            external_id: incoming.external_id.clone(),
+            author: incoming.author.clone(),
+            text: incoming.text.clone(),
             emoji_data,
-            avatar_url: incoming.avatar_url,
-            sent_at: incoming.sent_at,
-            received_at_unix_ms: now_unix_ms(),
+            avatar_url: incoming.avatar_url.clone(),
+            sent_at: incoming.sent_at.clone(),
+            received_at_unix_ms,
         })
         .exec(&mut transaction)
         .await?;
         transaction.commit().await?;
         self.seen_count = next_seen_count;
-        Ok(EnqueueOutcome::Accepted)
+
+        let parts = if incoming.parts.is_empty() {
+            vec![ChatMessagePart::Text(incoming.text.clone())]
+        } else {
+            incoming.parts
+        };
+        let inserted = ChatMessage {
+            id: created.id,
+            source: incoming.source,
+            external_id: incoming.external_id,
+            author: incoming.author,
+            text: incoming.text,
+            parts,
+            avatar_url: incoming.avatar_url,
+            sent_at: incoming.sent_at,
+            received_at_unix_ms,
+        };
+        let queued_after = if evicted {
+            message_count
+        } else {
+            message_count.saturating_add(1)
+        };
+        Ok(EnqueueResult {
+            outcome: EnqueueOutcome::Accepted,
+            inserted: Some(inserted),
+            evicted,
+            queued_after,
+        })
     }
 
     pub async fn acknowledge(&mut self, expected_id: u64) -> Result<bool> {
@@ -383,14 +461,41 @@ impl ChatInbox {
             dropped,
             pomodoro: None,
             poll: None,
+            revision: 0,
+        })
+    }
+
+    async fn counts_snapshot(&self) -> Result<ChatInboxSnapshot> {
+        let mut database = self.database.clone();
+        let queued = count_messages(&mut database).await?;
+        let dropped = load_state(&mut database).await?.dropped;
+        Ok(ChatInboxSnapshot {
+            messages: Vec::new(),
+            queued,
+            dropped,
+            pomodoro: None,
+            poll: None,
+            revision: 0,
         })
     }
 
     pub async fn resize(&mut self, capacity: usize) -> Result<()> {
+        let _ = self.apply_queue_settings(self.queue_mode, capacity).await?;
+        Ok(())
+    }
+
+    pub async fn set_queue_mode(&mut self, enabled: bool) -> Result<()> {
+        let _ = self.apply_queue_settings(enabled, self.capacity).await?;
+        Ok(())
+    }
+
+    async fn apply_queue_settings(&mut self, queue_mode: bool, capacity: usize) -> Result<bool> {
         anyhow::ensure!(capacity > 0, "chat queue capacity must be positive");
+        let mode_changed = self.queue_mode != queue_mode;
+        self.queue_mode = queue_mode;
         self.capacity = capacity;
-        if self.queue_mode {
-            self.trim_to_capacity().await?;
+        let trimmed = if self.queue_mode {
+            self.trim_to_capacity().await?
         } else {
             let mut database = self.database.clone();
             let mut transaction = database.transaction().await?;
@@ -398,16 +503,9 @@ impl ChatInbox {
                 trim_seen_to_capacity(&mut transaction, self.seen_retention_capacity()).await?;
             transaction.commit().await?;
             self.seen_count = seen_count;
-        }
-        Ok(())
-    }
-
-    pub async fn set_queue_mode(&mut self, enabled: bool) -> Result<()> {
-        self.queue_mode = enabled;
-        if enabled {
-            self.trim_to_capacity().await?;
-        }
-        Ok(())
+            false
+        };
+        Ok(mode_changed || trimmed)
     }
 
     /// Loads the persisted pomodoro, deleting it if already expired.
@@ -597,7 +695,7 @@ impl ChatInbox {
         Ok(PollVoteOutcome::Accepted { previous_option })
     }
 
-    async fn trim_to_capacity(&mut self) -> Result<()> {
+    async fn trim_to_capacity(&mut self) -> Result<bool> {
         let mut database = self.database.clone();
         let mut transaction = database.transaction().await?;
         let message_count = count_messages(&mut transaction).await?;
@@ -610,7 +708,7 @@ impl ChatInbox {
             trim_seen_to_capacity(&mut transaction, self.seen_retention_capacity()).await?;
         transaction.commit().await?;
         self.seen_count = seen_count;
-        Ok(())
+        Ok(excess > 0)
     }
 }
 
@@ -889,6 +987,9 @@ enum ChatCommand {
     Snapshot {
         respond_to: oneshot::Sender<Result<ChatInboxSnapshot>>,
     },
+    OverlaySnapshot {
+        respond_to: oneshot::Sender<Result<ChatInboxSnapshot>>,
+    },
     ApplyConfig {
         config: ChatSettings,
         respond_to: oneshot::Sender<Result<()>>,
@@ -940,6 +1041,7 @@ struct ChatActor {
     poll_results_secs: u64,
     state: ChatState,
     state_tx: watch::Sender<ChatState>,
+    overlay_tx: broadcast::Sender<ChatOverlayChange>,
     http_client: Client,
 }
 
@@ -1038,23 +1140,23 @@ impl ChatActor {
                 } => {
                     let acknowledged = self.inbox.acknowledge(expected_id).await;
                     if let Ok(true) = acknowledged {
-                        self.notify_changed();
+                        self.notify_overlay_reset();
                     }
                     let _ = respond_to.send(acknowledged);
                 }
                 ChatCommand::ClearMessages { respond_to } => {
                     let result = self.inbox.clear_messages().await;
                     if result.is_ok() {
-                        self.notify_changed();
+                        self.notify_overlay_reset();
                     }
                     let _ = respond_to.send(result);
                 }
                 ChatCommand::Snapshot { respond_to } => {
-                    let response = self.inbox.snapshot().await.map(|mut snapshot| {
-                        snapshot.pomodoro = self.active_pomodoro();
-                        snapshot.poll = self.active_poll();
-                        snapshot
-                    });
+                    let response = self.snapshot_with_overlay().await;
+                    let _ = respond_to.send(response);
+                }
+                ChatCommand::OverlaySnapshot { respond_to } => {
+                    let response = self.overlay_snapshot().await;
                     let _ = respond_to.send(response);
                 }
                 ChatCommand::ApplyConfig { config, respond_to } => {
@@ -1145,6 +1247,26 @@ impl ChatActor {
         self.state_tx.send_replace(self.state.clone());
     }
 
+    fn notify_overlay_append(&mut self, message: ChatMessage, highlighted: bool) {
+        self.state.revision = self.state.revision.wrapping_add(1);
+        self.state.overlay_revision = self.state.overlay_revision.wrapping_add(1);
+        let revision = self.state.overlay_revision;
+        self.state_tx.send_replace(self.state.clone());
+        let _ = self.overlay_tx.send(ChatOverlayChange::Append {
+            revision,
+            message,
+            highlighted,
+        });
+    }
+
+    fn notify_overlay_reset(&mut self) {
+        self.state.revision = self.state.revision.wrapping_add(1);
+        self.state.overlay_revision = self.state.overlay_revision.wrapping_add(1);
+        let revision = self.state.overlay_revision;
+        self.state_tx.send_replace(self.state.clone());
+        let _ = self.overlay_tx.send(ChatOverlayChange::Reset { revision });
+    }
+
     fn active_pomodoro(&self) -> Option<PomodoroState> {
         let pomodoro = self.state.pomodoro.clone()?;
         if pomodoro.is_expired(now_unix_ms()) {
@@ -1231,16 +1353,32 @@ impl ChatActor {
                     current.votes = current.votes.saturating_add(1);
                 }
                 self.inbox.save_persisted_poll(poll).await?;
-                self.notify_changed();
+                self.notify_overlay_reset();
                 return Ok(EnqueueOutcome::Accepted);
             }
             return Ok(EnqueueOutcome::Duplicate);
         }
-        let outcome = self.inbox.enqueue(message).await?;
-        if matches!(outcome, EnqueueOutcome::Accepted | EnqueueOutcome::Dropped) {
-            self.notify_changed();
+        let result = self.inbox.enqueue_with_effect(message).await?;
+        match result.outcome {
+            EnqueueOutcome::Accepted => {
+                if self.state.pomodoro.is_some() || self.state.poll.is_some() || result.evicted {
+                    self.notify_overlay_reset();
+                } else if !self.inbox.queue_mode || result.queued_after <= INBOX_PREVIEW_LIMIT {
+                    if let Some(inserted) = result.inserted {
+                        self.notify_overlay_append(inserted, result.queued_after == 1);
+                    } else {
+                        self.notify_overlay_reset();
+                    }
+                } else {
+                    self.notify_changed();
+                }
+            }
+            EnqueueOutcome::Dropped => {
+                self.notify_changed();
+            }
+            EnqueueOutcome::Duplicate => {}
         }
-        Ok(outcome)
+        Ok(result.outcome)
     }
 
     async fn clear_pomodoro(&mut self) -> Result<()> {
@@ -1249,7 +1387,7 @@ impl ChatActor {
         }
         self.inbox.clear_persisted_pomodoro().await?;
         if self.state.pomodoro.take().is_some() {
-            self.notify_changed();
+            self.notify_overlay_reset();
         }
         Ok(())
     }
@@ -1260,7 +1398,7 @@ impl ChatActor {
         }
         self.inbox.clear_persisted_poll().await?;
         if self.state.poll.take().is_some() {
-            self.notify_changed();
+            self.notify_overlay_reset();
         }
         Ok(())
     }
@@ -1274,6 +1412,21 @@ impl ChatActor {
         let mut snapshot = self.inbox.snapshot().await?;
         snapshot.pomodoro = self.active_pomodoro();
         snapshot.poll = self.active_poll();
+        snapshot.revision = self.state.overlay_revision;
+        Ok(snapshot)
+    }
+
+    async fn overlay_snapshot(&self) -> Result<ChatInboxSnapshot> {
+        let pomodoro = self.active_pomodoro();
+        let poll = self.active_poll();
+        let mut snapshot = if pomodoro.is_some() || poll.is_some() {
+            self.inbox.counts_snapshot().await?
+        } else {
+            self.inbox.snapshot().await?
+        };
+        snapshot.pomodoro = pomodoro;
+        snapshot.poll = poll;
+        snapshot.revision = self.state.overlay_revision;
         Ok(snapshot)
     }
 
@@ -1297,7 +1450,7 @@ impl ChatActor {
             timer.abort();
         }
         self.state.pomodoro = Some(pomodoro);
-        self.notify_changed();
+        self.notify_overlay_reset();
 
         let sender = handle.sender.clone();
         let timer = tokio::spawn(async move {
@@ -1344,7 +1497,7 @@ impl ChatActor {
         self.inbox.clear_poll_votes().await?;
         self.inbox.save_persisted_poll(&poll).await?;
         self.state.poll = Some(poll);
-        self.notify_changed();
+        self.notify_overlay_reset();
         self.snapshot_with_overlay().await
     }
 
@@ -1369,7 +1522,7 @@ impl ChatActor {
             tokio::time::sleep(Duration::from_secs(results_secs)).await;
             let _ = sender.send(ChatCommand::ExpirePollResults).await;
         }));
-        self.notify_changed();
+        self.notify_overlay_reset();
         self.snapshot_with_overlay().await
     }
 
@@ -1388,9 +1541,14 @@ impl ChatActor {
         {
             self.poll_results_secs = chat.poll_results_seconds;
         }
-        self.inbox.resize(chat.queue_capacity).await?;
+        let overlay_changed = self
+            .inbox
+            .apply_queue_settings(chat.queue_mode, chat.queue_capacity)
+            .await?;
         self.spam_window = Duration::from_secs(chat.spam_window_secs);
-        self.inbox.set_queue_mode(chat.queue_mode).await?;
+        if overlay_changed {
+            self.notify_overlay_reset();
+        }
 
         if let Some(task) = self.twitch_task.take() {
             task.abort();
@@ -1479,8 +1637,10 @@ fn resolve_youtube_target(chat: &ChatSettings) -> Option<YouTubeChatTarget> {
 /// Lightweight, cloneable handle to the ChatActor for lock-free reads and async command dispatch.
 #[derive(Clone)]
 pub struct ChatHandle {
+    instance_id: u64,
     sender: mpsc::Sender<ChatCommand>,
     state_rx: watch::Receiver<ChatState>,
+    overlay_tx: broadcast::Sender<ChatOverlayChange>,
     metrics: Arc<Metrics>,
     telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     test_message_sequence: Arc<AtomicU64>,
@@ -1634,6 +1794,7 @@ impl ChatHandle {
         config_rx: watch::Receiver<Arc<crate::config::AppConfig>>,
     ) -> Result<Self> {
         let (state_tx, state_rx) = watch::channel(ChatState::default());
+        let (overlay_tx, _) = broadcast::channel(OVERLAY_CHANGE_CHANNEL_CAPACITY);
         let (sender, receiver) = mpsc::channel(ACTOR_COMMAND_CAPACITY);
 
         let automation = automations::AutomationEngine::new(
@@ -1643,8 +1804,10 @@ impl ChatHandle {
             http_client.clone(),
         );
         let handle = Self {
+            instance_id: NEXT_CHAT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
             sender,
             state_rx,
+            overlay_tx: overlay_tx.clone(),
             metrics,
             telemetry: None,
             test_message_sequence: Arc::new(AtomicU64::new(1)),
@@ -1697,6 +1860,7 @@ impl ChatHandle {
             poll_results_secs,
             state,
             state_tx,
+            overlay_tx,
             http_client,
         };
 
@@ -1782,6 +1946,14 @@ impl ChatHandle {
         self.call(
             |respond_to| ChatCommand::Snapshot { respond_to },
             "Chat actor dropped snapshot response",
+        )
+        .await
+    }
+
+    pub async fn overlay_snapshot(&self) -> Result<ChatInboxSnapshot> {
+        self.call(
+            |respond_to| ChatCommand::OverlaySnapshot { respond_to },
+            "Chat actor dropped overlay snapshot response",
         )
         .await
     }
@@ -1897,8 +2069,20 @@ impl ChatHandle {
         });
     }
 
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub fn overlay_revision(&self) -> u64 {
+        self.state_rx.borrow().overlay_revision
+    }
+
     pub fn subscribe_changes(&self) -> watch::Receiver<ChatState> {
         self.state_rx.clone()
+    }
+
+    pub fn subscribe_overlay_changes(&self) -> broadcast::Receiver<ChatOverlayChange> {
+        self.overlay_tx.subscribe()
     }
 }
 
@@ -2269,6 +2453,7 @@ mod tests {
             poll_results_secs: crate::config::default_poll_results_seconds(),
             state: ChatState::default(),
             state_tx,
+            overlay_tx: broadcast::channel(OVERLAY_CHANGE_CHANNEL_CAPACITY).0,
             http_client: Client::new(),
         };
 

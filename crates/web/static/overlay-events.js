@@ -41,25 +41,97 @@
 
   const key = new URLSearchParams(window.location.search).get("key");
   if (key && window.EventSource) {
-    const eventsUrl = new URL("/api/overlay/events", window.location.origin);
-    eventsUrl.searchParams.set("key", key);
-    const events = new EventSource(eventsUrl);
+    const parseRevision = (value) => {
+      if (value === undefined || value === null || value === "") return null;
+      const parsed = Number.parseInt(value, 10);
+      return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+    };
 
-    events.addEventListener("chat", (event) => {
-      const current = document.getElementById("chat-overlay-messages");
-      if (!current) return;
+    let currentRevision = parseRevision(
+      document.getElementById("chat-overlay-messages")?.dataset.overlayRevision
+    );
+    let events = null;
 
-      const template = document.createElement("template");
-      template.innerHTML = event.data;
-      const replacement = template.content.firstElementChild;
-      if (replacement?.id !== "chat-overlay-messages") return;
-      current.replaceWith(replacement);
-      tickCountdowns();
-      scheduleScroll();
-    });
+    const connect = (sinceRevision) => {
+      if (events) {
+        events.close();
+      }
+      const eventsUrl = new URL("/api/overlay/events", window.location.origin);
+      eventsUrl.searchParams.set("key", key);
+      if (sinceRevision !== null) {
+        eventsUrl.searchParams.set("since", String(sinceRevision));
+      }
+      events = new EventSource(eventsUrl);
+
+      events.addEventListener("chat", (event) => {
+        const current = document.getElementById("chat-overlay-messages");
+        if (!current) return;
+
+        const template = document.createElement("template");
+        template.innerHTML = event.data;
+        const replacement = template.content.firstElementChild;
+        if (replacement?.id !== "chat-overlay-messages") return;
+        current.replaceWith(replacement);
+        const nextRev =
+          parseRevision(event.lastEventId) ??
+          parseRevision(replacement.dataset.overlayRevision);
+        if (nextRev !== null) {
+          currentRevision = nextRev;
+          replacement.dataset.overlayRevision = String(nextRev);
+        }
+        tickCountdowns();
+        scheduleScroll();
+      });
+
+      events.addEventListener("chat_append", (event) => {
+        const current = document.getElementById("chat-overlay-messages");
+        if (!current) return;
+
+        if (current.querySelector("#chat-overlay-pomodoro, #chat-overlay-poll")) {
+          currentRevision = null;
+          connect(null);
+          return;
+        }
+        const nextRev = parseRevision(event.lastEventId);
+        if (
+          nextRev !== null &&
+          currentRevision !== null &&
+          nextRev !== currentRevision + 1
+        ) {
+          if (nextRev <= currentRevision) {
+            return;
+          }
+          currentRevision = null;
+          connect(null);
+          return;
+        }
+
+        const template = document.createElement("template");
+        template.innerHTML = event.data;
+        const messageNode = template.content.firstElementChild;
+        if (!messageNode || !messageNode.classList.contains("chat-overlay-message")) {
+          return;
+        }
+
+        current
+          .querySelectorAll(
+            ":scope > [data-chat-overlay-empty], :scope > .hidden[aria-hidden='true']"
+          )
+          .forEach((el) => el.remove());
+        current.appendChild(messageNode);
+
+        if (nextRev !== null) {
+          currentRevision = nextRev;
+          current.dataset.overlayRevision = String(nextRev);
+        }
+        scheduleScroll();
+      });
+    };
+
+    connect(currentRevision);
 
     window.addEventListener("pagehide", () => {
-      events.close();
+      if (events) events.close();
     }, { once: true });
   }
 

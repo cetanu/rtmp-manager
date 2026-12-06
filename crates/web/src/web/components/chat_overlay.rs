@@ -213,7 +213,7 @@ pub async fn chat_overlay(cx: &Cx) -> Result<impl View> {
     let app: &AppHandle = context(cx);
     let snapshot = app
         .chat
-        .snapshot()
+        .overlay_snapshot()
         .await
         .map_err(topcoat::Error::from_anyhow)?;
 
@@ -223,7 +223,8 @@ pub async fn chat_overlay(cx: &Cx) -> Result<impl View> {
                 messages: snapshot.messages,
                 pomodoro: snapshot.pomodoro,
                 poll: snapshot.poll,
-                queued: snapshot.queued
+                queued: snapshot.queued,
+                revision: snapshot.revision
             )
         </div>
     })
@@ -236,6 +237,7 @@ pub async fn chat_overlay_messages(
     pomodoro: Option<PomodoroState>,
     poll: Option<PollState>,
     queued: usize,
+    revision: u64,
 ) -> Result<impl View> {
     let now = now_unix_ms();
     let pomodoro = pomodoro.filter(|state| !state.is_expired(now));
@@ -247,7 +249,11 @@ pub async fn chat_overlay_messages(
         .unwrap_or(0);
     let show_messages = pomodoro.is_none() && poll.is_none();
     Ok(view! {
-        <div id="chat-overlay-messages" class="flex flex-col gap-2">
+        <div
+            id="chat-overlay-messages"
+            data-overlay-revision=(revision.to_string())
+            class="flex flex-col gap-2"
+        >
             if let Some(state) = pomodoro {
                 <div
                     id="chat-overlay-pomodoro"
@@ -374,7 +380,7 @@ pub async fn chat_overlay_messages(
             }
             if show_messages {
                 if messages.is_empty() {
-                    <div class="hidden" aria-hidden="true"></div>
+                    <div class="hidden" aria-hidden="true" data-chat-overlay-empty="true"></div>
                 } else {
                     for (index, message) in messages.into_iter().enumerate() {
                         chat_overlay_message(message: message, highlighted: index == 0)
@@ -390,6 +396,7 @@ pub async fn render_chat_overlay_messages(
     pomodoro: Option<PomodoroState>,
     poll: Option<PollState>,
     queued: usize,
+    revision: u64,
 ) -> Result<String> {
     let cx = Cx::default();
     let cx = &cx;
@@ -398,7 +405,23 @@ pub async fn render_chat_overlay_messages(
             messages: messages,
             pomodoro: pomodoro,
             poll: poll,
-            queued: queued
+            queued: queued,
+            revision: revision
+        )
+    };
+    Ok(view.single().await?.render(cx))
+}
+
+pub async fn render_chat_overlay_message(
+    message: ChatMessage,
+    highlighted: bool,
+) -> Result<String> {
+    let cx = Cx::default();
+    let cx = &cx;
+    let view = view! {
+        chat_overlay_message(
+            message: message,
+            highlighted: highlighted
         )
     };
     Ok(view.single().await?.render(cx))
@@ -453,6 +476,7 @@ mod tests {
             None,
             None,
             1,
+            0,
         )
         .await
         .unwrap();
@@ -487,6 +511,7 @@ mod tests {
             None,
             None,
             1,
+            0,
         )
         .await
         .unwrap();
@@ -518,6 +543,7 @@ mod tests {
             }),
             None,
             3,
+            0,
         )
         .await
         .unwrap();

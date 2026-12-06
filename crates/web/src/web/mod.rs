@@ -30,17 +30,14 @@ use topcoat::{
 mod alerts;
 pub mod auth;
 pub mod components;
+pub mod overlay_hub;
 use components::{
-    actions_panel::start_test_stream,
-    app_navigation::app_navigation,
-    chat_inbox::chat_inbox,
-    chat_overlay::{chat_overlay_page, render_chat_overlay_messages},
-    config_transfer::config_transfer,
-    configuration_form::configuration_form,
-    log_viewer::log_viewer,
-    metrics::metrics_page,
+    actions_panel::start_test_stream, app_navigation::app_navigation, chat_inbox::chat_inbox,
+    chat_overlay::chat_overlay_page, config_transfer::config_transfer,
+    configuration_form::configuration_form, log_viewer::log_viewer, metrics::metrics_page,
     stream_preview::stream_preview,
 };
+pub use overlay_hub::{ChatOverlayHub, OverlaySseEvent, subscribe_overlay_events};
 
 const TAILWIND_STYLESHEET: Asset = stylesheet!();
 pub(crate) const FAVICON: Asset = asset!("rtmp.png");
@@ -745,53 +742,39 @@ async fn metrics_events(
     Ok(Sse::new(initial.chain(changes)).keep_alive(KeepAlive::new()))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct OverlayEventsQuery {
+    #[serde(default)]
+    since: Option<u64>,
+}
+
+fn parse_overlay_since_revision(cx: &Cx) -> Option<u64> {
+    let last_event_id = headers(cx)
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if last_event_id.is_some() {
+        return last_event_id;
+    }
+    parse_query_params::<OverlayEventsQuery>(cx)
+        .ok()
+        .and_then(|query| query.since)
+}
+
 #[route(GET "/api/overlay/events")]
 async fn overlay_events(
     cx: &Cx,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<SseEvent>> + use<>>> {
     let app: &AppHandle = context(cx);
     app.telemetry.record_chat_overlay_connected();
-    let chat = app.chat.clone();
-    let chat_changes = app.chat.subscribe_changes();
-    let initial_revision = chat_changes.borrow().revision;
-    let changes = futures_util::stream::unfold(
-        (chat, chat_changes, initial_revision),
-        |(chat, mut chat_changes, mut last_revision)| async move {
-            loop {
-                if chat_changes.changed().await.is_err() {
-                    return None;
-                }
-                let revision = chat_changes.borrow().revision;
-                if revision == last_revision {
-                    continue;
-                }
-                last_revision = revision;
-                let event = match chat.snapshot().await {
-                    Ok(snapshot) => {
-                        match render_chat_overlay_messages(
-                            snapshot.messages,
-                            snapshot.pomodoro,
-                            snapshot.poll,
-                            snapshot.queued,
-                        )
-                        .await
-                        {
-                            Ok(html) => Ok(SseEvent::new().event("chat").data(html)),
-                            Err(error) => {
-                                tracing::warn!("Failed to render chat overlay update: {error:#}");
-                                Ok(SseEvent::new().event("chat_error").data("unavailable"))
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!("Failed to snapshot chat for overlay update: {error:#}");
-                        Ok(SseEvent::new().event("chat_error").data("unavailable"))
-                    }
-                };
-                return Some((event, (chat, chat_changes, last_revision)));
-            }
-        },
-    );
+    let since_revision = parse_overlay_since_revision(cx);
+    let changes = subscribe_overlay_events(app.chat.clone(), since_revision).map(|event| {
+        let mut sse = SseEvent::new().event(event.event).data(event.data.as_ref());
+        if let Some(id) = event.id {
+            sse = sse.id(id.to_string());
+        }
+        Ok(sse)
+    });
 
     Ok(Sse::new(changes).keep_alive(KeepAlive::new()))
 }
@@ -2433,6 +2416,139 @@ mod tests {
         assert!(logs_html.contains("200 Accepted"));
         assert!(logs_html.contains("Webhook signature is missing"));
         assert!(logs_html.contains("CRC challenge verified"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn overlay_events_http_sse_supports_incremental_append_and_last_event_id_resync() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-overlay-http-sse-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("config.sqlite3");
+        let (config_handle, _initial) = rtmp_core::config::ConfigHandle::open(&db_path)
+            .await
+            .unwrap();
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let http_client = reqwest::Client::new();
+        let app_handle = AppHandle::new(metrics, config_handle, http_client.clone(), 0)
+            .await
+            .unwrap();
+        let mut overlay_config = app_handle.config.get().as_ref().clone();
+        overlay_config.chat.queue_mode = false;
+        overlay_config.chat.queue_capacity = 50;
+        overlay_config.web_auth.overlay_token = "overlay-sse-token".into();
+        app_handle
+            .config
+            .import(&serde_json::to_vec(&overlay_config).unwrap())
+            .await
+            .unwrap();
+        app_handle.apply_chat_config().await.unwrap();
+        app_handle
+            .chat
+            .enqueue(rtmp_core::chat::IncomingChatMessage {
+                source: rtmp_core::chat::Source::Twitch,
+                external_id: "seed-1".into(),
+                author: "SeedUser".into(),
+                user_id: Some("seed-user-1".into()),
+                text: "Initial message".into(),
+                parts: Vec::new(),
+                avatar_url: None,
+                sent_at: None,
+            })
+            .await
+            .unwrap();
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle.clone())
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        let overlay_html = http_client
+            .get(format!(
+                "http://{local_addr}/overlay/chat?key=overlay-sse-token&theme=solid&limit=10"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let initial_rev = app_handle.chat.overlay_revision();
+        assert!(overlay_html.contains(&format!("data-overlay-revision=\"{initial_rev}\"")));
+        assert!(overlay_html.contains("Initial message"));
+
+        // Connect caught-up SSE client with `?since=initial_rev`.
+        let mut sse_response = http_client
+            .get(format!(
+                "http://{local_addr}/api/overlay/events?key=overlay-sse-token&since={initial_rev}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_response.status(), reqwest::StatusCode::OK);
+
+        // Append a new message while connected.
+        app_handle
+            .chat
+            .enqueue(rtmp_core::chat::IncomingChatMessage {
+                source: rtmp_core::chat::Source::YouTube,
+                external_id: "live-1".into(),
+                author: "LiveUser".into(),
+                user_id: Some("live-user-1".into()),
+                text: "Live incremental message".into(),
+                parts: Vec::new(),
+                avatar_url: None,
+                sent_at: None,
+            })
+            .await
+            .unwrap();
+
+        let mut received = String::new();
+        while !received.contains("Live incremental message") {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), sse_response.chunk())
+                .await
+                .expect("timed out waiting for SSE chunk")
+                .unwrap()
+                .expect("SSE stream ended");
+            received.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(received.contains("event: chat_append"));
+        assert!(received.contains(&format!("id: {}", initial_rev + 1)));
+        assert!(!received.contains("Initial message"));
+
+        // Reconnect using `Last-Event-ID: initial_rev` and verify missed append is replayed.
+        let mut replay_response = http_client
+            .get(format!(
+                "http://{local_addr}/api/overlay/events?key=overlay-sse-token"
+            ))
+            .header("Last-Event-ID", initial_rev.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_response.status(), reqwest::StatusCode::OK);
+        let mut replayed = String::new();
+        while !replayed.contains("Live incremental message") {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), replay_response.chunk())
+                .await
+                .expect("timed out waiting for replayed SSE chunk")
+                .unwrap()
+                .expect("replayed SSE stream ended");
+            replayed.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(replayed.contains("event: chat_append"));
+        assert!(replayed.contains(&format!("id: {}", initial_rev + 1)));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);

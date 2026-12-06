@@ -2,12 +2,6 @@
 
 Static review of revision `3740c29`. Priority reflects the affected path and how the work scales. Production frequency and timing have not been measured. Each linked file is a standalone assignment with a suggested benchmark. Use local synthetic fixtures and compare before and after on the same workload.
 
-## Start here
-
-These issues can hold stream resources, delay a stop request, or make an ordinary chat update grow with the entire session history.
-
-- [Avoid replaying the chat backlog on each overlay change](chat-overlay-updates.md)
-
 ## Repeated work during live operation
 
 - [Expire chat spam keys incrementally](spam-window.md)

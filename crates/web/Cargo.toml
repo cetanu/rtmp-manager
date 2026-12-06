@@ -22,3 +22,11 @@ futures-util = "0.3"
 
 [build-dependencies]
 topcoat = { version = "0.12.0", default-features = false, features = ["tailwind"] }
+
+[dev-dependencies]
+criterion = { version = "0.8", default-features = false }
+toasty = { version = "0.11", features = ["sqlite", "migration"] }
+
+[[bench]]
+name = "web"
+harness = false

@@ -137,6 +137,7 @@ pub struct YouTubeIngestStatus {
 #[derive(Debug, Clone, Default)]
 pub struct ChatState {
     pub revision: u64,
+    pub overlay_revision: u64,
     pub youtube_status: Option<YouTubeIngestStatus>,
     pub pomodoro: Option<PomodoroState>,
     pub poll: Option<PollState>,

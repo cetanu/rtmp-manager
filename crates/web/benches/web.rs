@@ -1,0 +1,11 @@
+mod benchmarks;
+
+use criterion::{Criterion, criterion_group, criterion_main};
+
+// Run with `cargo bench -p rtmp-web --bench web`.
+fn benchmark_web(criterion: &mut Criterion) {
+    benchmarks::chat_overlay::register(criterion);
+}
+
+criterion_group!(benches, benchmark_web);
+criterion_main!(benches);
