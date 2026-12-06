@@ -2,10 +2,6 @@
 
 Static review of revision `3740c29`. Priority reflects the affected path and how the work scales. Production frequency and timing have not been measured. Each linked file is a standalone assignment with a suggested benchmark. Use local synthetic fixtures and compare before and after on the same workload.
 
-## Repeated work during live operation
-
-- [Load webhook payload details when an entry is inspected](webhook-inspector.md)
-
 ## Workload-dependent improvements
 
 - [Stream HLS segments with bounded response buffering](preview-segments.md)
