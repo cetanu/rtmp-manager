@@ -745,3 +745,17 @@ async fn webhook_draft_test_works_offline_with_example_script() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn media_library_allows_more_than_100_files() {
+    let (db, _) = database().await;
+    for index in 0..105 {
+        alerts::upload(&db, format!("clip-{index:03}.gif"), b"GIF89aexample")
+            .await
+            .unwrap();
+    }
+    let exported = alerts::export_all(&db).await.unwrap();
+    assert_eq!(exported.len(), 105);
+    let validated = alerts::validate_import(exported).await.unwrap();
+    assert_eq!(validated.len(), 105);
+}

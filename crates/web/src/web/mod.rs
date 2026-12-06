@@ -1553,7 +1553,15 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert!(library.text().await.unwrap().contains("winner.gif"));
+        let library_html = library.text().await.unwrap();
+        assert!(library_html.contains("winner.gif"));
+        assert!(!library_html.contains("capacity used"));
+        assert!(!library_html.contains("/ 100"));
+        let upload_pos = library_html.find("alert-media-upload").unwrap();
+        let overlay_pos = library_html.find("OBS overlay").unwrap();
+        assert!(upload_pos < overlay_pos);
+        assert!(library_html.contains("role=\"tooltip\""));
+        assert!(library_html.contains("group-hover:block"));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);

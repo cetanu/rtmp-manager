@@ -326,10 +326,6 @@ pub async fn upload(db: &toasty::Db, name: String, bytes: &[u8]) -> Result<&'sta
         !library.iter().any(|media| media.name == name),
         "A media file with this name already exists"
     );
-    ensure!(
-        library.len() < 100,
-        "The media library supports at most 100 files"
-    );
     toasty::create!(Media {
         name,
         content_type: content_type.to_owned(),
@@ -342,10 +338,6 @@ pub async fn upload(db: &toasty::Db, name: String, bytes: &[u8]) -> Result<&'sta
 }
 
 pub async fn validate_import(items: Vec<ExportedMedia>) -> Result<Vec<ExportedMedia>> {
-    ensure!(
-        items.len() <= 100,
-        "The media library supports at most 100 files"
-    );
     tokio::task::spawn_blocking(move || {
         let mut seen = HashSet::with_capacity(items.len());
         let mut validated = Vec::with_capacity(items.len());

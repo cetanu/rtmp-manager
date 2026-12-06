@@ -1,6 +1,6 @@
 use super::ui::{
     button::{ButtonSize, ButtonVariant, button_variants},
-    card::{card, card_content, card_header, card_title},
+    card::{card, card_content, card_header},
 };
 use rtmp_core::{chat::automations::alerts, server::state::AppHandle};
 use topcoat::{
@@ -15,7 +15,6 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
     let library = alerts::list(app.config.database())
         .await
         .map_err(topcoat::Error::from_anyhow)?;
-    let count = library.len();
     let overlay_url = format!(
         "/overlay/alerts?key={}",
         app.config.get().web_auth.overlay_token
@@ -32,47 +31,45 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
             card(
                 card_header(
                     <div class="flex flex-wrap items-center justify-between gap-3 pb-3">
-                        <div class="flex items-center gap-3">
-                            card_title("capacity used")
-                            <span class="font-mono text-xs text-muted-foreground">
-                                (format!("{count} / 100"))
+                        <form
+                            method="post"
+                            action="/api/alerts/media"
+                            enctype="multipart/form-data"
+                            data-media-form=""
+                            class="group relative"
+                        >
+                            <label class=(primary.clone()) for="alert-media-upload">
+                                "Upload"
+                            </label>
+                            <input
+                                id="alert-media-upload"
+                                aria-label="Upload alert media"
+                                aria-describedby="alert-media-upload-hint"
+                                class="sr-only"
+                                type="file"
+                                name="media"
+                                required="required"
+                                accept=".png,.gif,.jpg,.jpeg,.webp,.mp4,.mp3,.wav,.ogg"
+                            />
+                            <span
+                                id="alert-media-upload-hint"
+                                role="tooltip"
+                                class="pointer-events-none absolute top-full left-0 z-20 mt-1.5 hidden w-max max-w-[calc(100vw-3rem)] rounded-sm border border-border bg-panel px-2.5 py-1.5 font-sans text-xs leading-relaxed text-muted-foreground shadow-lg group-hover:block group-focus-within:block"
+                            >
+                                "Supported formats: PNG, GIF, JPEG, WebP, MP4, MP3, WAV or Ogg · Size limit: 10 MiB"
                             </span>
-                        </div>
-                        <div class="flex flex-wrap items-center gap-2">
-                            <a
-                                href=(overlay_url.clone())
-                                target="_blank"
-                                rel="noopener"
-                                class=(outline.clone())
-                            >
-                                "OBS overlay ↗"
-                            </a>
-                            <form
-                                method="post"
-                                action="/api/alerts/media"
-                                enctype="multipart/form-data"
-                                data-media-form=""
-                            >
-                                <label class=(primary.clone()) for="alert-media-upload">
-                                    "Upload"
-                                </label>
-                                <input
-                                    id="alert-media-upload"
-                                    aria-label="Upload alert media"
-                                    class="sr-only"
-                                    type="file"
-                                    name="media"
-                                    required="required"
-                                    accept=".png,.gif,.jpg,.jpeg,.webp,.mp4,.mp3,.wav,.ogg"
-                                />
-                            </form>
-                        </div>
+                        </form>
+                        <a
+                            href=(overlay_url.clone())
+                            target="_blank"
+                            rel="noopener"
+                            class=(outline.clone())
+                        >
+                            "OBS overlay ↗"
+                        </a>
                     </div>
                 )
                 card_content(
-                    <p class="hud-description mb-4">
-                        "Supported formats: PNG, GIF, JPEG, WebP, MP4, MP3, WAV or Ogg · Size limit: 10 MiB"
-                    </p>
                     <p class="hud-description mb-4">
                         "Set the OBS browser source to your stream canvas size. Choose Position on an image or video to drag and size it on a 16:9 canvas, then copy the generated script. Coordinates remain percentages of the canvas."
                     </p>

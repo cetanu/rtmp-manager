@@ -81,8 +81,8 @@ with script evaluation separate from storage and execution coordination.
 ### Script alerts and media
 
 Open **Media** in the app navigation. Upload
-images (PNG, GIF, JPEG, WebP), MP4 videos or sounds (MP3, WAV, Ogg), up to 10 MiB per file
-and 100 files total. Files live in the shared SQLite database. Names are unique
+images (PNG, GIF, JPEG, WebP), MP4 videos or sounds (MP3, WAV, Ogg), up to 10 MiB per file.
+Files live in the shared SQLite database. Names are unique
 and may contain ASCII letters, numbers, dots, dashes and underscores.
 
 Call `overlay.show` from any script branch:
