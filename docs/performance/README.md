@@ -6,7 +6,6 @@ Static review of revision `3740c29`. Priority reflects the affected path and how
 
 These issues can hold stream resources, delay a stop request, or make an ordinary chat update grow with the entire session history.
 
-- [Keep the SRT listener responsive at FFmpeg capacity](srt-admission.md)
 - [Avoid replaying the chat backlog on each overlay change](chat-overlay-updates.md)
 
 ## Repeated work during live operation

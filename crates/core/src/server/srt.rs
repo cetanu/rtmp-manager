@@ -3,11 +3,14 @@ use crate::util::{redact_secrets, secure_token_matches};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use srt_tokio::access::{RejectReason, ServerRejectReason};
-use srt_tokio::{SrtListener, SrtSocket};
+use srt_tokio::{SrtIncoming, SrtListener, SrtSocket};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{error, info, warn};
 
 /// Extracts the stream key from a supported SRT stream ID.
@@ -73,61 +76,109 @@ pub async fn run_srt_server(
 ) -> Result<()> {
     info!(bind = %bind_addr, "Listening for SRT stream ingest on {bind_addr}");
     let builder = SrtListener::builder().latency(Duration::from_millis(200));
-    let (_listener, mut incoming) = builder
+    let (_listener, incoming) = builder
         .bind(bind_addr)
         .await
         .with_context(|| format!("Failed to bind SRT ingest listener on {bind_addr}"))?;
 
-    while let Some(request) = incoming.incoming().next().await {
-        let client_ip = request.remote();
-        let stream_id = request.stream_id().map(|s| s.as_str()).unwrap_or_default();
-        let expected_stream_key = app.config.get().server.ingest_stream_key.clone();
-
-        // Never log the raw stream_id: it carries the secret stream key.
-        info!(
-            client_ip = %client_ip,
-            has_stream_id = !stream_id.is_empty(),
-            "Client connecting to SRT Ingest"
-        );
-
-        if !validate_srt_stream_id(stream_id, &expected_stream_key) {
-            warn!(
-                client_ip = %client_ip,
-                "Rejected SRT publish with invalid stream key"
-            );
-            let _ = request
-                .reject(RejectReason::Server(ServerRejectReason::Unauthorized))
-                .await;
-            continue;
-        }
-
-        match request.accept(None).await {
-            Ok(socket) => {
-                info!(client_ip = %client_ip, "SRT stream accepted from client");
-                // Bound concurrent bridges with the same limiter as RTMP relays.
-                let slot = match super::relay::FFMPEG_SLOTS.clone().acquire_owned().await {
-                    Ok(slot) => slot,
-                    Err(error) => {
-                        warn!(%error, client_ip = %client_ip, "Rejecting SRT ingest: server overloaded");
-                        continue;
-                    }
-                };
-                let stream_key = expected_stream_key.clone();
-                let metrics = app.metrics.clone();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    handle_srt_session(socket, internal_rtmp_addr, stream_key, client_ip, metrics)
-                        .await;
-                });
+    let config = app.config.clone();
+    let metrics = app.metrics.clone();
+    serve_srt_incoming(
+        incoming,
+        Arc::clone(&super::relay::FFMPEG_SLOTS),
+        move || config.get().server.ingest_stream_key.clone(),
+        move |socket, stream_key, client_ip, slot| {
+            let metrics = Arc::clone(&metrics);
+            async move {
+                let _slot = slot;
+                handle_srt_session(socket, internal_rtmp_addr, stream_key, client_ip, metrics)
+                    .await;
             }
-            Err(error) => {
-                error!(%error, client_ip = %client_ip, "Failed to accept SRT connection");
-            }
-        }
-    }
+        },
+    )
+    .await;
 
     warn!("SRT ingest listener stream ended; SRT ingest is no longer accepting connections");
     Ok(())
+}
+
+/// Serves incoming SRT connection requests with stream-key authentication and
+/// bounded FFmpeg bridge slot admission before confirming connections.
+pub async fn serve_srt_incoming<K, H, Fut>(
+    mut incoming: SrtIncoming,
+    slots: Arc<Semaphore>,
+    mut expected_stream_key: K,
+    mut on_session: H,
+) where
+    K: FnMut() -> String,
+    H: FnMut(SrtSocket, String, SocketAddr, OwnedSemaphorePermit) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    while let Some(request) = incoming.incoming().next().await {
+        let expected_stream_key = expected_stream_key();
+        admit_srt_request(request, &slots, &expected_stream_key, &mut on_session).await;
+    }
+}
+
+async fn admit_srt_request<H, Fut>(
+    request: srt_tokio::ConnectionRequest,
+    slots: &Arc<Semaphore>,
+    expected_stream_key: &str,
+    on_session: &mut H,
+) where
+    H: FnMut(SrtSocket, String, SocketAddr, OwnedSemaphorePermit) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let client_ip = request.remote();
+    let stream_id = request.stream_id().map(|s| s.as_str()).unwrap_or_default();
+
+    // Never log the raw stream_id: it carries the secret stream key.
+    info!(
+        client_ip = %client_ip,
+        has_stream_id = !stream_id.is_empty(),
+        "Client connecting to SRT Ingest"
+    );
+
+    if !validate_srt_stream_id(stream_id, expected_stream_key) {
+        warn!(
+            client_ip = %client_ip,
+            "Rejected SRT publish with invalid stream key"
+        );
+        let _ = request
+            .reject(RejectReason::Server(ServerRejectReason::Unauthorized))
+            .await;
+        return;
+    }
+
+    // Reserve a shared FFmpeg bridge slot before confirming the handshake so
+    // capacity exhaustion rejects promptly without stalling the listener or
+    // queuing unbounded pending connection tasks.
+    let slot = match slots.clone().try_acquire_owned() {
+        Ok(slot) => slot,
+        Err(error) => {
+            warn!(
+                %error,
+                client_ip = %client_ip,
+                "Rejecting SRT ingest: server overloaded"
+            );
+            let _ = request
+                .reject(RejectReason::Server(ServerRejectReason::Overload))
+                .await;
+            return;
+        }
+    };
+
+    match request.accept(None).await {
+        Ok(socket) => {
+            info!(client_ip = %client_ip, "SRT stream accepted from client");
+            let stream_key = expected_stream_key.to_owned();
+            tokio::spawn(on_session(socket, stream_key, client_ip, slot));
+        }
+        Err(error) => {
+            drop(slot);
+            error!(%error, client_ip = %client_ip, "Failed to accept SRT connection");
+        }
+    }
 }
 
 pub const SRT_BRIDGE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -879,6 +930,281 @@ mod tests {
             session.await.unwrap();
             publisher.abort();
             let _ = publisher.await;
+        }
+    }
+
+    mod admission_tests {
+        use super::*;
+        use crate::config::MAX_TARGET_COUNT;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UdpSocket;
+        use tokio::sync::Notify;
+
+        async fn bind_test_listener() -> (SocketAddr, SrtListener, SrtIncoming) {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let local_addr = udp.local_addr().unwrap();
+            let (listener, incoming) = SrtListener::builder()
+                .latency(Duration::from_millis(20))
+                .socket(udp)
+                .bind(local_addr)
+                .await
+                .unwrap();
+            (local_addr, listener, incoming)
+        }
+
+        #[tokio::test]
+        async fn srt_admission_rejects_promptly_at_capacity_and_recovers_when_slot_released() {
+            let (local_addr, _listener, incoming) = bind_test_listener().await;
+            let slots = Arc::new(Semaphore::new(MAX_TARGET_COUNT));
+            let mut held_permits: Vec<OwnedSemaphorePermit> = (0..MAX_TARGET_COUNT)
+                .map(|_| slots.clone().try_acquire_owned().unwrap())
+                .collect();
+
+            let sessions_started = Arc::new(AtomicUsize::new(0));
+            let release_session = Arc::new(Notify::new());
+            let session_entered = Arc::new(Notify::new());
+
+            let started_for_task = Arc::clone(&sessions_started);
+            let release_for_task = Arc::clone(&release_session);
+            let entered_for_task = Arc::clone(&session_entered);
+
+            let server_task = tokio::spawn(serve_srt_incoming(
+                incoming,
+                Arc::clone(&slots),
+                || "secret-key".to_owned(),
+                move |socket, _stream_key, _client_ip, slot| {
+                    let started = Arc::clone(&started_for_task);
+                    let release = Arc::clone(&release_for_task);
+                    let entered = Arc::clone(&entered_for_task);
+                    async move {
+                        let _slot = slot;
+                        started.fetch_add(1, Ordering::SeqCst);
+                        entered.notify_waiters();
+                        release.notified().await;
+                        drop(socket);
+                    }
+                },
+            ));
+
+            // Every valid connection under saturation must receive a prompt rejection
+            // without stalling the listener or leaving sockets waiting without a bridge.
+            for _ in 0..5 {
+                let result = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    SrtSocket::builder().call(local_addr, Some("secret-key")),
+                )
+                .await
+                .expect("SRT listener must reject promptly when FFmpeg capacity is exhausted");
+                assert!(
+                    result.is_err(),
+                    "connection must be rejected while all FFmpeg slots are held"
+                );
+            }
+            assert_eq!(sessions_started.load(Ordering::SeqCst), 0);
+            assert_eq!(slots.available_permits(), 0);
+
+            // Release one permit and verify the next eligible connection uses it.
+            drop(held_permits.pop());
+            assert_eq!(slots.available_permits(), 1);
+
+            let client = tokio::time::timeout(
+                Duration::from_millis(500),
+                SrtSocket::builder().call(local_addr, Some("secret-key")),
+            )
+            .await
+            .expect("SRT listener must accept promptly once capacity returns")
+            .expect("eligible connection should succeed after slot release");
+
+            if sessions_started.load(Ordering::SeqCst) == 0 {
+                tokio::time::timeout(Duration::from_millis(500), session_entered.notified())
+                    .await
+                    .expect("accepted connection must start its bridge session");
+            }
+            assert_eq!(sessions_started.load(Ordering::SeqCst), 1);
+            assert_eq!(slots.available_permits(), 0);
+
+            // While the recovered session holds that slot, another connection is rejected.
+            let saturated_again = tokio::time::timeout(
+                Duration::from_millis(500),
+                SrtSocket::builder().call(local_addr, Some("secret-key")),
+            )
+            .await
+            .expect("listener must remain responsive while recovered session holds the slot");
+            assert!(saturated_again.is_err());
+
+            // End the session and confirm the slot is released back to the semaphore.
+            release_session.notify_waiters();
+            drop(client);
+
+            let reacquired =
+                tokio::time::timeout(Duration::from_millis(500), slots.clone().acquire_owned())
+                    .await
+                    .expect("slot must be released when SRT session finishes")
+                    .unwrap();
+            drop(reacquired);
+
+            server_task.abort();
+            let _ = server_task.await;
+        }
+
+        #[tokio::test]
+        async fn srt_admission_preserves_authentication_under_available_and_exhausted_capacity() {
+            let (local_addr, _listener, incoming) = bind_test_listener().await;
+            let slots = Arc::new(Semaphore::new(1));
+            let sessions_started = Arc::new(AtomicUsize::new(0));
+            let started_for_task = Arc::clone(&sessions_started);
+
+            let server_task = tokio::spawn(serve_srt_incoming(
+                incoming,
+                Arc::clone(&slots),
+                || "expected-key".to_owned(),
+                move |socket, _stream_key, _client_ip, slot| {
+                    let started = Arc::clone(&started_for_task);
+                    async move {
+                        let _slot = slot;
+                        started.fetch_add(1, Ordering::SeqCst);
+                        drop(socket);
+                    }
+                },
+            ));
+
+            // Invalid key with capacity available must be rejected and must not leak a slot.
+            let invalid = tokio::time::timeout(
+                Duration::from_millis(500),
+                SrtSocket::builder().call(local_addr, Some("wrong-key")),
+            )
+            .await
+            .expect("invalid key rejection should be prompt");
+            assert!(invalid.is_err());
+            assert_eq!(slots.available_permits(), 1);
+            assert_eq!(sessions_started.load(Ordering::SeqCst), 0);
+
+            // Invalid key when capacity is exhausted must also be rejected promptly.
+            let held = slots.clone().try_acquire_owned().unwrap();
+            let invalid_at_capacity = tokio::time::timeout(
+                Duration::from_millis(500),
+                SrtSocket::builder().call(local_addr, Some("wrong-key")),
+            )
+            .await
+            .expect("invalid key at capacity should still be rejected promptly");
+            assert!(invalid_at_capacity.is_err());
+            assert_eq!(sessions_started.load(Ordering::SeqCst), 0);
+            drop(held);
+
+            // Valid key with capacity available succeeds.
+            let valid = tokio::time::timeout(
+                Duration::from_millis(500),
+                SrtSocket::builder().call(local_addr, Some("expected-key")),
+            )
+            .await
+            .expect("valid key with available capacity should succeed")
+            .expect("valid connection accepted");
+            drop(valid);
+
+            server_task.abort();
+            let _ = server_task.await;
+        }
+
+        #[tokio::test]
+        async fn srt_admission_releases_reserved_slot_on_handshake_failure() {
+            let (local_addr, mut listener, mut incoming) = bind_test_listener().await;
+            let slots = Arc::new(Semaphore::new(2));
+            let sessions_started = Arc::new(AtomicUsize::new(0));
+
+            let client_task = tokio::spawn(async move {
+                let _ = SrtSocket::builder()
+                    .call(local_addr, Some("secret-key"))
+                    .await;
+            });
+
+            let request =
+                tokio::time::timeout(Duration::from_millis(500), incoming.incoming().next())
+                    .await
+                    .expect("listener should receive incoming SRT request")
+                    .expect("incoming stream open");
+
+            // Close the listener before admitting so `request.accept(None)` fails
+            // with a handshake/transport error after reserving a slot.
+            listener.close().await;
+            drop(incoming);
+
+            let started_for_closure = Arc::clone(&sessions_started);
+            let mut on_session =
+                move |socket: SrtSocket,
+                      _stream_key: String,
+                      _client_ip: SocketAddr,
+                      slot: OwnedSemaphorePermit| {
+                    let started = Arc::clone(&started_for_closure);
+                    async move {
+                        let _slot = slot;
+                        started.fetch_add(1, Ordering::SeqCst);
+                        drop(socket);
+                    }
+                };
+
+            admit_srt_request(request, &slots, "secret-key", &mut on_session).await;
+
+            assert_eq!(
+                slots.available_permits(),
+                2,
+                "reserved FFmpeg slot must be released when handshake confirmation fails"
+            );
+            assert_eq!(sessions_started.load(Ordering::SeqCst), 0);
+
+            client_task.abort();
+            let _ = client_task.await;
+        }
+
+        #[tokio::test]
+        async fn srt_admission_shares_process_ffmpeg_slots_with_relays() {
+            let (local_addr, _listener, incoming) = bind_test_listener().await;
+            let shared_slots = Arc::clone(&crate::server::relay::FFMPEG_SLOTS);
+
+            // Drain all currently available process-wide FFmpeg slots to simulate
+            // relays / direct tests saturating the shared limiter.
+            let mut held_permits = Vec::new();
+            while let Ok(permit) = shared_slots.clone().try_acquire_owned() {
+                held_permits.push(permit);
+            }
+
+            let server_task = tokio::spawn(serve_srt_incoming(
+                incoming,
+                Arc::clone(&shared_slots),
+                || "shared-slot-key".to_owned(),
+                |socket, _stream_key, _client_ip, slot| async move {
+                    let _slot = slot;
+                    drop(socket);
+                },
+            ));
+
+            let rejected = tokio::time::timeout(
+                Duration::from_millis(500),
+                SrtSocket::builder().call(local_addr, Some("shared-slot-key")),
+            )
+            .await
+            .expect("SRT listener must reject promptly when shared FFMPEG_SLOTS is exhausted");
+            assert!(rejected.is_err());
+
+            // Release one shared slot and confirm SRT ingest can immediately use it.
+            let released_one = held_permits.pop();
+            assert!(
+                released_one.is_some(),
+                "expected at least one permit in shared FFMPEG_SLOTS"
+            );
+            drop(released_one);
+
+            let accepted = tokio::time::timeout(
+                Duration::from_millis(500),
+                SrtSocket::builder().call(local_addr, Some("shared-slot-key")),
+            )
+            .await
+            .expect("SRT listener must accept once a shared FFMPEG_SLOTS permit is freed")
+            .expect("connection should succeed using shared FFMPEG_SLOTS permit");
+            drop(accepted);
+
+            server_task.abort();
+            let _ = server_task.await;
+            drop(held_permits);
         }
     }
 }
