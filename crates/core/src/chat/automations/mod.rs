@@ -538,6 +538,62 @@ pub struct AutomationSnapshot {
     pub recent: Vec<Run>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryScopeEntry {
+    pub scope: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationMemoryGroup {
+    pub automation_id: u64,
+    pub automation_name: String,
+    pub trigger: AutomationTrigger,
+    pub entries: Vec<MemoryScopeEntry>,
+}
+
+pub async fn memory_snapshot(db: &toasty::Db) -> Result<Vec<AutomationMemoryGroup>> {
+    let mut db = db.clone();
+    let automations = StoredAutomation::all()
+        .order_by(StoredAutomation::fields().id().asc())
+        .exec(&mut db)
+        .await?;
+    let rows = StoredData::all().exec(&mut db).await?;
+    let mut by_automation: HashMap<u64, Vec<MemoryScopeEntry>> = HashMap::new();
+    for row in rows {
+        let formatted = match serde_json::from_str::<Value>(&row.data) {
+            Ok(Value::Object(map)) if map.is_empty() => continue,
+            Ok(value) => serde_json::to_string_pretty(&value).unwrap_or(row.data),
+            Err(_) => row.data,
+        };
+        by_automation
+            .entry(row.automation_id)
+            .or_default()
+            .push(MemoryScopeEntry {
+                scope: row.scope,
+                data: formatted,
+            });
+    }
+    let mut groups = Vec::new();
+    for automation in automations {
+        let Some(mut entries) = by_automation.remove(&automation.id) else {
+            continue;
+        };
+        entries.sort_by(|a, b| match (a.scope == "global", b.scope == "global") {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.scope.cmp(&b.scope),
+        });
+        groups.push(AutomationMemoryGroup {
+            automation_id: automation.id,
+            automation_name: automation.name,
+            trigger: AutomationTrigger::parse(&automation.trigger).unwrap_or_default(),
+            entries,
+        });
+    }
+    Ok(groups)
+}
+
 pub async fn snapshot(db: &toasty::Db) -> Result<AutomationSnapshot> {
     let mut db = db.clone();
     let automations = StoredAutomation::all()

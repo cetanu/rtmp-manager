@@ -963,3 +963,86 @@ async fn media_library_allows_more_than_100_files() {
     let validated = alerts::validate_import(exported).await.unwrap();
     assert_eq!(validated.len(), 105);
 }
+
+#[tokio::test]
+async fn memory_snapshot_groups_and_orders_persistent_state() {
+    let (db, _) = database().await;
+    assert!(memory_snapshot(&db).await.unwrap().is_empty());
+
+    save(
+        &db,
+        None,
+        AutomationDefinition {
+            name: "Points".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: "(?i)^!point$".into(),
+            script: r#"
+                state.total = (if state.contains("total") { state.total } else { 0 }) + 1;
+                viewer.points = (if viewer.contains("points") { viewer.points } else { 0 }) + 1;
+                "ok"
+            "#
+            .into(),
+            enabled: true,
+            consume: false,
+        },
+    )
+    .await
+    .unwrap();
+    save(
+        &db,
+        None,
+        AutomationDefinition {
+            name: "Stateless".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: "^!noop$".into(),
+            script: r#""noop""#.into(),
+            enabled: true,
+            consume: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let vars = runtime::ScriptVariables::default();
+    let msg_b = IncomingChatMessage {
+        source: crate::chat::Source::YouTube,
+        external_id: "m1".into(),
+        author: "Bob".into(),
+        user_id: Some("bob".into()),
+        text: "!point".into(),
+        parts: vec![],
+        avatar_url: None,
+        sent_at: None,
+    };
+    let msg_a = IncomingChatMessage {
+        source: crate::chat::Source::Twitch,
+        external_id: "m2".into(),
+        author: "Alice".into(),
+        user_id: Some("alice".into()),
+        text: "!point".into(),
+        parts: vec![],
+        avatar_url: None,
+        sent_at: None,
+    };
+    process(&db, &msg_b, &vars).await.unwrap();
+    process(&db, &msg_a, &vars).await.unwrap();
+
+    let groups = memory_snapshot(&db).await.unwrap();
+    assert_eq!(groups.len(), 1);
+    let group = &groups[0];
+    assert_eq!(group.automation_name, "Points");
+    assert_eq!(group.trigger, AutomationTrigger::Chat);
+    let scopes: Vec<&str> = group.entries.iter().map(|e| e.scope.as_str()).collect();
+    assert_eq!(scopes, vec!["global", "twitch:alice", "youtube:bob"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&group.entries[0].data).unwrap(),
+        serde_json::json!({ "total": 2 })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&group.entries[1].data).unwrap(),
+        serde_json::json!({ "points": 1 })
+    );
+
+    delete(&db, group.automation_id).await.unwrap();
+    assert!(memory_snapshot(&db).await.unwrap().is_empty());
+}

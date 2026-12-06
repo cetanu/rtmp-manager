@@ -1,3 +1,4 @@
+use crate::web::components::event_memory::memory_button;
 use crate::web::components::event_variables::variables_button;
 use crate::web::components::ui::{
     button::{ButtonSize, ButtonVariant, button_variants},
@@ -682,6 +683,7 @@ async fn automations_panel(cx: &Cx) -> Result<impl View> {
                         }
                     )
                     variables_button()
+                    memory_button()
                 </div>
             </div>
         </section>

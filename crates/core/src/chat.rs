@@ -785,6 +785,9 @@ enum ChatCommand {
     AutomationSnapshot {
         respond_to: oneshot::Sender<Result<automations::AutomationSnapshot>>,
     },
+    AutomationMemory {
+        respond_to: oneshot::Sender<Result<Vec<automations::AutomationMemoryGroup>>>,
+    },
     NotifyChanged {
         respond_to: oneshot::Sender<Result<()>>,
     },
@@ -899,6 +902,9 @@ impl ChatActor {
                 }
                 ChatCommand::AutomationSnapshot { respond_to } => {
                     let _ = respond_to.send(automations::snapshot(&self.inbox.database).await);
+                }
+                ChatCommand::AutomationMemory { respond_to } => {
+                    let _ = respond_to.send(automations::memory_snapshot(&self.inbox.database).await);
                 }
                 ChatCommand::NotifyChanged { respond_to } => {
                     self.notify_changed();
@@ -1482,6 +1488,13 @@ impl ChatHandle {
         self.call(
             |respond_to| ChatCommand::AutomationSnapshot { respond_to },
             "Chat actor dropped automation response",
+        )
+        .await
+    }
+    pub async fn automation_memory(&self) -> Result<Vec<automations::AutomationMemoryGroup>> {
+        self.call(
+            |respond_to| ChatCommand::AutomationMemory { respond_to },
+            "Chat actor dropped automation memory response",
         )
         .await
     }

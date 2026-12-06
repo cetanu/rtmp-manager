@@ -207,7 +207,6 @@ body[data-page="logs"] {
 body[data-page="logs"] > main {
   flex: 1;
   min-height: 0;
-  max-width: none;
 }
 
 /* Adjustable chat message text size on the chat page only (unlayered to beat .text-sm). */

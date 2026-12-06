@@ -9,6 +9,7 @@ pub mod chat_settings;
 pub mod chat_source;
 pub mod config_transfer;
 pub mod configuration_form;
+pub mod event_memory;
 pub mod event_variables;
 pub mod log_viewer;
 pub mod metrics;

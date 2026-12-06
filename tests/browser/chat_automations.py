@@ -32,9 +32,16 @@ def check_automations(browser, base_url, viewport):
         panel = page.locator("#chat-automations")
         reference = page.locator("#scripting-reference")
         reference_body = page.locator("#scripting-reference-body")
-        # Automations sit on Events with the Variables button inside;
+        # Automations sit on Events with the Variables and Memory buttons inside;
         # execution log and webhook audit live on Logs.
         expect(panel.get_by_role("button", name="Variables", exact=True)).to_be_visible()
+        expect(panel.get_by_role("button", name="Memory", exact=True)).to_be_visible()
+        panel.get_by_role("button", name="Memory", exact=True).click()
+        memory_dialog = page.get_by_role("dialog", name="Memory", exact=True)
+        expect(memory_dialog).to_be_visible()
+        expect(memory_dialog).to_contain_text("No persistent state stored yet.")
+        memory_dialog.get_by_role("button", name="Close", exact=True).click()
+        expect(memory_dialog).not_to_be_visible()
         expect(reference).to_be_visible()
         expect(reference_body).to_be_visible()
         panel_box = panel.bounding_box()
@@ -210,6 +217,13 @@ def check_automations(browser, base_url, viewport):
         expect(toggle).to_have_attribute("aria-checked", "true")
         send()
         expect(automation_log.get_by_text("13", exact=True)).to_be_visible()
+        panel.get_by_role("button", name="Memory", exact=True).click()
+        expect(memory_dialog).to_be_visible()
+        expect(memory_dialog).to_contain_text("Points")
+        expect(memory_dialog).to_contain_text("twitch:viewer-123")
+        expect(memory_dialog).to_contain_text('"points": 13')
+        memory_dialog.get_by_role("button", name="Close", exact=True).click()
+        expect(memory_dialog).not_to_be_visible()
         page.reload()
         expect(panel).to_contain_text("Points")
         logs_page.reload()
@@ -227,6 +241,11 @@ def check_automations(browser, base_url, viewport):
         expect(panel.locator("[data-automation-id]")).to_have_count(1)
         row.get_by_role("button", name="Confirm Delete", exact=True).click()
         expect(panel.locator("[data-automation-id]")).to_have_count(0)
+        panel.get_by_role("button", name="Memory", exact=True).click()
+        expect(memory_dialog).to_be_visible()
+        expect(memory_dialog).to_contain_text("No persistent state stored yet.")
+        memory_dialog.get_by_role("button", name="Close", exact=True).click()
+        expect(memory_dialog).not_to_be_visible()
         assert not errors, errors
         print(f"PASS: chat automations at {viewport['width']}×{viewport['height']}")
     finally:
