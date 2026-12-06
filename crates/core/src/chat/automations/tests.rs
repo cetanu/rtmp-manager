@@ -1046,3 +1046,499 @@ async fn memory_snapshot_groups_and_orders_persistent_state() {
     delete(&db, group.automation_id).await.unwrap();
     assert!(memory_snapshot(&db).await.unwrap().is_empty());
 }
+
+fn test_webhook(id: &str, event_type: &str, tier: i64) -> IncomingWebhook {
+    IncomingWebhook {
+        platform: "kick".into(),
+        external_id: id.into(),
+        event_type: event_type.into(),
+        content_type: Some("application/json".into()),
+        headers: HashMap::new(),
+        body: format!(r#"{{"event_type":"{event_type}","tier":{tier}}}"#),
+    }
+}
+
+fn test_internal(id: &str, event_type: &str, count: i64) -> InternalEvent {
+    InternalEvent::new(event_type, id, serde_json::json!({ "count": count }))
+}
+
+#[tokio::test]
+async fn compiled_rules_group_by_trigger_and_reuse_across_warm_dispatches() {
+    let (db, _) = database().await;
+    let rules = vec![
+        AutomationDefinition {
+            name: "Chat A".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: r"^!ping$".into(),
+            script: r#""chat-a""#.into(),
+            enabled: true,
+            consume: false,
+        },
+        AutomationDefinition {
+            name: "Chat B".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: r"^!pong$".into(),
+            script: r#""chat-b""#.into(),
+            enabled: true,
+            consume: false,
+        },
+        AutomationDefinition {
+            name: "Chat Disabled".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: r"^!ping$".into(),
+            script: r#""chat-disabled""#.into(),
+            enabled: false,
+            consume: false,
+        },
+        AutomationDefinition {
+            name: "Webhook A".into(),
+            trigger: AutomationTrigger::Webhook,
+            pattern: "event_type == 'sub' && payload.tier >= `1`".into(),
+            script: r#""webhook-a""#.into(),
+            enabled: true,
+            consume: false,
+        },
+        AutomationDefinition {
+            name: "Webhook B".into(),
+            trigger: AutomationTrigger::Webhook,
+            pattern: "event_type == 'other'".into(),
+            script: r#""webhook-b""#.into(),
+            enabled: true,
+            consume: false,
+        },
+        AutomationDefinition {
+            name: "Internal A".into(),
+            trigger: AutomationTrigger::Internal,
+            pattern: "type == 'stream.started' && count >= `1`".into(),
+            script: r#""internal-a""#.into(),
+            enabled: true,
+            consume: false,
+        },
+        AutomationDefinition {
+            name: "Internal B".into(),
+            trigger: AutomationTrigger::Internal,
+            pattern: "type == 'stream.stopped'".into(),
+            script: r#""internal-b""#.into(),
+            enabled: true,
+            consume: false,
+        },
+    ];
+    let validated = validate_definitions(rules).await.unwrap();
+    replace_all_validated(&db, validated).await.unwrap();
+
+    let (_status_tx, status_rx) = watch::channel(StreamStatus {
+        state: StreamState::Live,
+    });
+    let (_config_tx, config_rx) = watch::channel(Arc::new(AppConfig::default()));
+    let engine = AutomationEngine::new(db.clone(), status_rx, config_rx, Client::new());
+
+    assert_eq!(engine.compile_count(), 0);
+
+    // First dispatch compiles the 6 enabled rules once, grouped by trigger.
+    let mut miss_chat = message("chat-miss-1");
+    miss_chat.text = "hello world".into();
+    let outcome = engine.process_message(&miss_chat).await.unwrap().unwrap();
+    assert!(!outcome.executed);
+    assert_eq!(engine.compile_count(), 6);
+
+    // Subsequent warm dispatches across all triggers compile zero rules.
+    for i in 0..4 {
+        let mut hit_chat = message(&format!("chat-hit-{i}"));
+        hit_chat.text = "!ping".into();
+        let chat_out = engine.process_message(&hit_chat).await.unwrap().unwrap();
+        assert!(chat_out.executed);
+        assert_eq!(chat_out.succeeded, 1);
+
+        let wh_miss = engine
+            .process_webhook(&test_webhook(&format!("wh-miss-{i}"), "unknown", 0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!wh_miss.executed);
+
+        let wh_hit = engine
+            .process_webhook(&test_webhook(&format!("wh-hit-{i}"), "sub", 2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wh_hit.executed);
+        assert_eq!(wh_hit.succeeded, 1);
+
+        let int_miss = engine
+            .process_internal_event(&test_internal(&format!("int-miss-{i}"), "noop", 0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!int_miss.executed);
+
+        let int_hit = engine
+            .process_internal_event(&test_internal(&format!("int-hit-{i}"), "stream.started", 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(int_hit.executed);
+        assert_eq!(int_hit.succeeded, 1);
+    }
+
+    assert_eq!(engine.compile_count(), 6);
+}
+
+#[tokio::test]
+async fn compiled_cache_invalidates_on_save_toggle_delete_and_bulk_replace() {
+    let (db, _) = database().await;
+    save(
+        &db,
+        None,
+        AutomationDefinition {
+            name: "Rule A".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: r"^!cmd$".into(),
+            script: r#""v1""#.into(),
+            enabled: true,
+            consume: false,
+        },
+    )
+    .await
+    .unwrap();
+    save(
+        &db,
+        None,
+        AutomationDefinition {
+            name: "Rule B".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: r"^!other$".into(),
+            script: r#""other""#.into(),
+            enabled: true,
+            consume: false,
+        },
+    )
+    .await
+    .unwrap();
+    save(
+        &db,
+        None,
+        AutomationDefinition {
+            name: "Webhook W".into(),
+            trigger: AutomationTrigger::Webhook,
+            pattern: "event_type == 'ping'".into(),
+            script: r#""pong""#.into(),
+            enabled: true,
+            consume: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    let ids: Vec<u64> = snapshot(&db)
+        .await
+        .unwrap()
+        .automations
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    let (id_a, id_b) = (ids[0], ids[1]);
+
+    let (_status_tx, status_rx) = watch::channel(StreamStatus {
+        state: StreamState::Live,
+    });
+    let (_config_tx, config_rx) = watch::channel(Arc::new(AppConfig::default()));
+    let engine = AutomationEngine::new(db.clone(), status_rx, config_rx, Client::new());
+
+    let cmd = |id: &str| {
+        let mut msg = message(id);
+        msg.text = "!cmd".into();
+        msg
+    };
+
+    // Initial cold dispatch compiles 3 enabled rules.
+    engine.process_message(&cmd("m1")).await.unwrap().unwrap();
+    assert_eq!(engine.compile_count(), 3);
+    assert_eq!(snapshot(&db).await.unwrap().recent[0].output, "v1");
+
+    // Edit Rule A: only Rule A should recompile; untouched Rule B and Webhook W are reused.
+    save(
+        &db,
+        Some(id_a),
+        AutomationDefinition {
+            name: "Rule A".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: r"^!cmd$".into(),
+            script: r#""v2""#.into(),
+            enabled: true,
+            consume: false,
+        },
+    )
+    .await
+    .unwrap();
+    engine.process_message(&cmd("m2")).await.unwrap().unwrap();
+    assert_eq!(engine.compile_count(), 4);
+    assert_eq!(snapshot(&db).await.unwrap().recent[0].output, "v2");
+
+    // Warm dispatch compiles nothing.
+    engine.process_message(&cmd("m3")).await.unwrap().unwrap();
+    assert_eq!(engine.compile_count(), 4);
+
+    // Toggle Rule A off: zero compilations, Rule A does not run.
+    set_enabled(&db, id_a, false).await.unwrap();
+    let out = engine.process_message(&cmd("m4")).await.unwrap().unwrap();
+    assert!(!out.executed);
+    assert_eq!(engine.compile_count(), 4);
+
+    // Toggle Rule A back on: Rule A runs again.
+    set_enabled(&db, id_a, true).await.unwrap();
+    let out = engine.process_message(&cmd("m5")).await.unwrap().unwrap();
+    assert!(out.executed);
+    assert_eq!(snapshot(&db).await.unwrap().recent[0].output, "v2");
+    let count_after_reenable = engine.compile_count();
+
+    // Delete Rule A: zero compilations, Rule A no longer runs.
+    delete(&db, id_a).await.unwrap();
+    let out = engine.process_message(&cmd("m6")).await.unwrap().unwrap();
+    assert!(!out.executed);
+    assert_eq!(engine.compile_count(), count_after_reenable);
+
+    // Delete Rule B as well, then bulk replace with a new rule.
+    delete(&db, id_b).await.unwrap();
+    let replacement = validate_definitions(vec![AutomationDefinition {
+        name: "Replaced".into(),
+        trigger: AutomationTrigger::Chat,
+        pattern: r"^!cmd$".into(),
+        script: r#""bulk-v3""#.into(),
+        enabled: true,
+        consume: false,
+    }])
+    .await
+    .unwrap();
+    replace_all_validated(&db, replacement).await.unwrap();
+
+    let out = engine.process_message(&cmd("m7")).await.unwrap().unwrap();
+    assert!(out.executed);
+    assert_eq!(snapshot(&db).await.unwrap().recent[0].output, "bulk-v3");
+    let count_after_replace = engine.compile_count();
+
+    // Warm dispatch after bulk replace compiles nothing.
+    let out = engine.process_message(&cmd("m8")).await.unwrap().unwrap();
+    assert!(out.executed);
+    assert_eq!(engine.compile_count(), count_after_replace);
+}
+
+#[tokio::test]
+async fn compiled_execution_preserves_order_fresh_scopes_variables_limits_and_transactions() {
+    let (db, _) = database().await;
+    let rules = vec![
+        // Rule 1: verifies fresh scope, reads current vars/secrets, increments state.
+        AutomationDefinition {
+            name: "First".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: r"^!check$".into(),
+            script: r#"
+                let leaked = if is_def_var("ephemeral") { "LEAKED" } else { "clean" };
+                let ephemeral = 99;
+                state.runs = (if state.contains("runs") { state.runs } else { 0 }) + 1;
+                overlay.show(#{ text: "ok", duration_ms: 1000 });
+                leaked + ":" + vars.greeting + ":" + secret.token + ":" + state.runs.to_string()
+            "#
+            .into(),
+            enabled: true,
+            consume: false,
+        },
+        // Rule 2: hits operation limit when triggered with !limit, otherwise succeeds in ID order.
+        AutomationDefinition {
+            name: "Second".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: r"^!(check|limit)$".into(),
+            script: r#"
+                if captures[1] == "limit" {
+                    state.corrupted = true;
+                    overlay.show(#{ text: "should-not-commit", duration_ms: 1000 });
+                    loop {}
+                }
+                "second-ok"
+            "#
+            .into(),
+            enabled: true,
+            consume: false,
+        },
+    ];
+    let validated = validate_definitions(rules).await.unwrap();
+    replace_all_validated(&db, validated).await.unwrap();
+
+    let (_status_tx, status_rx) = watch::channel(StreamStatus {
+        state: StreamState::Live,
+    });
+    let mut initial_vars = BTreeMap::new();
+    initial_vars.insert(
+        "greeting".into(),
+        crate::config::EventVariable {
+            value: "hello".into(),
+            secret: false,
+        },
+    );
+    initial_vars.insert(
+        "token".into(),
+        crate::config::EventVariable {
+            value: "super-secret-1".into(),
+            secret: true,
+        },
+    );
+    let (config_tx, config_rx) = watch::channel(Arc::new(AppConfig {
+        event_variables: initial_vars,
+        ..AppConfig::default()
+    }));
+    let engine = AutomationEngine::new(db.clone(), status_rx, config_rx, Client::new());
+
+    let mut msg1 = message("check-1");
+    msg1.text = "!check".into();
+    let out1 = engine.process_message(&msg1).await.unwrap().unwrap();
+    assert_eq!(out1.succeeded, 2);
+    assert_eq!(out1.failed, 0);
+    let compiled_after_first = engine.compile_count();
+    assert_eq!(compiled_after_first, 2);
+
+    // Recent runs are returned newest-first, so ID order is First then Second.
+    let recent = snapshot(&db).await.unwrap().recent;
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[1].automation_name, "First");
+    assert_eq!(recent[1].output, "clean:hello:[redacted]:1");
+    assert_eq!(recent[0].automation_name, "Second");
+    assert_eq!(recent[0].output, "second-ok");
+
+    // Update variables/secrets without touching rules: zero recompilations, new values take effect.
+    let mut updated_vars = BTreeMap::new();
+    updated_vars.insert(
+        "greeting".into(),
+        crate::config::EventVariable {
+            value: "updated".into(),
+            secret: false,
+        },
+    );
+    updated_vars.insert(
+        "token".into(),
+        crate::config::EventVariable {
+            value: "super-secret-2".into(),
+            secret: true,
+        },
+    );
+    config_tx.send_replace(Arc::new(AppConfig {
+        event_variables: updated_vars,
+        ..AppConfig::default()
+    }));
+
+    let mut msg2 = message("check-2");
+    msg2.text = "!check".into();
+    let out2 = engine.process_message(&msg2).await.unwrap().unwrap();
+    assert_eq!(out2.succeeded, 2);
+    assert_eq!(engine.compile_count(), compiled_after_first);
+    let recent = snapshot(&db).await.unwrap().recent;
+    assert_eq!(recent[1].output, "clean:updated:[redacted]:2");
+
+    // Operation limit is enforced on the shared Engine + AST and rolls back failed rule state/alerts.
+    let mut alert_rx = engine.subscribe_alerts();
+    let mut limit_msg = message("limit-1");
+    limit_msg.text = "!limit".into();
+    let limit_out = engine.process_message(&limit_msg).await.unwrap().unwrap();
+    assert_eq!(limit_out.succeeded, 0);
+    assert_eq!(limit_out.failed, 1);
+    assert!(alert_rx.try_recv().is_err());
+
+    let second_id = snapshot(&db).await.unwrap().automations[1].id;
+    assert!(data(&db, second_id, "global").await.is_empty());
+    let latest_run = &snapshot(&db).await.unwrap().recent[0];
+    assert_eq!(latest_run.automation_name, "Second");
+    assert!(!latest_run.error.is_empty());
+    assert_eq!(engine.compile_count(), compiled_after_first);
+}
+
+#[tokio::test]
+async fn compiled_engine_preserves_live_state_gates_for_external_vs_internal_events() {
+    let (db, _) = database().await;
+    let rules = validate_definitions(vec![
+        AutomationDefinition {
+            name: "Chat".into(),
+            trigger: AutomationTrigger::Chat,
+            pattern: r"^!hi$".into(),
+            script: r#""chat-ran""#.into(),
+            enabled: true,
+            consume: false,
+        },
+        AutomationDefinition {
+            name: "Webhook".into(),
+            trigger: AutomationTrigger::Webhook,
+            pattern: "event_type == 'hi'".into(),
+            script: r#""webhook-ran""#.into(),
+            enabled: true,
+            consume: false,
+        },
+        AutomationDefinition {
+            name: "Internal".into(),
+            trigger: AutomationTrigger::Internal,
+            pattern: "type == 'stream.started'".into(),
+            script: r#""internal-ran""#.into(),
+            enabled: true,
+            consume: false,
+        },
+    ])
+    .await
+    .unwrap();
+    replace_all_validated(&db, rules).await.unwrap();
+
+    let (status_tx, status_rx) = watch::channel(StreamStatus {
+        state: StreamState::Offline,
+    });
+    let (_config_tx, config_rx) = watch::channel(Arc::new(AppConfig::default()));
+    let engine = AutomationEngine::new(db.clone(), status_rx, config_rx, Client::new());
+
+    let mut chat_msg = message("offline-chat");
+    chat_msg.text = "!hi".into();
+    assert!(
+        !engine
+            .process_message(&chat_msg)
+            .await
+            .unwrap()
+            .unwrap()
+            .executed
+    );
+    assert!(
+        !engine
+            .process_webhook(&test_webhook("offline-wh", "hi", 1))
+            .await
+            .unwrap()
+            .unwrap()
+            .executed
+    );
+
+    // Internal events bypass the live-state gate and execute while Offline.
+    let int_out = engine
+        .process_internal_event(&test_internal("offline-int", "stream.started", 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(int_out.executed);
+    assert_eq!(int_out.succeeded, 1);
+    let compiled_once = engine.compile_count();
+    assert_eq!(compiled_once, 3);
+
+    // Transition to Live: external chat & webhook now execute with zero recompilations.
+    status_tx.send_replace(StreamStatus {
+        state: StreamState::Live,
+    });
+    let mut live_chat = message("live-chat");
+    live_chat.text = "!hi".into();
+    assert!(
+        engine
+            .process_message(&live_chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .executed
+    );
+    assert!(
+        engine
+            .process_webhook(&test_webhook("live-wh", "hi", 1))
+            .await
+            .unwrap()
+            .unwrap()
+            .executed
+    );
+    assert_eq!(engine.compile_count(), compiled_once);
+}

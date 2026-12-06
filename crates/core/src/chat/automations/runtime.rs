@@ -6,11 +6,11 @@ use crate::chat::IncomingChatMessage;
 use anyhow::{Result, anyhow};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use parking_lot::Mutex;
-use rhai::{Dynamic, Engine, EvalAltResult, Scope};
+use rhai::{AST, Dynamic, Engine, EvalAltResult, Scope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const MAX_OUTBOUND_REQUESTS: usize = 8;
 const MAX_OUTBOUND_BODY_BYTES: usize = 64 * 1024;
@@ -282,7 +282,12 @@ viewer.points = points + 1;
 message.author + " has " + viewer.points.to_string() + " points"
 "#;
 
-fn engine() -> Engine {
+fn shared_engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(build_engine)
+}
+
+fn build_engine() -> Engine {
     let mut engine = Engine::new();
     engine
         .set_max_operations(20_000)
@@ -417,6 +422,33 @@ fn engine() -> Engine {
     engine
 }
 
+pub fn compile_chat_pattern(pattern: &str) -> Result<regex::Regex> {
+    regex::Regex::new(pattern).map_err(|e| anyhow!("Invalid pattern: {e}"))
+}
+
+pub fn compile_jmespath(expression: &str) -> Result<jmespath::Expression<'static>> {
+    jmespath::compile(expression).map_err(|e| anyhow!("Invalid JMESPath expression: {e}"))
+}
+
+pub fn compile_script(script: &str) -> Result<AST> {
+    shared_engine()
+        .compile(script)
+        .map_err(|e| anyhow!("Invalid script: {e}"))
+}
+
+pub fn eval_jmespath(
+    compiled: &jmespath::Expression<'static>,
+    data: &Value,
+) -> Result<Option<Value>> {
+    let result = compiled
+        .search(data)
+        .map_err(|e| anyhow!("JMESPath evaluation failed: {e}"))?;
+    if !result.is_truthy() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_value(result.as_ref())?))
+}
+
 pub fn validate(definition: &AutomationDefinition) -> Result<()> {
     anyhow::ensure!(
         !definition.name.trim().is_empty() && definition.name.chars().count() <= 80,
@@ -428,20 +460,17 @@ pub fn validate(definition: &AutomationDefinition) -> Result<()> {
     );
     match definition.trigger {
         AutomationTrigger::Chat => {
-            regex::Regex::new(&definition.pattern).map_err(|e| anyhow!("Invalid pattern: {e}"))?;
+            compile_chat_pattern(&definition.pattern)?;
         }
         AutomationTrigger::Webhook | AutomationTrigger::Internal => {
-            jmespath::compile(&definition.pattern)
-                .map_err(|e| anyhow!("Invalid JMESPath expression: {e}"))?;
+            compile_jmespath(&definition.pattern)?;
         }
     }
     anyhow::ensure!(
         !definition.script.trim().is_empty() && definition.script.len() <= 16_384,
         "Script must be 1–16,384 bytes"
     );
-    engine()
-        .compile(&definition.script)
-        .map_err(|e| anyhow!("Invalid script: {e}"))?;
+    compile_script(&definition.script)?;
     Ok(())
 }
 
@@ -515,16 +544,9 @@ pub fn webhook_value(webhook: &IncomingWebhook) -> Value {
 }
 
 pub fn match_webhook(expression: &str, webhook: &IncomingWebhook) -> Result<Option<Value>> {
-    let compiled =
-        jmespath::compile(expression).map_err(|e| anyhow!("Invalid JMESPath expression: {e}"))?;
+    let compiled = compile_jmespath(expression)?;
     let data = webhook_value(webhook);
-    let result = compiled
-        .search(&data)
-        .map_err(|e| anyhow!("JMESPath evaluation failed: {e}"))?;
-    if !result.is_truthy() {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::to_value(result.as_ref())?))
+    eval_jmespath(&compiled, &data)
 }
 
 /// Runs an editor webhook draft with fresh state and no persistent side effects.
@@ -563,16 +585,9 @@ pub fn internal_event_value(event: &InternalEvent) -> Value {
 }
 
 pub fn match_internal_event(expression: &str, event: &InternalEvent) -> Result<Option<Value>> {
-    let compiled =
-        jmespath::compile(expression).map_err(|e| anyhow!("Invalid JMESPath expression: {e}"))?;
+    let compiled = compile_jmespath(expression)?;
     let data = internal_event_value(event);
-    let result = compiled
-        .search(&data)
-        .map_err(|e| anyhow!("JMESPath evaluation failed: {e}"))?;
-    if !result.is_truthy() {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::to_value(result.as_ref())?))
+    eval_jmespath(&compiled, &data)
 }
 
 /// Runs an editor internal-event draft with fresh state and no persistent side effects.
@@ -604,7 +619,26 @@ pub fn evaluate_internal(
     variables: &ScriptVariables,
     now_ms: u64,
 ) -> Result<ScriptResult> {
-    let engine = engine();
+    let ast = compile_script(script)?;
+    evaluate_internal_ast(
+        &ast,
+        internal_event_value(event),
+        matched,
+        state,
+        variables,
+        now_ms,
+    )
+}
+
+pub fn evaluate_internal_ast(
+    ast: &AST,
+    event_value: Value,
+    matched: Value,
+    state: Map<String, Value>,
+    variables: &ScriptVariables,
+    now_ms: u64,
+) -> Result<ScriptResult> {
+    let engine = shared_engine();
     let mut scope = Scope::new();
     let overlay = Overlay(Arc::new(Mutex::new(Vec::new())));
     let outbound = Arc::new(Mutex::new(Vec::new()));
@@ -613,12 +647,12 @@ pub fn evaluate_internal(
     scope.push("http", WebhookApi(Arc::clone(&outbound)));
     scope.push_constant_dynamic("vars", dynamic(&variables.vars)?);
     scope.push_constant_dynamic("secret", dynamic(&variables.secrets)?);
-    scope.push_constant_dynamic("event", dynamic(internal_event_value(event))?);
+    scope.push_constant_dynamic("event", dynamic(event_value)?);
     scope.push_constant_dynamic("matched", dynamic(matched)?);
     scope.push_constant("now_ms", i64::try_from(now_ms)?);
     scope.push_dynamic("state", dynamic(state)?);
     let result: Dynamic = engine
-        .eval_with_scope(&mut scope, script)
+        .eval_ast_with_scope(&mut scope, ast)
         .map_err(|e| anyhow!(scrub_secrets(&e.to_string(), &variables.secrets)))?;
     let output = if result.is_unit() {
         String::new()
@@ -647,7 +681,26 @@ pub fn evaluate_webhook(
     variables: &ScriptVariables,
     now_ms: u64,
 ) -> Result<ScriptResult> {
-    let engine = engine();
+    let ast = compile_script(script)?;
+    evaluate_webhook_ast(
+        &ast,
+        webhook_value(webhook),
+        matched,
+        state,
+        variables,
+        now_ms,
+    )
+}
+
+pub fn evaluate_webhook_ast(
+    ast: &AST,
+    webhook_data: Value,
+    matched: Value,
+    state: Map<String, Value>,
+    variables: &ScriptVariables,
+    now_ms: u64,
+) -> Result<ScriptResult> {
+    let engine = shared_engine();
     let mut scope = Scope::new();
     let overlay = Overlay(Arc::new(Mutex::new(Vec::new())));
     let outbound = Arc::new(Mutex::new(Vec::new()));
@@ -656,12 +709,12 @@ pub fn evaluate_webhook(
     scope.push("http", WebhookApi(Arc::clone(&outbound)));
     scope.push_constant_dynamic("vars", dynamic(&variables.vars)?);
     scope.push_constant_dynamic("secret", dynamic(&variables.secrets)?);
-    scope.push_constant_dynamic("webhook", dynamic(webhook_value(webhook))?);
+    scope.push_constant_dynamic("webhook", dynamic(webhook_data)?);
     scope.push_constant_dynamic("matched", dynamic(matched)?);
     scope.push_constant("now_ms", i64::try_from(now_ms)?);
     scope.push_dynamic("state", dynamic(state)?);
     let result: Dynamic = engine
-        .eval_with_scope(&mut scope, script)
+        .eval_ast_with_scope(&mut scope, ast)
         .map_err(|e| anyhow!(scrub_secrets(&e.to_string(), &variables.secrets)))?;
     let output = if result.is_unit() {
         String::new()
@@ -691,7 +744,20 @@ pub fn evaluate(
     variables: &ScriptVariables,
     now_ms: u64,
 ) -> Result<ScriptResult> {
-    let engine = engine();
+    let ast = compile_script(script)?;
+    evaluate_ast(&ast, message, captures, state, viewer, variables, now_ms)
+}
+
+pub fn evaluate_ast(
+    ast: &AST,
+    message: &IncomingChatMessage,
+    captures: Vec<String>,
+    state: Map<String, Value>,
+    viewer: Map<String, Value>,
+    variables: &ScriptVariables,
+    now_ms: u64,
+) -> Result<ScriptResult> {
+    let engine = shared_engine();
     let mut scope = Scope::new();
     let overlay = Overlay(Arc::new(Mutex::new(Vec::new())));
     let outbound = Arc::new(Mutex::new(Vec::new()));
@@ -709,7 +775,7 @@ pub fn evaluate(
     scope.push_dynamic("state", dynamic(state)?);
     scope.push_dynamic("viewer", dynamic(viewer)?);
     let result: Dynamic = engine
-        .eval_with_scope(&mut scope, script)
+        .eval_ast_with_scope(&mut scope, ast)
         .map_err(|e| anyhow!(scrub_secrets(&e.to_string(), &variables.secrets)))?;
     let output = if result.is_unit() {
         String::new()

@@ -6,15 +6,23 @@ use crate::chat::util::WebhookEvent;
 use crate::config::AppConfig;
 use crate::util::now_unix_ms;
 use anyhow::{Context, Result};
+use parking_lot::RwLock;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use toasty::Executor;
 use tokio::sync::watch;
+
+static AUTOMATION_RULES_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn invalidate_compiled_rules() {
+    AUTOMATION_RULES_GENERATION.fetch_add(1, Ordering::Release);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -176,6 +184,172 @@ fn hash_body(body: &[u8]) -> String {
     out
 }
 
+struct CompiledChatRule {
+    id: u64,
+    name: String,
+    pattern: String,
+    script: String,
+    consume: bool,
+    regex: regex::Regex,
+    ast: Arc<rhai::AST>,
+}
+
+struct CompiledJmesRule {
+    id: u64,
+    name: String,
+    pattern: String,
+    script: String,
+    expression: Arc<jmespath::Expression<'static>>,
+    ast: Arc<rhai::AST>,
+}
+
+#[derive(Default)]
+struct CompiledRuleSet {
+    chat: Vec<Arc<CompiledChatRule>>,
+    webhook: Vec<Arc<CompiledJmesRule>>,
+    internal: Vec<Arc<CompiledJmesRule>>,
+}
+
+struct CompiledRulesCache {
+    generation: Option<u64>,
+    rules: Arc<CompiledRuleSet>,
+}
+
+impl Default for CompiledRulesCache {
+    fn default() -> Self {
+        Self {
+            generation: None,
+            rules: Arc::new(CompiledRuleSet::default()),
+        }
+    }
+}
+
+fn compile_rule_set(
+    rows: Vec<StoredAutomation>,
+    previous: Option<&CompiledRuleSet>,
+) -> Result<(CompiledRuleSet, u64)> {
+    let mut prev_chat: HashMap<u64, &Arc<CompiledChatRule>> = HashMap::new();
+    let mut prev_webhook: HashMap<u64, &Arc<CompiledJmesRule>> = HashMap::new();
+    let mut prev_internal: HashMap<u64, &Arc<CompiledJmesRule>> = HashMap::new();
+    if let Some(prev) = previous {
+        for rule in &prev.chat {
+            prev_chat.insert(rule.id, rule);
+        }
+        for rule in &prev.webhook {
+            prev_webhook.insert(rule.id, rule);
+        }
+        for rule in &prev.internal {
+            prev_internal.insert(rule.id, rule);
+        }
+    }
+
+    let mut compiled = CompiledRuleSet::default();
+    let mut compiled_count = 0u64;
+
+    for row in rows {
+        let trigger = AutomationTrigger::parse(&row.trigger).unwrap_or_default();
+        match trigger {
+            AutomationTrigger::Chat => {
+                if let Some(existing) = prev_chat.get(&row.id)
+                    && existing.pattern == row.pattern
+                    && existing.script == row.script
+                {
+                    if existing.name == row.name && existing.consume == row.consume {
+                        compiled.chat.push(Arc::clone(existing));
+                    } else {
+                        compiled.chat.push(Arc::new(CompiledChatRule {
+                            id: row.id,
+                            name: row.name,
+                            pattern: existing.pattern.clone(),
+                            script: existing.script.clone(),
+                            consume: row.consume,
+                            regex: existing.regex.clone(),
+                            ast: Arc::clone(&existing.ast),
+                        }));
+                    }
+                    continue;
+                }
+                let regex = runtime::compile_chat_pattern(&row.pattern)?;
+                let ast = Arc::new(runtime::compile_script(&row.script)?);
+                compiled_count += 1;
+                compiled.chat.push(Arc::new(CompiledChatRule {
+                    id: row.id,
+                    name: row.name,
+                    pattern: row.pattern,
+                    script: row.script,
+                    consume: row.consume,
+                    regex,
+                    ast,
+                }));
+            }
+            AutomationTrigger::Webhook => {
+                if let Some(existing) = prev_webhook.get(&row.id)
+                    && existing.pattern == row.pattern
+                    && existing.script == row.script
+                {
+                    if existing.name == row.name {
+                        compiled.webhook.push(Arc::clone(existing));
+                    } else {
+                        compiled.webhook.push(Arc::new(CompiledJmesRule {
+                            id: row.id,
+                            name: row.name,
+                            pattern: existing.pattern.clone(),
+                            script: existing.script.clone(),
+                            expression: Arc::clone(&existing.expression),
+                            ast: Arc::clone(&existing.ast),
+                        }));
+                    }
+                    continue;
+                }
+                let expression = Arc::new(runtime::compile_jmespath(&row.pattern)?);
+                let ast = Arc::new(runtime::compile_script(&row.script)?);
+                compiled_count += 1;
+                compiled.webhook.push(Arc::new(CompiledJmesRule {
+                    id: row.id,
+                    name: row.name,
+                    pattern: row.pattern,
+                    script: row.script,
+                    expression,
+                    ast,
+                }));
+            }
+            AutomationTrigger::Internal => {
+                if let Some(existing) = prev_internal.get(&row.id)
+                    && existing.pattern == row.pattern
+                    && existing.script == row.script
+                {
+                    if existing.name == row.name {
+                        compiled.internal.push(Arc::clone(existing));
+                    } else {
+                        compiled.internal.push(Arc::new(CompiledJmesRule {
+                            id: row.id,
+                            name: row.name,
+                            pattern: existing.pattern.clone(),
+                            script: existing.script.clone(),
+                            expression: Arc::clone(&existing.expression),
+                            ast: Arc::clone(&existing.ast),
+                        }));
+                    }
+                    continue;
+                }
+                let expression = Arc::new(runtime::compile_jmespath(&row.pattern)?);
+                let ast = Arc::new(runtime::compile_script(&row.script)?);
+                compiled_count += 1;
+                compiled.internal.push(Arc::new(CompiledJmesRule {
+                    id: row.id,
+                    name: row.name,
+                    pattern: row.pattern,
+                    script: row.script,
+                    expression,
+                    ast,
+                }));
+            }
+        }
+    }
+
+    Ok((compiled, compiled_count))
+}
+
 /// Owns live execution, outbound webhook delivery, and the shared alert schedule.
 #[derive(Clone)]
 pub struct AutomationEngine {
@@ -184,6 +358,9 @@ pub struct AutomationEngine {
     config: watch::Receiver<Arc<AppConfig>>,
     http_client: Client,
     queue: alerts::AlertQueue,
+    cache: Arc<RwLock<CompiledRulesCache>>,
+    reload_lock: Arc<tokio::sync::Mutex<()>>,
+    compile_count: Arc<AtomicU64>,
 }
 
 impl AutomationEngine {
@@ -199,7 +376,60 @@ impl AutomationEngine {
             config,
             http_client,
             queue: alerts::AlertQueue::new(db),
+            cache: Arc::new(RwLock::new(CompiledRulesCache::default())),
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            compile_count: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compile_count(&self) -> u64 {
+        self.compile_count.load(Ordering::Acquire)
+    }
+
+    fn cached_rules_if_fresh(&self, generation: u64) -> Option<Arc<CompiledRuleSet>> {
+        let guard = self.cache.read();
+        if guard.generation == Some(generation) {
+            Some(Arc::clone(&guard.rules))
+        } else {
+            None
+        }
+    }
+
+    async fn compiled_rules(&self) -> Result<Arc<CompiledRuleSet>> {
+        let current_gen = AUTOMATION_RULES_GENERATION.load(Ordering::Acquire);
+        if let Some(rules) = self.cached_rules_if_fresh(current_gen) {
+            return Ok(rules);
+        }
+
+        let _reload_guard = self.reload_lock.lock().await;
+        let current_gen = AUTOMATION_RULES_GENERATION.load(Ordering::Acquire);
+        if let Some(rules) = self.cached_rules_if_fresh(current_gen) {
+            return Ok(rules);
+        }
+
+        let previous = Arc::clone(&self.cache.read().rules);
+        let mut db = self.db.clone();
+        let rows = StoredAutomation::filter(StoredAutomation::fields().enabled().eq(true))
+            .order_by(StoredAutomation::fields().id().asc())
+            .exec(&mut db)
+            .await?;
+
+        let (compiled, newly_compiled) =
+            tokio::task::spawn_blocking(move || compile_rule_set(rows, Some(previous.as_ref())))
+                .await??;
+        if newly_compiled > 0 {
+            self.compile_count
+                .fetch_add(newly_compiled, Ordering::Release);
+        }
+
+        let compiled = Arc::new(compiled);
+        {
+            let mut guard = self.cache.write();
+            guard.generation = Some(current_gen);
+            guard.rules = Arc::clone(&compiled);
+        }
+        Ok(compiled)
     }
 
     pub fn subscribe_alerts(&self) -> tokio::sync::broadcast::Receiver<alerts::Alert> {
@@ -305,8 +535,9 @@ impl AutomationEngine {
         if self.status.borrow().state != crate::server::preview::StreamState::Live {
             return Ok(Some(ProcessOutcome::empty()));
         }
+        let rules = self.compiled_rules().await?;
         let variables = self.current_variables();
-        let mut outcome = process(&self.db, message, &variables).await?;
+        let mut outcome = process_with_rules(&self.db, message, &variables, &rules.chat).await?;
         self.dispatch_side_effects(&mut outcome, variables.secrets)
             .await;
         Ok(Some(outcome))
@@ -322,8 +553,10 @@ impl AutomationEngine {
         if self.status.borrow().state != crate::server::preview::StreamState::Live {
             return Ok(Some(ProcessOutcome::empty()));
         }
+        let rules = self.compiled_rules().await?;
         let variables = self.current_variables();
-        let mut outcome = process_webhook(&self.db, webhook, &variables).await?;
+        let mut outcome =
+            process_webhook_with_rules(&self.db, webhook, &variables, &rules.webhook).await?;
         self.dispatch_side_effects(&mut outcome, variables.secrets)
             .await;
         Ok(Some(outcome))
@@ -336,8 +569,10 @@ impl AutomationEngine {
         if was_internal_event_processed(&self.db, event).await? {
             return Ok(None);
         }
+        let rules = self.compiled_rules().await?;
         let variables = self.current_variables();
-        let mut outcome = process_internal_event(&self.db, event, &variables).await?;
+        let mut outcome =
+            process_internal_event_with_rules(&self.db, event, &variables, &rules.internal).await?;
         self.dispatch_side_effects(&mut outcome, variables.secrets)
             .await;
         Ok(Some(outcome))
@@ -669,6 +904,7 @@ pub async fn save(
         .exec(&mut db)
         .await?;
     }
+    invalidate_compiled_rules();
     Ok(())
 }
 
@@ -680,6 +916,7 @@ pub async fn set_enabled(db: &toasty::Db, id: u64, enabled: bool) -> Result<()> 
         .await?
         .context("Automation no longer exists")?;
     row.update().enabled(enabled).exec(&mut db).await?;
+    invalidate_compiled_rules();
     Ok(())
 }
 
@@ -746,6 +983,7 @@ pub async fn replace_all_validated(
         .await?;
     }
     tx.commit().await?;
+    invalidate_compiled_rules();
     Ok(())
 }
 
@@ -764,6 +1002,7 @@ pub async fn delete(db: &toasty::Db, id: u64) -> Result<()> {
         .await?;
     // Keep executions as an audit trail and delivery deduplication ledger.
     tx.commit().await?;
+    invalidate_compiled_rules();
     Ok(())
 }
 
@@ -885,6 +1124,24 @@ impl ProcessOutcome {
     }
 }
 
+async fn load_compiled_rules_for_trigger(
+    db: &toasty::Db,
+    trigger: AutomationTrigger,
+) -> Result<CompiledRuleSet> {
+    let mut db = db.clone();
+    let rows = StoredAutomation::filter(
+        StoredAutomation::fields()
+            .enabled()
+            .eq(true)
+            .and(StoredAutomation::fields().trigger().eq(trigger.as_str())),
+    )
+    .order_by(StoredAutomation::fields().id().asc())
+    .exec(&mut db)
+    .await?;
+    let (compiled, _) = tokio::task::spawn_blocking(move || compile_rule_set(rows, None)).await??;
+    Ok(compiled)
+}
+
 /// The actor calls this only while Live. All matching scripts run in ID order.
 /// Successful state changes and all execution records commit together.
 pub async fn process(
@@ -892,42 +1149,56 @@ pub async fn process(
     message: &IncomingChatMessage,
     variables: &runtime::ScriptVariables,
 ) -> Result<ProcessOutcome> {
+    let rules = load_compiled_rules_for_trigger(db, AutomationTrigger::Chat).await?;
+    process_with_rules(db, message, variables, &rules.chat).await
+}
+
+async fn process_with_rules(
+    db: &toasty::Db,
+    message: &IncomingChatMessage,
+    variables: &runtime::ScriptVariables,
+    rules: &[Arc<CompiledChatRule>],
+) -> Result<ProcessOutcome> {
+    if rules.is_empty() {
+        return Ok(ProcessOutcome::empty());
+    }
+    let mut matched_rules = Vec::new();
+    for rule in rules {
+        let Some(captures) = rule.regex.captures(&message.text) else {
+            continue;
+        };
+        let captures: Vec<String> = captures
+            .iter()
+            .map(|m| m.map(|m| m.as_str()).unwrap_or("").to_owned())
+            .collect();
+        matched_rules.push((rule, captures));
+    }
+    if matched_rules.is_empty() {
+        return Ok(ProcessOutcome::empty());
+    }
+
     let media_db = db.clone();
     let mut db = db.clone();
     let mut tx = db.transaction().await?;
     let mut outcome = ProcessOutcome::empty();
-    let rules = StoredAutomation::filter(StoredAutomation::fields().enabled().eq(true))
-        .order_by(StoredAutomation::fields().id().asc())
-        .exec(&mut tx)
-        .await?;
-    for rule in rules {
-        if AutomationTrigger::parse(&rule.trigger).unwrap_or_default() != AutomationTrigger::Chat {
-            continue;
-        }
-        let regex = regex::Regex::new(&rule.pattern)?;
-        let Some(captures) = regex.captures(&message.text) else {
-            continue;
-        };
-        let captures = captures
-            .iter()
-            .map(|m| m.map(|m| m.as_str()).unwrap_or("").to_owned())
-            .collect();
+    let viewer_key = message
+        .user_id
+        .as_ref()
+        .map(|id| format!("{}:{id}", message.source));
+
+    for (rule, captures) in matched_rules {
         let state = load_data(&mut tx, rule.id, "global").await?;
-        let viewer_key = message
-            .user_id
-            .as_ref()
-            .map(|id| format!("{}:{id}", message.source));
         let viewer = match &viewer_key {
             Some(key) => load_data(&mut tx, rule.id, key).await?,
             None => Map::new(),
         };
-        let script = rule.script.clone();
+        let ast = Arc::clone(&rule.ast);
         let incoming = message.clone();
         let variables_clone = variables.clone();
         let now = now_unix_ms();
         let result = tokio::task::spawn_blocking(move || {
-            runtime::evaluate(
-                &script,
+            runtime::evaluate_ast(
+                &ast,
                 &incoming,
                 captures,
                 state,
@@ -946,8 +1217,8 @@ pub async fn process(
         let (output, error, outbound) = match result {
             Ok(result) => {
                 save_data(&mut tx, rule.id, "global", result.state).await?;
-                if let Some(key) = viewer_key {
-                    save_data(&mut tx, rule.id, &key, result.viewer).await?;
+                if let Some(key) = &viewer_key {
+                    save_data(&mut tx, rule.id, key, result.viewer).await?;
                 }
                 outcome.alerts.extend(result.alerts);
                 outcome.consumed |= rule.consume;
@@ -969,7 +1240,7 @@ pub async fn process(
         }
         let stored_run = toasty::create!(StoredRun {
             automation_id: rule.id,
-            automation_name: rule.name,
+            automation_name: rule.name.clone(),
             source: message.source.to_string(),
             external_id: message.external_id.clone(),
             author: message.author.clone(),
@@ -998,35 +1269,57 @@ pub async fn process_webhook(
     webhook: &IncomingWebhook,
     variables: &runtime::ScriptVariables,
 ) -> Result<ProcessOutcome> {
+    let rules = load_compiled_rules_for_trigger(db, AutomationTrigger::Webhook).await?;
+    process_webhook_with_rules(db, webhook, variables, &rules.webhook).await
+}
+
+async fn process_webhook_with_rules(
+    db: &toasty::Db,
+    webhook: &IncomingWebhook,
+    variables: &runtime::ScriptVariables,
+    rules: &[Arc<CompiledJmesRule>],
+) -> Result<ProcessOutcome> {
+    if rules.is_empty() {
+        return Ok(ProcessOutcome::empty());
+    }
+    let webhook_data = runtime::webhook_value(webhook);
+    let mut matched_rules = Vec::new();
+    for rule in rules {
+        let Some(matched) = runtime::eval_jmespath(&rule.expression, &webhook_data)? else {
+            continue;
+        };
+        matched_rules.push((rule, matched));
+    }
+    if matched_rules.is_empty() {
+        return Ok(ProcessOutcome::empty());
+    }
+
     let media_db = db.clone();
     let mut db = db.clone();
     let mut tx = db.transaction().await?;
     let mut outcome = ProcessOutcome::empty();
-    let rules = StoredAutomation::filter(StoredAutomation::fields().enabled().eq(true))
-        .order_by(StoredAutomation::fields().id().asc())
-        .exec(&mut tx)
-        .await?;
     let run_source = webhook_run_source(&webhook.platform);
     let run_author = if webhook.event_type.is_empty() {
         "webhook".to_owned()
     } else {
         webhook.event_type.clone()
     };
-    for rule in rules {
-        if AutomationTrigger::parse(&rule.trigger).unwrap_or_default() != AutomationTrigger::Webhook
-        {
-            continue;
-        }
-        let Some(matched) = runtime::match_webhook(&rule.pattern, webhook)? else {
-            continue;
-        };
+
+    for (rule, matched) in matched_rules {
         let state = load_data(&mut tx, rule.id, "global").await?;
-        let script = rule.script.clone();
-        let incoming = webhook.clone();
+        let ast = Arc::clone(&rule.ast);
+        let webhook_value = webhook_data.clone();
         let variables_clone = variables.clone();
         let now = now_unix_ms();
         let result = tokio::task::spawn_blocking(move || {
-            runtime::evaluate_webhook(&script, &incoming, matched, state, &variables_clone, now)
+            runtime::evaluate_webhook_ast(
+                &ast,
+                webhook_value,
+                matched,
+                state,
+                &variables_clone,
+                now,
+            )
         })
         .await?;
         let result = match result {
@@ -1057,7 +1350,7 @@ pub async fn process_webhook(
         }
         let stored_run = toasty::create!(StoredRun {
             automation_id: rule.id,
-            automation_name: rule.name,
+            automation_name: rule.name.clone(),
             source: run_source.clone(),
             external_id: webhook.external_id.clone(),
             author: run_author.clone(),
@@ -1085,30 +1378,44 @@ pub async fn process_internal_event(
     event: &InternalEvent,
     variables: &runtime::ScriptVariables,
 ) -> Result<ProcessOutcome> {
+    let rules = load_compiled_rules_for_trigger(db, AutomationTrigger::Internal).await?;
+    process_internal_event_with_rules(db, event, variables, &rules.internal).await
+}
+
+async fn process_internal_event_with_rules(
+    db: &toasty::Db,
+    event: &InternalEvent,
+    variables: &runtime::ScriptVariables,
+    rules: &[Arc<CompiledJmesRule>],
+) -> Result<ProcessOutcome> {
+    if rules.is_empty() {
+        return Ok(ProcessOutcome::empty());
+    }
+    let event_data = runtime::internal_event_value(event);
+    let mut matched_rules = Vec::new();
+    for rule in rules {
+        let Some(matched) = runtime::eval_jmespath(&rule.expression, &event_data)? else {
+            continue;
+        };
+        matched_rules.push((rule, matched));
+    }
+    if matched_rules.is_empty() {
+        return Ok(ProcessOutcome::empty());
+    }
+
     let media_db = db.clone();
     let mut db = db.clone();
     let mut tx = db.transaction().await?;
     let mut outcome = ProcessOutcome::empty();
-    let rules = StoredAutomation::filter(StoredAutomation::fields().enabled().eq(true))
-        .order_by(StoredAutomation::fields().id().asc())
-        .exec(&mut tx)
-        .await?;
-    for rule in rules {
-        if AutomationTrigger::parse(&rule.trigger).unwrap_or_default()
-            != AutomationTrigger::Internal
-        {
-            continue;
-        }
-        let Some(matched) = runtime::match_internal_event(&rule.pattern, event)? else {
-            continue;
-        };
+
+    for (rule, matched) in matched_rules {
         let state = load_data(&mut tx, rule.id, "global").await?;
-        let script = rule.script.clone();
-        let incoming = event.clone();
+        let ast = Arc::clone(&rule.ast);
+        let event_value = event_data.clone();
         let variables_clone = variables.clone();
         let now = now_unix_ms();
         let result = tokio::task::spawn_blocking(move || {
-            runtime::evaluate_internal(&script, &incoming, matched, state, &variables_clone, now)
+            runtime::evaluate_internal_ast(&ast, event_value, matched, state, &variables_clone, now)
         })
         .await?;
         let result = match result {
@@ -1139,7 +1446,7 @@ pub async fn process_internal_event(
         }
         let stored_run = toasty::create!(StoredRun {
             automation_id: rule.id,
-            automation_name: rule.name,
+            automation_name: rule.name.clone(),
             source: "internal".to_owned(),
             external_id: event.external_id.clone(),
             author: event.event_type.clone(),
