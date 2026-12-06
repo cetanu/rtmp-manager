@@ -363,6 +363,26 @@ impl AppConfig {
         Ok(config)
     }
 
+    async fn merge_form_async(&self, form: ConfigForm) -> Result<Self> {
+        let mut config = self.clone();
+
+        if let Some(server) = form.server {
+            merge_server(&mut config, server)?;
+        }
+        if let Some(auth_fields) = form.web_auth {
+            merge_web_auth_async(&mut config, auth_fields).await?;
+        }
+        if let Some(chat) = form.chat {
+            merge_chat(&mut config, chat);
+        }
+        if let Some(target_fields) = form.targets {
+            merge_targets(&mut config, target_fields)?;
+        }
+        apply_action(&mut config, form.action.unwrap_or(FormAction::Save))?;
+
+        Ok(config)
+    }
+
     /// Parses imported configuration JSON bytes.
     #[cfg(test)]
     fn parse_imported(body: &[u8]) -> Result<Self> {
@@ -422,42 +442,105 @@ fn merge_server(config: &mut AppConfig, form: ServerForm) -> Result<()> {
     Ok(())
 }
 
-fn merge_web_auth(config: &mut AppConfig, form: WebAuthForm) -> Result<()> {
-    let backup_passphrase_hash = if !config.web_auth.backup_passphrase_hash.is_empty() {
+#[derive(Debug, PartialEq, Eq)]
+enum BackupPassphraseUpdate {
+    Keep(String),
+    Clear,
+    VerifyAndClear {
+        stored_hash: String,
+        current_passphrase: String,
+    },
+    HashNew {
+        new_passphrase: String,
+    },
+    VerifyAndHashNew {
+        stored_hash: String,
+        current_passphrase: String,
+        new_passphrase: String,
+    },
+}
+
+impl BackupPassphraseUpdate {
+    fn plan(existing_hash: &str, form: &WebAuthForm) -> Self {
         let is_clearing = form.clear_backup_passphrase;
-        let is_changing = form
+        let new_passphrase = form
             .backup_passphrase
             .as_deref()
-            .is_some_and(|p| !p.is_empty());
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
 
-        if is_clearing || is_changing {
-            let current = form
-                .current_backup_passphrase
-                .as_deref()
-                .unwrap_or_default();
-            if !crate::backup::verify_passphrase(&config.web_auth.backup_passphrase_hash, current) {
-                bail!(
-                    "Current backup passphrase is required and must be correct to change or clear it"
-                );
-            }
-
+        if !existing_hash.is_empty() {
             if is_clearing {
-                String::new()
+                Self::VerifyAndClear {
+                    stored_hash: existing_hash.to_owned(),
+                    current_passphrase: form.current_backup_passphrase.clone().unwrap_or_default(),
+                }
+            } else if let Some(new_passphrase) = new_passphrase {
+                Self::VerifyAndHashNew {
+                    stored_hash: existing_hash.to_owned(),
+                    current_passphrase: form.current_backup_passphrase.clone().unwrap_or_default(),
+                    new_passphrase,
+                }
             } else {
-                let new_passphrase = form.backup_passphrase.unwrap();
-                crate::backup::hash_passphrase(&new_passphrase)?
+                Self::Keep(existing_hash.to_owned())
             }
+        } else if is_clearing {
+            Self::Clear
+        } else if let Some(new_passphrase) = new_passphrase {
+            Self::HashNew { new_passphrase }
         } else {
-            config.web_auth.backup_passphrase_hash.clone()
+            Self::Clear
         }
-    } else if form.clear_backup_passphrase {
-        String::new()
-    } else {
-        match form.backup_passphrase.filter(|p| !p.is_empty()) {
-            Some(passphrase) => crate::backup::hash_passphrase(&passphrase)?,
-            None => String::new(),
+    }
+
+    #[cfg(test)]
+    fn requires_blocking_kdf(&self) -> bool {
+        !matches!(self, Self::Keep(_) | Self::Clear)
+    }
+
+    fn resolve_sync(self) -> Result<String> {
+        match self {
+            Self::Keep(hash) => Ok(hash),
+            Self::Clear => Ok(String::new()),
+            Self::VerifyAndClear {
+                stored_hash,
+                current_passphrase,
+            } => {
+                if !crate::backup::verify_passphrase(&stored_hash, &current_passphrase) {
+                    bail!(
+                        "Current backup passphrase is required and must be correct to change or clear it"
+                    );
+                }
+                Ok(String::new())
+            }
+            Self::HashNew { new_passphrase } => crate::backup::hash_passphrase(&new_passphrase),
+            Self::VerifyAndHashNew {
+                stored_hash,
+                current_passphrase,
+                new_passphrase,
+            } => {
+                if !crate::backup::verify_passphrase(&stored_hash, &current_passphrase) {
+                    bail!(
+                        "Current backup passphrase is required and must be correct to change or clear it"
+                    );
+                }
+                crate::backup::hash_passphrase(&new_passphrase)
+            }
         }
-    };
+    }
+
+    async fn resolve_async(self) -> Result<String> {
+        match self {
+            Self::Keep(hash) => Ok(hash),
+            Self::Clear => Ok(String::new()),
+            work => tokio::task::spawn_blocking(move || work.resolve_sync())
+                .await
+                .context("Backup passphrase derivation task failed")?,
+        }
+    }
+}
+
+fn apply_web_auth(config: &mut AppConfig, form: WebAuthForm, backup_passphrase_hash: String) {
     config.web_auth = WebAuthSettings {
         backup_passphrase_hash,
         username: form
@@ -478,6 +561,22 @@ fn merge_web_auth(config: &mut AppConfig, form: WebAuthForm) -> Result<()> {
         )
         .unwrap_or_default(),
     };
+}
+
+fn merge_web_auth(config: &mut AppConfig, form: WebAuthForm) -> Result<()> {
+    let backup_passphrase_hash =
+        BackupPassphraseUpdate::plan(&config.web_auth.backup_passphrase_hash, &form)
+            .resolve_sync()?;
+    apply_web_auth(config, form, backup_passphrase_hash);
+    Ok(())
+}
+
+async fn merge_web_auth_async(config: &mut AppConfig, form: WebAuthForm) -> Result<()> {
+    let backup_passphrase_hash =
+        BackupPassphraseUpdate::plan(&config.web_auth.backup_passphrase_hash, &form)
+            .resolve_async()
+            .await?;
+    apply_web_auth(config, form, backup_passphrase_hash);
     Ok(())
 }
 
@@ -1184,7 +1283,7 @@ impl ConfigHandle {
     pub async fn save_form(&self, form: ConfigForm) -> Result<(Arc<AppConfig>, bool, bool)> {
         let _guard = self.update_lock.lock().await;
         let current_config = self.get();
-        let updated = current_config.merge_form(form)?;
+        let updated = current_config.merge_form_async(form).await?;
         self.save_updated(current_config, updated).await
     }
 
@@ -2343,5 +2442,346 @@ mod tests {
 
         fs::remove_dir_all(src_dir).unwrap();
         fs::remove_dir_all(dst_dir).unwrap();
+    }
+
+    #[test]
+    fn plan_backup_passphrase_update_skips_blocking_work_for_ordinary_saves() {
+        let existing_hash = "existing-salt:existing-hash";
+
+        let blank_with_existing = WebAuthForm {
+            backup_passphrase: Some(String::new()),
+            ..WebAuthForm::default()
+        };
+        let plan = BackupPassphraseUpdate::plan(existing_hash, &blank_with_existing);
+        assert_eq!(plan, BackupPassphraseUpdate::Keep(existing_hash.to_owned()));
+        assert!(!plan.requires_blocking_kdf());
+
+        let omitted_with_existing = WebAuthForm::default();
+        let plan = BackupPassphraseUpdate::plan(existing_hash, &omitted_with_existing);
+        assert_eq!(plan, BackupPassphraseUpdate::Keep(existing_hash.to_owned()));
+        assert!(!plan.requires_blocking_kdf());
+
+        let clear_without_existing = WebAuthForm {
+            clear_backup_passphrase: true,
+            backup_passphrase: Some("ignored-when-clearing".to_owned()),
+            ..WebAuthForm::default()
+        };
+        let plan = BackupPassphraseUpdate::plan("", &clear_without_existing);
+        assert_eq!(plan, BackupPassphraseUpdate::Clear);
+        assert!(!plan.requires_blocking_kdf());
+
+        let blank_without_existing = WebAuthForm {
+            backup_passphrase: Some(String::new()),
+            ..WebAuthForm::default()
+        };
+        let plan = BackupPassphraseUpdate::plan("", &blank_without_existing);
+        assert_eq!(plan, BackupPassphraseUpdate::Clear);
+        assert!(!plan.requires_blocking_kdf());
+
+        let set_initial = WebAuthForm {
+            backup_passphrase: Some("initial-valid-passphrase".to_owned()),
+            ..WebAuthForm::default()
+        };
+        let plan = BackupPassphraseUpdate::plan("", &set_initial);
+        assert!(matches!(plan, BackupPassphraseUpdate::HashNew { .. }));
+        assert!(plan.requires_blocking_kdf());
+
+        let clear_with_existing = WebAuthForm {
+            current_backup_passphrase: Some("current-passphrase".to_owned()),
+            backup_passphrase: Some("ignored-when-clearing".to_owned()),
+            clear_backup_passphrase: true,
+            ..WebAuthForm::default()
+        };
+        let plan = BackupPassphraseUpdate::plan(existing_hash, &clear_with_existing);
+        assert!(matches!(
+            plan,
+            BackupPassphraseUpdate::VerifyAndClear { .. }
+        ));
+        assert!(plan.requires_blocking_kdf());
+
+        let rotate_with_existing = WebAuthForm {
+            current_backup_passphrase: Some("current-passphrase".to_owned()),
+            backup_passphrase: Some("replacement-valid-passphrase".to_owned()),
+            ..WebAuthForm::default()
+        };
+        let plan = BackupPassphraseUpdate::plan(existing_hash, &rotate_with_existing);
+        assert!(matches!(
+            plan,
+            BackupPassphraseUpdate::VerifyAndHashNew { .. }
+        ));
+        assert!(plan.requires_blocking_kdf());
+    }
+
+    #[tokio::test]
+    async fn save_form_preserves_backup_passphrase_semantics_and_persists() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("rtmp-proxy-kdf-semantics-{unique}"));
+        fs::create_dir(&directory).unwrap();
+        let database_path = directory.join("config.sqlite3");
+        let (handle, _) = ConfigHandle::open(&database_path).await.unwrap();
+
+        // Clearing when empty is a no-op.
+        let (_, changed, _) = handle
+            .save_form(ConfigForm {
+                web_auth: Some(WebAuthForm {
+                    clear_backup_passphrase: true,
+                    ..WebAuthForm::default()
+                }),
+                ..ConfigForm::default()
+            })
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert!(handle.get().web_auth.backup_passphrase_hash.is_empty());
+
+        // Set initial passphrase.
+        let (saved, changed, _) = handle
+            .save_form(ConfigForm {
+                web_auth: Some(WebAuthForm {
+                    backup_passphrase: Some("initial-backup-passphrase".to_owned()),
+                    ..WebAuthForm::default()
+                }),
+                ..ConfigForm::default()
+            })
+            .await
+            .unwrap();
+        assert!(changed);
+        let initial_hash = saved.web_auth.backup_passphrase_hash.clone();
+        assert!(crate::backup::verify_passphrase(
+            &initial_hash,
+            "initial-backup-passphrase"
+        ));
+
+        // Blank submission preserves existing hash without changes.
+        let (saved, changed, _) = handle
+            .save_form(ConfigForm {
+                web_auth: Some(WebAuthForm {
+                    backup_passphrase: Some(String::new()),
+                    ..WebAuthForm::default()
+                }),
+                ..ConfigForm::default()
+            })
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(saved.web_auth.backup_passphrase_hash, initial_hash);
+
+        // Incorrect current passphrase fails and leaves config unchanged.
+        assert!(
+            handle
+                .save_form(ConfigForm {
+                    web_auth: Some(WebAuthForm {
+                        current_backup_passphrase: Some("wrong-passphrase".to_owned()),
+                        backup_passphrase: Some("rotated-backup-passphrase".to_owned()),
+                        ..WebAuthForm::default()
+                    }),
+                    ..ConfigForm::default()
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(handle.get().web_auth.backup_passphrase_hash, initial_hash);
+
+        // Too-short replacement fails even with correct current passphrase.
+        assert!(
+            handle
+                .save_form(ConfigForm {
+                    web_auth: Some(WebAuthForm {
+                        current_backup_passphrase: Some("initial-backup-passphrase".to_owned()),
+                        backup_passphrase: Some("short".to_owned()),
+                        ..WebAuthForm::default()
+                    }),
+                    ..ConfigForm::default()
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(handle.get().web_auth.backup_passphrase_hash, initial_hash);
+
+        // Valid rotation persists and reloads from SQLite.
+        let (saved, changed, _) = handle
+            .save_form(ConfigForm {
+                web_auth: Some(WebAuthForm {
+                    current_backup_passphrase: Some("initial-backup-passphrase".to_owned()),
+                    backup_passphrase: Some("rotated-backup-passphrase".to_owned()),
+                    ..WebAuthForm::default()
+                }),
+                ..ConfigForm::default()
+            })
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_ne!(saved.web_auth.backup_passphrase_hash, initial_hash);
+
+        let (_, reloaded) = ConfigStore::open(&database_path).await.unwrap();
+        assert!(crate::backup::verify_passphrase(
+            &reloaded.web_auth.backup_passphrase_hash,
+            "rotated-backup-passphrase"
+        ));
+        assert!(!crate::backup::verify_passphrase(
+            &reloaded.web_auth.backup_passphrase_hash,
+            "initial-backup-passphrase"
+        ));
+
+        // Clearing with wrong current passphrase fails.
+        assert!(
+            handle
+                .save_form(ConfigForm {
+                    web_auth: Some(WebAuthForm {
+                        current_backup_passphrase: Some("initial-backup-passphrase".to_owned()),
+                        clear_backup_passphrase: true,
+                        ..WebAuthForm::default()
+                    }),
+                    ..ConfigForm::default()
+                })
+                .await
+                .is_err()
+        );
+
+        // Clearing with correct current passphrase persists empty hash.
+        let (cleared, changed, _) = handle
+            .save_form(ConfigForm {
+                web_auth: Some(WebAuthForm {
+                    current_backup_passphrase: Some("rotated-backup-passphrase".to_owned()),
+                    clear_backup_passphrase: true,
+                    ..WebAuthForm::default()
+                }),
+                ..ConfigForm::default()
+            })
+            .await
+            .unwrap();
+        assert!(changed);
+        assert!(cleared.web_auth.backup_passphrase_hash.is_empty());
+
+        let (_, reloaded) = ConfigStore::open(&database_path).await.unwrap();
+        assert!(reloaded.web_auth.backup_passphrase_hash.is_empty());
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn save_form_offloads_passphrase_kdf_off_single_worker_runtime() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("rtmp-proxy-kdf-offload-{unique}"));
+        fs::create_dir(&directory).unwrap();
+        let database_path = directory.join("config.sqlite3");
+        let (handle, _) = ConfigHandle::open(&database_path).await.unwrap();
+
+        handle
+            .save_form(ConfigForm {
+                web_auth: Some(WebAuthForm {
+                    backup_passphrase: Some("initial-offload-passphrase".to_owned()),
+                    ..WebAuthForm::default()
+                }),
+                ..ConfigForm::default()
+            })
+            .await
+            .unwrap();
+
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let monitor = tokio::spawn(async move {
+            let mut ticks = 0_u32;
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                        ticks += 1;
+                    }
+                }
+            }
+            ticks
+        });
+
+        tokio::task::yield_now().await;
+        let (saved, changed, _) = handle
+            .save_form(ConfigForm {
+                web_auth: Some(WebAuthForm {
+                    current_backup_passphrase: Some("initial-offload-passphrase".to_owned()),
+                    backup_passphrase: Some("rotated-offload-passphrase".to_owned()),
+                    ..WebAuthForm::default()
+                }),
+                ..ConfigForm::default()
+            })
+            .await
+            .unwrap();
+        let _ = stop_tx.send(true);
+        let ticks = monitor.await.unwrap();
+
+        assert!(changed);
+        assert!(crate::backup::verify_passphrase(
+            &saved.web_auth.backup_passphrase_hash,
+            "rotated-offload-passphrase"
+        ));
+        assert!(
+            ticks >= 2,
+            "expected single-worker timer to tick concurrently during passphrase KDF, got {ticks} ticks"
+        );
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn save_form_serializes_concurrent_passphrase_and_ordinary_updates() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("rtmp-proxy-kdf-serial-{unique}"));
+        fs::create_dir(&directory).unwrap();
+        let database_path = directory.join("config.sqlite3");
+        let (handle, _) = ConfigHandle::open(&database_path).await.unwrap();
+
+        handle
+            .save_form(ConfigForm {
+                web_auth: Some(WebAuthForm {
+                    backup_passphrase: Some("serial-passphrase-one".to_owned()),
+                    ..WebAuthForm::default()
+                }),
+                ..ConfigForm::default()
+            })
+            .await
+            .unwrap();
+
+        let rotate_handle = handle.clone();
+        let ordinary_handle = handle.clone();
+        let (rotate_res, ordinary_res) = tokio::join!(
+            rotate_handle.save_form(ConfigForm {
+                web_auth: Some(WebAuthForm {
+                    current_backup_passphrase: Some("serial-passphrase-one".to_owned()),
+                    backup_passphrase: Some("serial-passphrase-two".to_owned()),
+                    ..WebAuthForm::default()
+                }),
+                ..ConfigForm::default()
+            }),
+            ordinary_handle.save_form(ConfigForm {
+                server: Some(ServerForm {
+                    test_stream_duration_secs: Some(42),
+                    ..ServerForm::default()
+                }),
+                ..ConfigForm::default()
+            }),
+        );
+
+        rotate_res.unwrap();
+        ordinary_res.unwrap();
+
+        let final_config = handle.get();
+        assert_eq!(final_config.server.test_stream_duration_secs, 42);
+        assert!(crate::backup::verify_passphrase(
+            &final_config.web_auth.backup_passphrase_hash,
+            "serial-passphrase-two"
+        ));
+
+        fs::remove_dir_all(directory).unwrap();
     }
 }

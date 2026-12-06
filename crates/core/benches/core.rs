@@ -9,6 +9,7 @@ fn benchmark_core(criterion: &mut Criterion) {
     benchmarks::chat_seen::register(criterion);
     benchmarks::preview_restart::register(criterion);
     benchmarks::relay_shutdown::register(criterion);
+    benchmarks::settings_kdf::register(criterion);
     benchmarks::spam_window::register(criterion);
     benchmarks::srt_admission::register(criterion);
     benchmarks::srt_bridge::register(criterion);
