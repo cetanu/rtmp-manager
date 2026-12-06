@@ -904,7 +904,8 @@ impl ChatActor {
                     let _ = respond_to.send(automations::snapshot(&self.inbox.database).await);
                 }
                 ChatCommand::AutomationMemory { respond_to } => {
-                    let _ = respond_to.send(automations::memory_snapshot(&self.inbox.database).await);
+                    let _ =
+                        respond_to.send(automations::memory_snapshot(&self.inbox.database).await);
                 }
                 ChatCommand::NotifyChanged { respond_to } => {
                     self.notify_changed();
