@@ -3274,8 +3274,10 @@ version = "0.12.14"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
  "criterion",
  "futures-util",
+ "http-body",
  "reqwest",
  "rtmp-core",
  "serde",

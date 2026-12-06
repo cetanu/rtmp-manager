@@ -17,7 +17,9 @@ time = { version = "0.3.54", features = ["parsing"] }
 topcoat = { version = "0.12.0", features = ["anyhow", "ui", "tailwind", "asset", "multipart", "runtime", "sse", "l10n-datetime", "l10n-number"] }
 serde_qs = "1.1.2"
 base64 = "0.22.1"
+bytes = "1"
 futures-util = "0.3"
+http-body = "1"
 
 
 [build-dependencies]

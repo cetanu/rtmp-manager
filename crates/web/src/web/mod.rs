@@ -56,6 +56,163 @@ const MAX_CONFIG_IMPORT_BODY_SIZE: usize = 64 * 1024 * 1024;
 const MAX_CHAT_TEST_BODY_SIZE: usize = 64 * 1024;
 const MAX_POMODORO_BODY_SIZE: usize = 16 * 1024;
 const MAX_POLL_BODY_SIZE: usize = 16 * 1024;
+const PREVIEW_SEGMENT_CHUNK_SIZE: usize = 64 * 1024;
+
+struct PreviewFileBody {
+    initial_chunk: Option<Bytes>,
+    file: Option<tokio::fs::File>,
+    remaining: u64,
+    chunk_size: usize,
+    buffer: Vec<u8>,
+}
+
+impl PreviewFileBody {
+    #[cfg(test)]
+    fn new(mut file: tokio::fs::File, len: u64, chunk_size: usize) -> Self {
+        let chunk_size = chunk_size.max(1);
+        file.set_max_buf_size(chunk_size);
+        let file = (len > 0).then_some(file);
+        Self {
+            initial_chunk: None,
+            file,
+            remaining: len,
+            chunk_size,
+            buffer: Vec::new(),
+        }
+    }
+
+    fn with_initial_chunk(
+        initial_chunk: Option<Bytes>,
+        file: Option<tokio::fs::File>,
+        len: u64,
+        chunk_size: usize,
+    ) -> Self {
+        let chunk_size = chunk_size.max(1);
+        Self {
+            initial_chunk,
+            file,
+            remaining: len,
+            chunk_size,
+            buffer: Vec::new(),
+        }
+    }
+}
+
+async fn open_preview_segment(
+    path: std::path::PathBuf,
+    chunk_size: usize,
+) -> std::io::Result<(u64, PreviewFileBody)> {
+    let chunk_size = chunk_size.max(1);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+
+        let mut std_file = std::fs::File::open(&path)?;
+        let metadata = std_file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        }
+        let len = metadata.len();
+        if len == 0 {
+            return Ok((
+                0,
+                PreviewFileBody::with_initial_chunk(None, None, 0, chunk_size),
+            ));
+        }
+        let to_read = usize::try_from(len).unwrap_or(chunk_size).min(chunk_size);
+        let mut first = vec![0u8; to_read];
+        let n = std_file.read(&mut first)?;
+        first.truncate(n);
+        if n == 0 {
+            return Ok((
+                0,
+                PreviewFileBody::with_initial_chunk(None, None, 0, chunk_size),
+            ));
+        }
+        let file = ((n as u64) < len).then(|| {
+            let mut file = tokio::fs::File::from_std(std_file);
+            file.set_max_buf_size(chunk_size);
+            file
+        });
+        Ok((
+            len,
+            PreviewFileBody::with_initial_chunk(Some(Bytes::from(first)), file, len, chunk_size),
+        ))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+impl http_body::Body for PreviewFileBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Self::Data>, Self::Error>>>
+    {
+        use tokio::io::{AsyncRead, ReadBuf};
+
+        let this = self.get_mut();
+        if let Some(chunk) = this.initial_chunk.take() {
+            this.remaining = this.remaining.saturating_sub(chunk.len() as u64);
+            if this.remaining == 0 {
+                this.file = None;
+            }
+            return std::task::Poll::Ready(Some(Ok(http_body::Frame::data(chunk))));
+        }
+        if this.remaining == 0 {
+            this.file = None;
+            this.buffer = Vec::new();
+            return std::task::Poll::Ready(None);
+        }
+        let Some(file) = this.file.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+
+        let to_read = usize::try_from(this.remaining)
+            .unwrap_or(this.chunk_size)
+            .min(this.chunk_size);
+        if this.buffer.len() != to_read {
+            this.buffer.resize(to_read, 0);
+        }
+
+        let mut read_buf = ReadBuf::new(&mut this.buffer[..to_read]);
+        match std::pin::Pin::new(file).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    this.file = None;
+                    this.remaining = 0;
+                    this.buffer = Vec::new();
+                    return std::task::Poll::Ready(None);
+                }
+                let mut chunk = std::mem::take(&mut this.buffer);
+                chunk.truncate(n);
+                this.remaining = this.remaining.saturating_sub(n as u64);
+                if this.remaining == 0 {
+                    this.file = None;
+                }
+                std::task::Poll::Ready(Some(Ok(http_body::Frame::data(Bytes::from(chunk)))))
+            }
+            std::task::Poll::Ready(Err(error)) => {
+                this.file = None;
+                this.remaining = 0;
+                this.buffer = Vec::new();
+                std::task::Poll::Ready(Some(Err(error)))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.initial_chunk.is_none() && (self.file.is_none() || self.remaining == 0)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.remaining)
+    }
+}
 
 pub async fn run_web_server(
     app_handle: AppHandle,
@@ -296,22 +453,40 @@ async fn get_preview_file(cx: &Cx) -> Result<Response> {
     let Some(path) = app.stream.preview_file(name) else {
         return Err(not_found().into());
     };
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(not_found().into());
-        }
-        Err(error) => return Err(internal_server_error(error).into()),
-    };
-    let content_type = if name.ends_with(".m3u8") {
-        "application/vnd.apple.mpegurl"
+    let is_playlist = name.ends_with(".m3u8");
+    let (content_type, body, content_length) = if is_playlist {
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(not_found().into());
+            }
+            Err(error) => return Err(internal_server_error(error).into()),
+        };
+        let len = bytes.len() as u64;
+        (
+            "application/vnd.apple.mpegurl",
+            topcoat::router::Body::from(bytes),
+            len,
+        )
     } else {
-        "video/mp2t"
+        let (len, stream_body) = match open_preview_segment(path, PREVIEW_SEGMENT_CHUNK_SIZE).await
+        {
+            Ok(result) => result,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(not_found().into());
+            }
+            Err(error) => return Err(internal_server_error(error).into()),
+        };
+        ("video/mp2t", topcoat::router::Body::new(stream_body), len)
     };
-    let mut response = Response::new(topcoat::router::Body::from(bytes));
+    let mut response = Response::new(body);
     response.headers_mut().insert(
         topcoat::router::header::CONTENT_TYPE,
         topcoat::router::HeaderValue::from_static(content_type),
+    );
+    response.headers_mut().insert(
+        topcoat::router::header::CONTENT_LENGTH,
+        topcoat::router::HeaderValue::from(content_length),
     );
     response.headers_mut().insert(
         topcoat::router::header::CACHE_CONTROL,
@@ -2181,6 +2356,271 @@ mod tests {
             segment_resp.bytes().await.unwrap().as_ref(),
             b"fake-ts-payload"
         );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count_open_fds_for_path(target: &std::path::Path) -> usize {
+        let target_str = target.to_string_lossy();
+        let deleted_str = format!("{target_str} (deleted)");
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return 0;
+        };
+        entries
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+            .filter(|link| {
+                let link_str = link.to_string_lossy();
+                link_str == target_str || link_str == deleted_str
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn preview_file_body_streams_in_bounded_chunks_and_releases_handle() {
+        use http_body::Body as _;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-preview-body-unit-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // Multi-chunk file exercises bounded reads, exact size hints, and handle release on EOF.
+        let segment_path = temp_dir.join("segment_000001.ts");
+        let payload: Vec<u8> = (0..(20 * 1024 + 137))
+            .map(|idx| ((idx * 17) & 0xff) as u8)
+            .collect();
+        tokio::fs::write(&segment_path, &payload).await.unwrap();
+
+        let file = tokio::fs::File::open(&segment_path).await.unwrap();
+        let mut body = PreviewFileBody::new(file, payload.len() as u64, 4096);
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(payload.len() as u64));
+
+        let mut received = Vec::with_capacity(payload.len());
+        let mut frame_count = 0usize;
+        while let Some(frame) =
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+        {
+            let data = frame.unwrap().into_data().unwrap();
+            assert!(!data.is_empty());
+            assert!(
+                data.len() <= 4096,
+                "frame size {} exceeded configured chunk bound 4096",
+                data.len()
+            );
+            received.extend_from_slice(&data);
+            frame_count += 1;
+            assert_eq!(
+                body.size_hint().exact(),
+                Some((payload.len() - received.len()) as u64)
+            );
+        }
+
+        assert!(frame_count >= 6);
+        assert_eq!(received, payload);
+        assert!(body.is_end_stream());
+        assert!(body.file.is_none());
+
+        // Empty file immediately terminates and releases its file handle.
+        let empty_path = temp_dir.join("segment_000002.ts");
+        tokio::fs::write(&empty_path, b"").await.unwrap();
+        let empty_file = tokio::fs::File::open(&empty_path).await.unwrap();
+        let mut empty_body = PreviewFileBody::new(empty_file, 0, 4096);
+        assert!(empty_body.is_end_stream());
+        assert_eq!(empty_body.size_hint().exact(), Some(0));
+        assert!(empty_body.file.is_none());
+        assert!(
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut empty_body).poll_frame(cx))
+                .await
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn preview_segments_stream_with_policy_rotation_and_disconnect_cleanup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-preview-stream-test-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let config_path = temp_dir.join("config.sqlite3");
+        let client = reqwest::Client::new();
+        let (config_handle, _config) = rtmp_core::config::ConfigHandle::open(&config_path)
+            .await
+            .unwrap();
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let app_handle = AppHandle::new(metrics, config_handle, client.clone(), 1935)
+            .await
+            .unwrap();
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle.clone())
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        // Missing allowlisted and disallowed paths return 404.
+        for path in [
+            "/api/preview/index.m3u8",
+            "/api/preview/segment_999999.ts",
+            "/api/preview/segment_.ts",
+            "/api/preview/segment_1.m3u8",
+            "/api/preview/other.txt",
+        ] {
+            let resp = client
+                .get(format!("http://{local_addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "expected 404 for {path}"
+            );
+        }
+
+        // Write a multi-chunk segment so slow reads exercise bounded streaming.
+        let segment1_path = app_handle.stream.preview_file("segment_000001.ts").unwrap();
+        let segment2_path = app_handle.stream.preview_file("segment_000002.ts").unwrap();
+        let segment1_bytes: Vec<u8> = (0..(512 * 1024))
+            .map(|idx| {
+                if idx % 188 == 0 {
+                    0x47
+                } else {
+                    (idx % 251) as u8
+                }
+            })
+            .collect();
+        tokio::fs::write(&segment1_path, &segment1_bytes)
+            .await
+            .unwrap();
+
+        // Start a slow consumer on segment_000001.ts and read only the first chunk.
+        let mut slow_resp = client
+            .get(format!("http://{local_addr}/api/preview/segment_000001.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(slow_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(slow_resp.headers()["content-type"], "video/mp2t");
+        assert_eq!(slow_resp.headers()["cache-control"], "no-store");
+        assert_eq!(
+            slow_resp.headers()["content-length"],
+            segment1_bytes.len().to_string()
+        );
+        let first_chunk = slow_resp.chunk().await.unwrap().unwrap();
+        assert!(!first_chunk.is_empty());
+
+        // Rotate segment_000001.ts out and write segment_000002.ts while slow_resp is still open.
+        tokio::fs::remove_file(&segment1_path).await.unwrap();
+        tokio::fs::write(&segment2_path, b"rotated-segment-payload")
+            .await
+            .unwrap();
+
+        // New requests for the rotated-away segment get 404; new segment gets 200.
+        let missing_rotated = client
+            .get(format!("http://{local_addr}/api/preview/segment_000001.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_rotated.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let new_segment = client
+            .get(format!("http://{local_addr}/api/preview/segment_000002.ts"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(new_segment.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            new_segment.bytes().await.unwrap().as_ref(),
+            b"rotated-segment-payload"
+        );
+
+        // The in-flight consumer still finishes reading the complete unlinked segment.
+        let mut collected = first_chunk.to_vec();
+        while let Some(chunk) = slow_resp.chunk().await.unwrap() {
+            collected.extend_from_slice(&chunk);
+        }
+        assert_eq!(collected, segment1_bytes);
+        drop(slow_resp);
+
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while count_open_fds_for_path(&segment1_path) > 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                count_open_fds_for_path(&segment1_path),
+                0,
+                "rotated segment file descriptor must be released after stream completes"
+            );
+        }
+
+        // Verify mid-stream client disconnect releases the segment file handle.
+        let segment3_path = app_handle.stream.preview_file("segment_000003.ts").unwrap();
+        let segment3_bytes = vec![0x47u8; 8 * 1024 * 1024];
+        tokio::fs::write(&segment3_path, &segment3_bytes)
+            .await
+            .unwrap();
+
+        let mut raw_stream = tokio::net::TcpStream::connect(local_addr).await.unwrap();
+        raw_stream
+            .write_all(
+                b"GET /api/preview/segment_000003.ts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut prefix = vec![0u8; 1024];
+        let n = raw_stream.read(&mut prefix).await.unwrap();
+        assert!(n > 0);
+        assert!(
+            String::from_utf8_lossy(&prefix[..n]).starts_with("HTTP/1.1 200 OK"),
+            "expected HTTP 200 response prefix"
+        );
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            count_open_fds_for_path(&segment3_path) >= 1,
+            "server should hold an open file descriptor while streaming an 8 MiB segment"
+        );
+
+        // Abruptly disconnect the client mid-stream.
+        drop(raw_stream);
+
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while count_open_fds_for_path(&segment3_path) > 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                count_open_fds_for_path(&segment3_path),
+                0,
+                "segment file descriptor must be released after client disconnect"
+            );
+        }
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);

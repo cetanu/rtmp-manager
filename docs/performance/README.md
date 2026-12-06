@@ -4,6 +4,5 @@ Static review of revision `3740c29`. Priority reflects the affected path and how
 
 ## Workload-dependent improvements
 
-- [Stream HLS segments with bounded response buffering](preview-segments.md)
 - [Build target bitrate series in one pass per update](metrics-charts.md)
 - [Move backup passphrase derivation off the async worker](settings-kdf.md)
