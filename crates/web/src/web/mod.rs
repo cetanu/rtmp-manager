@@ -2553,4 +2553,333 @@ mod tests {
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);
     }
+
+    #[tokio::test]
+    async fn alert_media_conditional_requests_cover_tags_lists_wildcards_uploads_imports_and_deletion()
+     {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use rtmp_core::chat::automations::alerts;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-alert-media-conditional-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let config_path = temp_dir.join("config.sqlite3");
+        let client = reqwest::Client::new();
+        let (config_handle, _config) = rtmp_core::config::ConfigHandle::open(&config_path)
+            .await
+            .unwrap();
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let app_handle = AppHandle::new(metrics, config_handle, client.clone(), 1935)
+            .await
+            .unwrap();
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle.clone())
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        let media_url = |name: &str| format!("http://{local_addr}/api/alerts/media?name={name}");
+
+        // Missing asset returns 404 for unconditional, tagged, and wildcard requests.
+        assert_eq!(
+            client
+                .get(media_url("missing.gif"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(media_url("missing.gif"))
+                .header(reqwest::header::IF_NONE_MATCH, "*")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(media_url("missing.gif"))
+                .header(reqwest::header::IF_NONE_MATCH, "\"deadbeef\"")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        // Upload v1 and verify initial 200 response headers & body.
+        let v1_bytes = b"GIF89aversion-one-payload";
+        alerts::upload(app_handle.config.database(), "cheer.gif".into(), v1_bytes)
+            .await
+            .unwrap();
+
+        let resp = client.get(media_url("cheer.gif")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.headers()["content-type"], "image/gif");
+        assert_eq!(resp.headers()["cache-control"], "private, no-cache");
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        let etag_v1 = resp.headers()["etag"].to_str().unwrap().to_owned();
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), v1_bytes);
+
+        // Exact strong tag match -> 304 Not Modified.
+        let resp = client
+            .get(media_url("cheer.gif"))
+            .header(reqwest::header::IF_NONE_MATCH, &etag_v1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_MODIFIED);
+        assert_eq!(resp.headers()["etag"], etag_v1.as_str());
+        assert_eq!(resp.headers()["cache-control"], "private, no-cache");
+        assert!(resp.bytes().await.unwrap().is_empty());
+
+        // Weak tag match -> 304 Not Modified.
+        let weak_v1 = format!("W/{etag_v1}");
+        let resp = client
+            .get(media_url("cheer.gif"))
+            .header(reqwest::header::IF_NONE_MATCH, &weak_v1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_MODIFIED);
+        assert_eq!(resp.headers()["etag"], etag_v1.as_str());
+
+        // Tag lists (with quoted commas and weak tags) -> 304 Not Modified.
+        let tag_list = format!("\"other,tag\", W/{etag_v1}, \"third\"");
+        let resp = client
+            .get(media_url("cheer.gif"))
+            .header(reqwest::header::IF_NONE_MATCH, &tag_list)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        // Multiple If-None-Match headers -> 304 Not Modified when any matches.
+        let resp = client
+            .get(media_url("cheer.gif"))
+            .header(reqwest::header::IF_NONE_MATCH, "\"stale\"")
+            .header(reqwest::header::IF_NONE_MATCH, &etag_v1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        // Non-matching tag list -> 200 OK with body and current ETag.
+        let resp = client
+            .get(media_url("cheer.gif"))
+            .header(reqwest::header::IF_NONE_MATCH, "\"stale\", W/\"older\"")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.headers()["etag"], etag_v1.as_str());
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), v1_bytes);
+
+        // Wildcard -> 304 Not Modified for existing asset.
+        let resp = client
+            .get(media_url("cheer.gif"))
+            .header(reqwest::header::IF_NONE_MATCH, "*")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_MODIFIED);
+        assert_eq!(resp.headers()["etag"], etag_v1.as_str());
+
+        // Replacement via delete + upload: old validator gets 200 with new bytes and new ETag.
+        let v2_bytes = b"GIF89aversion-two-payload";
+        alerts::delete(app_handle.config.database(), "cheer.gif")
+            .await
+            .unwrap();
+        alerts::upload(app_handle.config.database(), "cheer.gif".into(), v2_bytes)
+            .await
+            .unwrap();
+
+        let resp = client
+            .get(media_url("cheer.gif"))
+            .header(reqwest::header::IF_NONE_MATCH, &etag_v1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let etag_v2 = resp.headers()["etag"].to_str().unwrap().to_owned();
+        assert_ne!(etag_v2, etag_v1);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), v2_bytes);
+
+        // Replacement via config import updates validator; old validator gets imported bytes.
+        let exported_bytes = client
+            .get(format!("http://{local_addr}/api/config"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let mut bundle: rtmp_core::config::ConfigExport =
+            serde_json::from_slice(&exported_bytes).unwrap();
+        let v3_bytes = b"GIF89aversion-three-imported";
+        bundle.media = vec![alerts::ExportedMedia {
+            name: "cheer.gif".into(),
+            content_type: "image/gif".into(),
+            data: STANDARD.encode(v3_bytes),
+            allow_repeats: true,
+        }];
+        let import_resp = client
+            .post(format!("http://{local_addr}/api/config/import"))
+            .header("Content-Type", "application/json")
+            .body(serde_json::to_vec(&bundle).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(import_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let resp = client
+            .get(media_url("cheer.gif"))
+            .header(reqwest::header::IF_NONE_MATCH, &etag_v2)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let etag_v3 = resp.headers()["etag"].to_str().unwrap().to_owned();
+        assert_ne!(etag_v3, etag_v2);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), v3_bytes);
+
+        let resp = client
+            .get(media_url("cheer.gif"))
+            .header(reqwest::header::IF_NONE_MATCH, &etag_v3)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+        // Deletion invalidates both specific ETag and wildcard.
+        alerts::delete(app_handle.config.database(), "cheer.gif")
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .get(media_url("cheer.gif"))
+                .header(reqwest::header::IF_NONE_MATCH, &etag_v3)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(media_url("cheer.gif"))
+                .header(reqwest::header::IF_NONE_MATCH, "*")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[tokio::test]
+    async fn alert_media_200_response_pairs_validator_with_bytes_during_concurrent_replacement() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use rtmp_core::chat::automations::alerts;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-alert-media-race-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let config_path = temp_dir.join("config.sqlite3");
+        let client = reqwest::Client::new();
+        let (config_handle, _config) = rtmp_core::config::ConfigHandle::open(&config_path)
+            .await
+            .unwrap();
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let app_handle = AppHandle::new(metrics, config_handle, client.clone(), 1935)
+            .await
+            .unwrap();
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle.clone())
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        let initial_bytes = b"GIF89ainitial-body";
+        alerts::upload(
+            app_handle.config.database(),
+            "swap.gif".into(),
+            initial_bytes,
+        )
+        .await
+        .unwrap();
+
+        let db = app_handle.config.database().clone();
+        let writer = tokio::spawn(async move {
+            for round in 0u32..24 {
+                let payload = format!("GIF89areplacement-round-{round}");
+                let imported = alerts::validate_import(vec![alerts::ExportedMedia {
+                    name: "swap.gif".into(),
+                    content_type: "image/gif".into(),
+                    data: STANDARD.encode(payload.as_bytes()),
+                    allow_repeats: true,
+                }])
+                .await
+                .unwrap();
+                alerts::replace_all_validated(&db, imported).await.unwrap();
+            }
+        });
+
+        let url = format!("http://{local_addr}/api/alerts/media?name=swap.gif");
+        let mut last_etag = "\"stale-validator\"".to_owned();
+        for _ in 0..48 {
+            let resp = client
+                .get(&url)
+                .header(reqwest::header::IF_NONE_MATCH, &last_etag)
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == reqwest::StatusCode::OK {
+                let etag = resp.headers()["etag"].to_str().unwrap().to_owned();
+                let content_type = resp.headers()["content-type"].to_str().unwrap().to_owned();
+                let body = resp.bytes().await.unwrap();
+                let expected_etag = alerts::compute_etag(&content_type, &STANDARD.encode(&body));
+                assert_eq!(
+                    etag, expected_etag,
+                    "200 response paired mismatched ETag with body bytes"
+                );
+                last_etag = etag;
+            } else {
+                assert_eq!(resp.status(), reqwest::StatusCode::NOT_MODIFIED);
+            }
+        }
+
+        writer.await.unwrap();
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
 }

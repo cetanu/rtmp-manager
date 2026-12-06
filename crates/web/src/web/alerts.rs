@@ -75,6 +75,60 @@ async fn set_media_repeats(cx: &Cx) -> Result<Response> {
     media_library_response(cx).await
 }
 
+fn if_none_match_matches(req_headers: &topcoat::router::HeaderMap, etag: &str) -> bool {
+    req_headers
+        .get_all(topcoat::router::header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|header| header_matches_etag(header, etag))
+}
+
+fn header_matches_etag(header: &str, etag: &str) -> bool {
+    let trimmed = header.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                if tag_matches_etag(&trimmed[start..idx], etag) {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    tag_matches_etag(&trimmed[start..], etag)
+}
+
+fn tag_matches_etag(raw_tag: &str, etag: &str) -> bool {
+    let tag = raw_tag.trim();
+    tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag)
+}
+
+fn not_modified_response(etag: &str) -> Result<Response> {
+    let mut response = Response::new(topcoat::router::Body::empty());
+    *response.status_mut() = topcoat::router::StatusCode::NOT_MODIFIED;
+    response
+        .headers_mut()
+        .insert(topcoat::router::header::ETAG, etag.parse()?);
+    response.headers_mut().insert(
+        topcoat::router::header::CACHE_CONTROL,
+        "private, no-cache".parse()?,
+    );
+    Ok(response)
+}
+
 #[route(
     GET "/api/alerts/media",
     with(topcoat::router::BodyLimit::max(
@@ -84,30 +138,31 @@ async fn set_media_repeats(cx: &Cx) -> Result<Response> {
 async fn serve_alert_media(cx: &Cx) -> Result<Response> {
     let query: MediaQuery = parse_query_params(cx)?;
     let app: &AppHandle = context(cx);
-    let media = alerts::get(app.config.database(), &query.name)
+    let db = app.config.database();
+    let req_headers = headers(cx);
+    let has_if_none_match = req_headers
+        .get(topcoat::router::header::IF_NONE_MATCH)
+        .is_some();
+
+    if has_if_none_match {
+        let metadata_etag = alerts::get_etag(db, &query.name)
+            .await
+            .map_err(|_| not_found())?;
+        if let Some(etag) = metadata_etag
+            && if_none_match_matches(req_headers, &etag)
+        {
+            return not_modified_response(&etag);
+        }
+    }
+
+    let media = alerts::get(db, &query.name)
         .await
         .map_err(|_| not_found())?;
-    let etag = alerts::etag(&media);
-    let matches_etag = headers(cx)
-        .get(topcoat::router::header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|header| {
-            header.split(',').map(str::trim).any(|tag| {
-                tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag.as_str())
-            })
-        });
-    if matches_etag {
-        let mut response = Response::new(topcoat::router::Body::empty());
-        *response.status_mut() = topcoat::router::StatusCode::NOT_MODIFIED;
-        response
-            .headers_mut()
-            .insert(topcoat::router::header::ETAG, etag.parse()?);
-        response.headers_mut().insert(
-            topcoat::router::header::CACHE_CONTROL,
-            "private, no-cache".parse()?,
-        );
-        return Ok(response);
+    let etag = alerts::resolve_etag(db, &media).await;
+    if has_if_none_match && if_none_match_matches(req_headers, &etag) {
+        return not_modified_response(&etag);
     }
+
     let bytes = STANDARD
         .decode(&media.data)
         .map_err(internal_server_error)?;

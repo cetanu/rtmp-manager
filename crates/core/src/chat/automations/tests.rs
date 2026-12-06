@@ -1782,3 +1782,82 @@ async fn alert_queue_suppresses_restricted_media_against_playing_and_waiting_and
     }
     assert!(rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn media_etag_metadata_lifecycle_and_legacy_backfill() {
+    let (db, _dir) = database().await;
+
+    // Missing and invalid names fail metadata lookup.
+    assert!(alerts::get_etag(&db, "missing.gif").await.is_err());
+    assert!(alerts::get_etag(&db, "../bad.gif").await.is_err());
+
+    // Upload populates stored ETag matching the computed digest.
+    alerts::upload(&db, "clip.gif".into(), b"GIF89aversion1")
+        .await
+        .unwrap();
+    let media = alerts::get(&db, "clip.gif").await.unwrap();
+    let expected_v1 = alerts::compute_etag(&media.content_type, &media.data);
+    assert_eq!(media.etag, expected_v1);
+    assert_eq!(alerts::etag(&media), expected_v1);
+    assert_eq!(
+        alerts::get_etag(&db, "clip.gif").await.unwrap(),
+        Some(expected_v1.clone())
+    );
+
+    // Verify SQLite uses the covering index for metadata lookups without touching the table row.
+    let plan = toasty::sql::query(
+        "EXPLAIN QUERY PLAN SELECT etag FROM automation_media INDEXED BY index_automation_media_name_etag WHERE name = ?1 LIMIT 1",
+    )
+    .bind("clip.gif")
+    .exec(&mut db.clone())
+    .await
+    .unwrap();
+    let plan_text = format!("{plan:?}");
+    assert!(
+        plan_text.contains("COVERING INDEX index_automation_media_name_etag"),
+        "expected covering index plan, got: {plan_text}"
+    );
+
+    // Replacement via import updates stored ETags and removes unimported entries.
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let imported = alerts::validate_import(vec![alerts::ExportedMedia {
+        name: "clip.gif".into(),
+        content_type: "image/gif".into(),
+        data: STANDARD.encode(b"GIF89aversion2"),
+        allow_repeats: false,
+    }])
+    .await
+    .unwrap();
+    alerts::replace_all_validated(&db, imported).await.unwrap();
+    let media_v2 = alerts::get(&db, "clip.gif").await.unwrap();
+    let expected_v2 = alerts::compute_etag(&media_v2.content_type, &media_v2.data);
+    assert_ne!(expected_v2, expected_v1);
+    assert_eq!(media_v2.etag, expected_v2);
+    assert_eq!(
+        alerts::get_etag(&db, "clip.gif").await.unwrap(),
+        Some(expected_v2)
+    );
+
+    // Deletion removes metadata.
+    alerts::delete(&db, "clip.gif").await.unwrap();
+    assert!(alerts::get_etag(&db, "clip.gif").await.is_err());
+
+    // Legacy row with empty ETag returns None from metadata lookup and backfills on resolve_etag.
+    let legacy_data = STANDARD.encode(b"GIF89alegacy");
+    toasty::sql::statement(
+        "INSERT INTO automation_media (name, content_type, data, allow_repeats, etag) VALUES ('legacy.gif', 'image/gif', ?1, 1, '')",
+    )
+    .bind(legacy_data.as_str())
+    .exec(&mut db.clone())
+    .await
+    .unwrap();
+    assert_eq!(alerts::get_etag(&db, "legacy.gif").await.unwrap(), None);
+
+    let legacy_media = alerts::get(&db, "legacy.gif").await.unwrap();
+    let resolved = alerts::resolve_etag(&db, &legacy_media).await;
+    assert_eq!(resolved, alerts::compute_etag("image/gif", &legacy_data));
+    assert_eq!(
+        alerts::get_etag(&db, "legacy.gif").await.unwrap(),
+        Some(resolved)
+    );
+}

@@ -225,12 +225,14 @@ fn default_allow_repeats() -> bool {
 
 #[derive(Debug, toasty::Model)]
 #[table = "automation_media"]
+#[index(name = "index_automation_media_name_etag", name, etag)]
 pub struct Media {
     #[key]
     pub name: String,
     pub content_type: String,
     pub data: String,
     pub allow_repeats: bool,
+    pub etag: String,
 }
 
 pub async fn export_all(db: &toasty::Db) -> Result<Vec<ExportedMedia>> {
@@ -265,6 +267,7 @@ pub async fn list(db: &toasty::Db) -> Result<Vec<Media>> {
             content_type,
             data: String::new(),
             allow_repeats,
+            etag: String::new(),
         })
         .collect())
 }
@@ -278,12 +281,39 @@ pub async fn get(db: &toasty::Db, name: &str) -> Result<Media> {
         .ok_or_else(|| anyhow!("Media '{name}' does not exist"))
 }
 
-pub fn etag(media: &Media) -> String {
+/// Fetches only the stored ETag metadata for a media asset without loading its body.
+/// Returns `Ok(None)` when the asset exists with an unpopulated legacy ETag.
+pub async fn get_etag(db: &toasty::Db, name: &str) -> Result<Option<String>> {
+    validate_name(name)?;
+    // Force SQLite to use the covering `(name, etag)` index so conditional lookups
+    // never traverse the overflow pages of the large `data` column.
+    let rows = toasty::sql::query(
+        "SELECT etag FROM automation_media INDEXED BY index_automation_media_name_etag WHERE name = ?1 LIMIT 1",
+    )
+    .bind(name)
+    .exec(&mut db.clone())
+    .await?;
+    let row = rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("Media '{name}' does not exist"))?;
+    let etag = match row {
+        toasty::stmt::Value::String(etag) => etag,
+        toasty::stmt::Value::Record(mut record) => match record.fields.drain(..).next() {
+            Some(toasty::stmt::Value::String(etag)) => etag,
+            other => return Err(anyhow!("Unexpected ETag column value: {other:?}")),
+        },
+        other => return Err(anyhow!("Unexpected ETag row value: {other:?}")),
+    };
+    Ok((!etag.is_empty()).then_some(etag))
+}
+
+pub fn compute_etag(content_type: &str, data: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(media.content_type.as_bytes());
+    hasher.update(content_type.as_bytes());
     hasher.update([0]);
-    hasher.update(media.data.as_bytes());
+    hasher.update(data.as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(66);
     hex.push('"');
@@ -293,6 +323,33 @@ pub fn etag(media: &Media) -> String {
     }
     hex.push('"');
     hex
+}
+
+pub fn etag(media: &Media) -> String {
+    if !media.etag.is_empty() {
+        return media.etag.clone();
+    }
+    compute_etag(&media.content_type, &media.data)
+}
+
+/// Returns the validator paired with `media`, computing and backfilling it if the row
+/// predates stored ETags.
+pub async fn resolve_etag(db: &toasty::Db, media: &Media) -> String {
+    if !media.etag.is_empty() {
+        return media.etag.clone();
+    }
+    let computed = compute_etag(&media.content_type, &media.data);
+    let _ = Media::filter(
+        Media::fields()
+            .name()
+            .eq(media.name.as_str())
+            .and(Media::fields().etag().eq("")),
+    )
+    .update()
+    .etag(computed.as_str())
+    .exec(&mut db.clone())
+    .await;
+    computed
 }
 
 pub async fn validate_media(db: &toasty::Db, alerts: &[Alert]) -> Result<()> {
@@ -371,11 +428,14 @@ pub async fn upload(db: &toasty::Db, name: String, bytes: &[u8]) -> Result<&'sta
         !library.iter().any(|media| media.name == name),
         "A media file with this name already exists"
     );
+    let data = STANDARD.encode(bytes);
+    let etag = compute_etag(content_type, &data);
     toasty::create!(Media {
         name,
         content_type: content_type.to_owned(),
-        data: STANDARD.encode(bytes),
-        allow_repeats: true
+        data,
+        allow_repeats: true,
+        etag,
     })
     .exec(&mut db.clone())
     .await?;
@@ -417,11 +477,13 @@ pub async fn replace_all_validated(db: &toasty::Db, items: Vec<ExportedMedia>) -
         .exec(&mut tx)
         .await?;
     for item in items {
+        let etag = compute_etag(&item.content_type, &item.data);
         toasty::create!(Media {
             name: item.name,
             content_type: item.content_type,
             data: item.data,
             allow_repeats: item.allow_repeats,
+            etag,
         })
         .exec(&mut tx)
         .await?;
