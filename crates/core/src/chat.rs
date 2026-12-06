@@ -792,6 +792,10 @@ enum ChatCommand {
         webhook: automations::IncomingWebhook,
         respond_to: oneshot::Sender<Result<bool>>,
     },
+    ProcessInternalEvent {
+        event: automations::InternalEvent,
+        respond_to: oneshot::Sender<Result<bool>>,
+    },
     Enqueue {
         message: IncomingChatMessage,
         respond_to: oneshot::Sender<Result<EnqueueOutcome>>,
@@ -905,6 +909,21 @@ impl ChatActor {
                     respond_to,
                 } => {
                     let result = match self.automation.process_webhook(&webhook).await {
+                        Ok(Some(outcome)) => {
+                            handle.metrics.add_automations_executed(outcome.succeeded);
+                            handle.metrics.add_automations_failed(outcome.failed);
+                            if outcome.executed {
+                                self.notify_changed();
+                            }
+                            Ok(true)
+                        }
+                        Ok(None) => Ok(false),
+                        Err(error) => Err(error),
+                    };
+                    let _ = respond_to.send(result);
+                }
+                ChatCommand::ProcessInternalEvent { event, respond_to } => {
+                    let result = match self.automation.process_internal_event(&event).await {
                         Ok(Some(outcome)) => {
                             handle.metrics.add_automations_executed(outcome.succeeded);
                             handle.metrics.add_automations_failed(outcome.failed);
@@ -1400,9 +1419,10 @@ impl ChatHandle {
         pattern: String,
         script: String,
         text: String,
+        send_outbound: bool,
     ) -> Result<Option<automations::DraftResult>> {
         self.automation
-            .test_draft(trigger, pattern, script, text)
+            .test_draft(trigger, pattern, script, text, send_outbound)
             .await
     }
 
@@ -1413,6 +1433,17 @@ impl ChatHandle {
                 respond_to,
             },
             "Chat actor dropped webhook automation response",
+        )
+        .await
+    }
+
+    pub async fn process_internal_event(
+        &self,
+        event: automations::InternalEvent,
+    ) -> Result<bool> {
+        self.call(
+            |respond_to| ChatCommand::ProcessInternalEvent { event, respond_to },
+            "Chat actor dropped internal event automation response",
         )
         .await
     }
@@ -1474,12 +1505,14 @@ impl ChatHandle {
         stream_status: watch::Receiver<crate::server::preview::StreamStatus>,
     ) -> Result<Self> {
         let inbox = ChatInbox::open(path, capacity).await?;
+        let (_, config_rx) = watch::channel(Arc::new(crate::config::AppConfig::default()));
         Self::spawn_with_inbox(
             inbox,
             poll_results_secs,
             http_client,
             metrics,
             stream_status,
+            config_rx,
         )
         .await
     }
@@ -1491,6 +1524,7 @@ impl ChatHandle {
         http_client: Client,
         metrics: Arc<Metrics>,
         stream_status: watch::Receiver<crate::server::preview::StreamStatus>,
+        config_rx: watch::Receiver<Arc<crate::config::AppConfig>>,
     ) -> Result<Self> {
         let inbox = ChatInbox::from_database(database, capacity).await?;
         Self::spawn_with_inbox(
@@ -1499,6 +1533,7 @@ impl ChatHandle {
             http_client,
             metrics,
             stream_status,
+            config_rx,
         )
         .await
     }
@@ -1509,11 +1544,17 @@ impl ChatHandle {
         http_client: Client,
         metrics: Arc<Metrics>,
         stream_status: watch::Receiver<crate::server::preview::StreamStatus>,
+        config_rx: watch::Receiver<Arc<crate::config::AppConfig>>,
     ) -> Result<Self> {
         let (state_tx, state_rx) = watch::channel(ChatState::default());
         let (sender, receiver) = mpsc::channel(ACTOR_COMMAND_CAPACITY);
 
-        let automation = automations::AutomationEngine::new(inbox.database.clone(), stream_status);
+        let automation = automations::AutomationEngine::new(
+            inbox.database.clone(),
+            stream_status,
+            config_rx,
+            http_client.clone(),
+        );
         let handle = Self {
             sender,
             state_rx,
@@ -2130,6 +2171,8 @@ mod tests {
                     state: crate::server::preview::StreamState::Offline,
                 })
                 .1,
+                watch::channel(Arc::new(crate::config::AppConfig::default())).1,
+                Client::new(),
             ),
             inbox,
             twitch_task: None,

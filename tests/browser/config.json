@@ -9,7 +9,7 @@
     "username": "local",
     "password": "local-testing"
   },
-  "notification_rules": [],
+  "event_variables": {},
   "targets": [
     {
       "name": "Local MediaMTX",

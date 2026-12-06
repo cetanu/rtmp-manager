@@ -1,13 +1,13 @@
 use crate::chat::ChatHandle;
 use crate::config::ConfigHandle;
 use crate::metrics::Metrics;
-use crate::notifications::NotificationLog;
 use crate::server::stream_actor::StreamHandle;
 use crate::telemetry::Telemetry;
 use crate::webhook_audit::WebhookAudit;
 use anyhow::Result;
 use reqwest::Client;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 pub use crate::server::preview::{StreamState, StreamStatus};
 
@@ -20,7 +20,6 @@ pub struct AppHandle {
     pub metrics: Arc<Metrics>,
     pub telemetry: Arc<Telemetry>,
     pub http_client: Client,
-    pub notification_log: NotificationLog,
     pub webhook_audit: Arc<WebhookAudit>,
 }
 
@@ -33,26 +32,30 @@ impl AppHandle {
     ) -> Result<Self> {
         let initial_config = config_handle.get();
         let telemetry = Telemetry::load_or_create(config_handle.database()).await?;
-        let notification_log = NotificationLog::new(config_handle.database().clone());
-        let stream = StreamHandle::spawn(
-            listen_port,
-            Arc::clone(&metrics),
-            Arc::clone(&telemetry),
-            http_client.clone(),
-            &config_handle,
-            notification_log.clone(),
-        )
-        .await?;
+        let (status_tx, status_rx) = watch::channel(StreamStatus {
+            state: StreamState::Offline,
+        });
         let chat = ChatHandle::spawn_with_database(
             config_handle.database().clone(),
             initial_config.chat.queue_capacity,
             initial_config.chat.poll_results_seconds,
             http_client.clone(),
             Arc::clone(&metrics),
-            stream.subscribe_status(),
+            status_rx.clone(),
+            config_handle.subscribe(),
         )
         .await?
         .with_telemetry(Arc::clone(&telemetry));
+        let stream = StreamHandle::spawn(
+            listen_port,
+            Arc::clone(&metrics),
+            Arc::clone(&telemetry),
+            &config_handle,
+            chat.clone(),
+            status_tx,
+            status_rx,
+        )
+        .await?;
         telemetry.spawn_reporter(config_handle.clone(), Arc::clone(&metrics));
         let handle = Self {
             stream,
@@ -61,7 +64,6 @@ impl AppHandle {
             metrics,
             telemetry,
             http_client,
-            notification_log,
             webhook_audit: Arc::new(WebhookAudit::new()),
         };
 

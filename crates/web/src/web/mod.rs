@@ -39,7 +39,6 @@ use components::{
     configuration_form::configuration_form,
     log_viewer::log_viewer,
     metrics::metrics_page,
-    notifications::notifications,
     stream_preview::stream_preview,
     webhook_audit::webhook_audit,
 };
@@ -211,8 +210,6 @@ async fn metrics_page_route(cx: &Cx) -> Result<impl View> {
 async fn comms_content(cx: &Cx) -> Result<impl View> {
     Ok(view! {
         chat_inbox()
-        crate::web::components::chat_automations::chat_automations()
-        webhook_audit()
     })
 }
 
@@ -236,12 +233,17 @@ async fn media_page(cx: &Cx) -> Result<impl View> {
     })
 }
 
-#[page(
-    "/notifications",
-    with(topcoat::metadata::Metadata::new().title("Notifications · RTMP Manager"))
-)]
-async fn notifications_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "notifications", notifications()) })
+#[component]
+async fn events_content(cx: &Cx) -> Result<impl View> {
+    Ok(view! {
+        crate::web::components::chat_automations::chat_automations()
+        webhook_audit()
+    })
+}
+
+#[page("/events", with(topcoat::metadata::Metadata::new().title("Events · RTMP Manager")))]
+async fn events_page(cx: &Cx) -> Result<impl View> {
+    Ok(view! { app_page(active_page: "events", events_content()) })
 }
 
 #[page("/overlay/chat")]
@@ -1262,9 +1264,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn notifications_page_renders_on_a_default_worker_stack() {
+    async fn events_page_renders_on_a_default_worker_stack() {
         let temp_dir = std::env::temp_dir().join(format!(
-            "rtmp-notifications-page-test-{}-{}",
+            "rtmp-events-page-test-{}-{}",
             std::process::id(),
             TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1286,7 +1288,7 @@ mod tests {
             let response = router
                 .handle(
                     topcoat::router::request::Request::builder()
-                        .uri("/notifications")
+                        .uri("/events")
                         .body(topcoat::router::Body::empty())
                         .unwrap(),
                 )
@@ -1296,9 +1298,9 @@ mod tests {
                 .await
                 .unwrap();
             let html = std::str::from_utf8(&body).unwrap();
-            assert!(html.contains("aria-labelledby=\"notification-rules-heading\""));
-            assert!(html.contains("aria-labelledby=\"notification-log-heading\""));
-            assert!(html.contains("No notification deliveries yet."));
+            assert!(html.contains("id=\"chat-automations\""));
+            assert!(html.contains("data-variables-button"));
+            assert!(html.contains("No variables configured."));
         })
         .await
         .unwrap();
@@ -1739,16 +1741,29 @@ mod tests {
         assert!(html_content.contains("<title>Comms · RTMP Manager</title>"));
         assert!(html_content.contains("chat-test-button"));
         assert!(html_content.contains("/api/chat/test-message"));
-        let automations_pos = html_content
+        assert!(!html_content.contains("id=\"chat-automations\""));
+        assert!(!html_content.contains("id=\"webhook-audit\""));
+
+        let events_html = client
+            .get(format!("http://{local_addr}/events"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(events_html.contains("<title>Events · RTMP Manager</title>"));
+        let automations_pos = events_html
             .find("id=\"chat-automations\"")
-            .expect("comms page should contain automations");
-        let audit_pos = html_content
+            .expect("events page should contain automations");
+        let audit_pos = events_html
             .find("id=\"webhook-audit\"")
-            .expect("comms page should contain webhook audit");
+            .expect("events page should contain webhook audit");
         assert!(
             audit_pos > automations_pos,
             "webhook audit must appear underneath automations"
         );
+        assert!(events_html.contains("data-variables-button"));
         let logs_html = client
             .get(format!("http://{local_addr}/logs"))
             .send()
@@ -2384,20 +2399,20 @@ mod tests {
             Some("Webhook body exceeds 128 KiB")
         );
 
-        // 8. Comms page renders the audit entries with status badges and details.
-        let comms_html = client
-            .get(format!("http://{local_addr}/comms"))
+        // 8. Events page renders the audit entries with status badges and details.
+        let events_html = client
+            .get(format!("http://{local_addr}/events"))
             .send()
             .await
             .unwrap()
             .text()
             .await
             .unwrap();
-        assert!(comms_html.contains("400 Rejected"));
-        assert!(comms_html.contains("200 Duplicate"));
-        assert!(comms_html.contains("200 Accepted"));
-        assert!(comms_html.contains("Webhook signature is missing"));
-        assert!(comms_html.contains("CRC challenge verified"));
+        assert!(events_html.contains("400 Rejected"));
+        assert!(events_html.contains("200 Duplicate"));
+        assert!(events_html.contains("200 Accepted"));
+        assert!(events_html.contains("Webhook signature is missing"));
+        assert!(events_html.contains("CRC challenge verified"));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);

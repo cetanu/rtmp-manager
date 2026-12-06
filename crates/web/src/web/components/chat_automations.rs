@@ -1,3 +1,4 @@
+use crate::web::components::event_variables::variables_button;
 use crate::web::components::ui::{
     button::{ButtonSize, ButtonVariant, button_variants},
     card::{card, card_content, card_header, card_title},
@@ -65,6 +66,7 @@ async fn test_automation(
     pattern: String,
     script: String,
     text: String,
+    send_outbound: bool,
 ) -> Result<String> {
     let trigger = match AutomationTrigger::parse(&trigger) {
         Ok(trigger) => trigger,
@@ -73,7 +75,7 @@ async fn test_automation(
     let app: &AppHandle = context(cx);
     let result = app
         .chat
-        .test_automation(trigger, pattern, script, text)
+        .test_automation(trigger, pattern, script, text, send_outbound)
         .await;
     Ok(match result {
         Ok(Some(draft)) => {
@@ -89,19 +91,41 @@ async fn test_automation(
                 }
                 Some(Err(error)) => format!("\n\nOverlay preview error: {error}"),
             };
+            let outbound_status = if draft.outbound_preview.is_empty() {
+                String::new()
+            } else {
+                let preview_json = serde_json::to_string_pretty(&draft.outbound_preview)
+                    .unwrap_or_default();
+                let delivery = match draft.outbound_delivery {
+                    None => "\n(Dry run — check 'Send outbound webhooks' to actually deliver.)"
+                        .to_owned(),
+                    Some(results) => {
+                        let lines: Vec<String> = results
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, res)| match res {
+                                Ok(()) => format!("  #{}: delivered", idx + 1),
+                                Err(err) => format!("  #{}: failed ({err})", idx + 1),
+                            })
+                            .collect();
+                        format!("\nDelivery results:\n{}", lines.join("\n"))
+                    }
+                };
+                format!("\n\nOutbound requests: {preview_json}{delivery}")
+            };
             let state_summary = match trigger {
                 AutomationTrigger::Chat => format!(
                     "Global state: {}\nViewer state: {}",
                     serde_json::to_string_pretty(&result.state).unwrap_or_default(),
                     serde_json::to_string_pretty(&result.viewer).unwrap_or_default(),
                 ),
-                AutomationTrigger::Webhook => format!(
+                AutomationTrigger::Webhook | AutomationTrigger::Internal => format!(
                     "Global state: {}",
                     serde_json::to_string_pretty(&result.state).unwrap_or_default(),
                 ),
             };
             format!(
-                "Output: {}\n\n{}\n\nAlerts: {}{}",
+                "Output: {}\n\n{}\n\nAlerts: {}{}{}",
                 if result.output.is_empty() {
                     "(no output)"
                 } else {
@@ -110,6 +134,7 @@ async fn test_automation(
                 state_summary,
                 serde_json::to_string(&result.alerts).unwrap_or_default(),
                 preview_status,
+                outbound_status,
             )
         }
         Ok(None) => "Not matched.".into(),
@@ -161,12 +186,14 @@ async fn automation_editor(
     let pending = signal(cx, || false);
     let error = signal(cx, String::new);
     let test_text = signal(cx, String::new);
+    let send_outbound = signal(cx, || false);
     let test_result = signal(cx, String::new);
     let testing = signal(cx, || false);
     let outline = button_variants(ButtonVariant::Outline, ButtonSize::Md);
     let primary = button_variants(ButtonVariant::Primary, ButtonSize::Md);
     let example_chat_script = rtmp_core::chat::automations::runtime::EXAMPLE_SCRIPT;
     let example_webhook_script = rtmp_core::chat::automations::runtime::EXAMPLE_WEBHOOK_SCRIPT;
+    let example_internal_script = rtmp_core::chat::automations::runtime::EXAMPLE_INTERNAL_SCRIPT;
     Ok(view! {
         <div class="flex flex-col gap-3">
             <button
@@ -218,12 +245,20 @@ async fn automation_editor(
                             @change=$(move |event: Event| {
                                 let next = event.target.value;
                                 if !editing {
-                                    if next == "webhook" {
-                                        if script.get() == example_chat_script {
+                                    let current = script.get();
+                                    let is_default = if current == example_chat_script {
+                                        true
+                                    } else if current == example_webhook_script {
+                                        true
+                                    } else {
+                                        current == example_internal_script
+                                    };
+                                    if is_default {
+                                        if next == "webhook" {
                                             script.set(example_webhook_script.to_owned());
-                                        }
-                                    } else if next == "chat" {
-                                        if script.get() == example_webhook_script {
+                                        } else if next == "internal" {
+                                            script.set(example_internal_script.to_owned());
+                                        } else {
                                             script.set(example_chat_script.to_owned());
                                         }
                                     }
@@ -243,14 +278,20 @@ async fn automation_editor(
                             >
                                 "Webhook"
                             </option>
+                            <option
+                                value="internal"
+                                selected=(definition.trigger == AutomationTrigger::Internal)
+                            >
+                                "Internal event"
+                            </option>
                         </select>
                     </label>
                     <label class="flex flex-col gap-1 text-sm">
                         <span class="hud-label">
-                            $(if trigger.get() == "webhook" {
-                                "Expression (JMESPath)"
-                            } else {
+                            $(if trigger.get() == "chat" {
                                 "Pattern"
+                            } else {
+                                "Expression (JMESPath)"
                             })
                         </span>
                         <input
@@ -259,6 +300,8 @@ async fn automation_editor(
                             maxlength="1024"
                             :placeholder=$(if trigger.get() == "webhook" {
                                 "event_type == 'channel.followed'"
+                            } else if trigger.get() == "internal" {
+                                "type == 'stream.started'"
                             } else {
                                 "(?i)^example$"
                             })
@@ -290,6 +333,8 @@ async fn automation_editor(
                                 class="rounded-md border border-border bg-background p-2"
                                 :placeholder=$(if trigger.get() == "webhook" {
                                     "Paste a sample webhook payload (JSON or text)"
+                                } else if trigger.get() == "internal" {
+                                    "{\"type\":\"stream.started\",\"targets\":[{\"name\":\"Twitch\",\"public_url\":\"https://twitch.tv/channel\"}]}"
                                 } else {
                                     "Type a sample chat message"
                                 })
@@ -302,13 +347,26 @@ async fn automation_editor(
                             />
                         </label>
                         <p class="hud-description">
-                            "Works offline. Test alerts appear on every connected overlay, including live scenes. Test state is not saved."
+                            "Works offline. Test alerts appear on every connected overlay, including live scenes. Outbound webhooks are previewed unless enabled below. Test state is not saved."
                         </p>
+                        <label class="hud-label flex items-center gap-2">
+                            <input
+                                type="checkbox"
+                                aria-label="Send outbound webhooks during test"
+                                :checked=$(send_outbound.get())
+                                @change=$(move |event: Event| send_outbound.set(
+                                        event.target.checked,
+                                    ))
+                            />
+                            "Send outbound webhooks"
+                        </label>
                         <button
                             type="button"
                             class=(outline.clone())
                             :disabled=$(if testing.get() {
                                 true
+                            } else if trigger.get() == "internal" {
+                                false
                             } else {
                                 test_text.get().is_empty()
                             })
@@ -321,6 +379,7 @@ async fn automation_editor(
                                         pattern.get(),
                                         script.get(),
                                         test_text.get(),
+                                        send_outbound.get(),
                                     ).await,
                                 );
                                 testing.set(false);
@@ -328,6 +387,8 @@ async fn automation_editor(
                         >
                             $(if trigger.get() == "webhook" {
                                 "Send test webhook"
+                            } else if trigger.get() == "internal" {
+                                "Send test event"
                             } else {
                                 "Send test message"
                             })
@@ -357,7 +418,7 @@ async fn automation_editor(
                         }
                         <label
                             class="hud-label flex items-center gap-2"
-                            :hidden=$(trigger.get() == "webhook")
+                            :hidden=$(trigger.get() != "chat")
                         >
                             <input
                                 type="checkbox"
@@ -437,8 +498,11 @@ async fn automation_row(
 ) -> Result<impl View> {
     let id = automation.id;
     let enabled = automation.definition.enabled;
+    let always_active = automation.definition.trigger == AutomationTrigger::Internal;
     let status = if !enabled {
         "Disabled"
+    } else if always_active {
+        "Enabled · always active"
     } else if is_live {
         "Enabled · live"
     } else {
@@ -460,7 +524,7 @@ async fn automation_row(
                         title=(status)
                         class=(if !enabled {
                             "hud-dot bg-live text-live"
-                        } else if is_live {
+                        } else if always_active || is_live {
                             "hud-dot bg-signal text-signal"
                         } else {
                             "hud-dot bg-warn text-warn"
@@ -547,7 +611,7 @@ async fn automations_panel(cx: &Cx) -> Result<impl View> {
         .map_err(topcoat::Error::from_anyhow)?;
     let is_live = app.stream.status().state == StreamState::Live;
     Ok(view! {
-        <section id="chat-automations" class="mt-8 pb-4" aria-label="Chat automations">
+        <section id="chat-automations" class="pb-4" aria-label="Automations">
             card(
                 card_header(card_title("Automations"))
                 card_content(
@@ -560,19 +624,22 @@ async fn automations_panel(cx: &Cx) -> Result<impl View> {
                             for automation in snapshot.automations {
                                 automation_row(automation: automation, is_live: is_live)
                             }
-                            automation_editor(
-                                id: None,
-                                definition: AutomationDefinition {
-                                    name: String::new(),
-                                    trigger: AutomationTrigger::Chat,
-                                    pattern: String::new(),
-                                    script: rtmp_core::chat::automations::runtime::EXAMPLE_SCRIPT.to_owned(
+                            <div class="flex flex-wrap items-start gap-2">
+                                automation_editor(
+                                    id: None,
+                                    definition: AutomationDefinition {
+                                        name: String::new(),
+                                        trigger: AutomationTrigger::Chat,
+                                        pattern: String::new(),
+                                        script: rtmp_core::chat::automations::runtime::EXAMPLE_SCRIPT.to_owned(
 
-                                    ),
-                                    enabled: false,
-                                    consume: false,
-                                }
-                            )
+                                        ),
+                                        enabled: false,
+                                        consume: false,
+                                    }
+                                )
+                                variables_button()
+                            </div>
                         </div>
                         <div
                             class="min-w-0 border-t border-border pt-4 md:border-t-0 md:border-l md:pt-0 md:pl-5"

@@ -55,14 +55,19 @@ fn example_script_runs_with_and_without_a_viewer_id() {
     rule.pattern = r"(?i)^!point(?:\s+(\w+))?$".into();
     rule.script = runtime::EXAMPLE_SCRIPT.into();
     let mut incoming = message("example");
-    let result = runtime::test_message(&rule, &incoming).unwrap().unwrap();
+    let no_secrets = runtime::ScriptVariables::default();
+    let result = runtime::test_message(&rule, &incoming, &no_secrets)
+        .unwrap()
+        .unwrap();
     assert_eq!(result.state["total"], 1);
     assert_eq!(result.viewer["visits"], 1);
     assert_eq!(result.alerts.len(), 1);
     assert!(result.output.starts_with("Viewer rolled "));
 
     incoming.user_id = None;
-    let result = runtime::test_message(&rule, &incoming).unwrap().unwrap();
+    let result = runtime::test_message(&rule, &incoming, &no_secrets)
+        .unwrap()
+        .unwrap();
     assert!(result.viewer.is_empty());
     assert_eq!(result.alerts.len(), 1);
 }
@@ -70,6 +75,18 @@ async fn data(db: &toasty::Db, id: u64, scope: &str) -> Map<String, Value> {
     load_data(&mut db.clone(), id, scope).await.unwrap()
 }
 async fn handle(db: &toasty::Db, status: watch::Receiver<StreamStatus>) -> ChatHandle {
+    handle_with_variables(db, status, BTreeMap::new()).await
+}
+async fn handle_with_variables(
+    db: &toasty::Db,
+    status: watch::Receiver<StreamStatus>,
+    variables: BTreeMap<String, crate::config::EventVariable>,
+) -> ChatHandle {
+    let config = AppConfig {
+        event_variables: variables,
+        ..AppConfig::default()
+    };
+    let (_, config_rx) = watch::channel(Arc::new(config));
     ChatHandle::spawn_with_database(
         db.clone(),
         1,
@@ -77,6 +94,7 @@ async fn handle(db: &toasty::Db, status: watch::Receiver<StreamStatus>) -> ChatH
         Client::new(),
         Arc::new(Metrics::default()),
         status,
+        config_rx,
     )
     .await
     .unwrap()
@@ -160,13 +178,14 @@ async fn generic_data_is_isolated_per_automation_and_platform_account_and_surviv
     let (db, path) = database().await;
     save(&db, None, definition()).await.unwrap();
     let id = snapshot(&db).await.unwrap().automations[0].id;
-    process(&db, &message("first")).await.unwrap();
+    let no_secrets = runtime::ScriptVariables::default();
+    process(&db, &message("first"), &no_secrets).await.unwrap();
     let mut renamed = message("renamed");
     renamed.author = "New name".into();
-    process(&db, &renamed).await.unwrap();
+    process(&db, &renamed, &no_secrets).await.unwrap();
     let mut other = message("youtube");
     other.source = Source::YouTube;
-    process(&db, &other).await.unwrap();
+    process(&db, &other, &no_secrets).await.unwrap();
     assert_eq!(data(&db, id, "twitch:123").await["points"], 2);
     assert_eq!(data(&db, id, "youtube:123").await["points"], 1);
     save(&db, None, definition()).await.unwrap();
@@ -193,7 +212,9 @@ async fn captures_and_shared_state_work_without_giveaway_specific_code() {
     let mut incoming = message("add");
     incoming.text = "!add 7".into();
     incoming.user_id = None;
-    let outcome = process(&db, &incoming).await.unwrap();
+    let outcome = process(&db, &incoming, &runtime::ScriptVariables::default())
+        .await
+        .unwrap();
     assert!(outcome.executed);
     assert_eq!((outcome.succeeded, outcome.failed), (1, 0));
     assert!(!outcome.consumed);
@@ -215,7 +236,13 @@ async fn script_errors_discard_partial_state_and_do_not_stop_other_rules() {
         .iter()
         .map(|a| a.id)
         .collect();
-    let outcome = process(&db, &message("errors")).await.unwrap();
+    let outcome = process(
+        &db,
+        &message("errors"),
+        &runtime::ScriptVariables::default(),
+    )
+    .await
+    .unwrap();
     assert!(outcome.consumed);
     assert_eq!((outcome.succeeded, outcome.failed), (1, 1));
     assert!(data(&db, ids[0], "global").await.is_empty());
@@ -238,14 +265,20 @@ async fn database_failure_rolls_back_state_and_execution_ledger() {
     let id = snapshot(&db).await.unwrap().automations[0].id;
     let mut conn = db.clone();
     toasty::sql::statement("CREATE TRIGGER fail_execution BEFORE INSERT ON chat_automation_runs BEGIN SELECT RAISE(ABORT, 'test failure'); END").exec(&mut conn).await.unwrap();
-    assert!(process(&db, &message("retry")).await.is_err());
+    assert!(
+        process(&db, &message("retry"), &runtime::ScriptVariables::default())
+            .await
+            .is_err()
+    );
     assert!(data(&db, id, "twitch:123").await.is_empty());
     assert!(!was_processed(&db, &message("retry")).await.unwrap());
     toasty::sql::statement("DROP TRIGGER fail_execution")
         .exec(&mut conn)
         .await
         .unwrap();
-    process(&db, &message("retry")).await.unwrap();
+    process(&db, &message("retry"), &runtime::ScriptVariables::default())
+        .await
+        .unwrap();
     assert_eq!(data(&db, id, "twitch:123").await["points"], 1);
 }
 
@@ -279,12 +312,14 @@ fn runtime_bounds_execution_and_rejects_invalid_definitions() {
     rule = definition();
     rule.script = "if {".into();
     assert!(runtime::validate(&rule).is_err());
+    let no_secrets = runtime::ScriptVariables::default();
     let error = runtime::evaluate(
         "loop {}",
         &message("loop"),
         vec![],
         Map::new(),
         Map::new(),
+        &no_secrets,
         1,
     )
     .err()
@@ -297,6 +332,7 @@ fn runtime_bounds_execution_and_rejects_invalid_definitions() {
             vec![],
             Map::new(),
             Map::new(),
+            &no_secrets,
             1
         )
         .is_err()
@@ -310,6 +346,7 @@ fn runtime_bounds_execution_and_rejects_invalid_definitions() {
             vec![],
             Map::new(),
             Map::new(),
+            &no_secrets,
             1
         )
         .is_err()
@@ -318,6 +355,7 @@ fn runtime_bounds_execution_and_rejects_invalid_definitions() {
 
 #[test]
 fn giveaway_and_points_are_ordinary_scripts() {
+    let no_secrets = runtime::ScriptVariables::default();
     for script in [runtime::GIVEAWAY_SCRIPT, runtime::POINTS_SCRIPT] {
         let result = runtime::evaluate(
             script,
@@ -325,6 +363,7 @@ fn giveaway_and_points_are_ordinary_scripts() {
             vec![],
             Map::new(),
             Map::new(),
+            &no_secrets,
             1,
         )
         .unwrap();
@@ -341,8 +380,11 @@ fn draft_test_runs_with_captures_and_fresh_state() {
         r#"state.command = captures[1]; viewer.points = if viewer.contains("points") { viewer.points + 1 } else { 1 }; message.author + ": " + message.text"#
             .into();
     let incoming = message("test");
+    let no_secrets = runtime::ScriptVariables::default();
     for _ in 0..2 {
-        let result = runtime::test_message(&draft, &incoming).unwrap().unwrap();
+        let result = runtime::test_message(&draft, &incoming, &no_secrets)
+            .unwrap()
+            .unwrap();
         assert_eq!(result.output, "Viewer: !point");
         assert_eq!(result.state["command"], "point");
         assert_eq!(result.viewer["points"], 1);
@@ -354,32 +396,54 @@ fn draft_test_reports_mismatch_and_runtime_errors() {
     let mut draft = definition();
     draft.script = "asqfwf44fq".into();
     let mut incoming = message("test");
+    let no_secrets = runtime::ScriptVariables::default();
     incoming.text = "unmatched".into();
-    assert!(runtime::test_message(&draft, &incoming).unwrap().is_none());
+    assert!(
+        runtime::test_message(&draft, &incoming, &no_secrets)
+            .unwrap()
+            .is_none()
+    );
     incoming.text = "!point".into();
-    let error = runtime::test_message(&draft, &incoming).err().unwrap();
+    let error = runtime::test_message(&draft, &incoming, &no_secrets)
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("asqfwf44fq"));
     draft.script = "let =".into();
-    assert!(runtime::test_message(&draft, &incoming).is_err());
+    assert!(runtime::test_message(&draft, &incoming, &no_secrets).is_err());
 }
 
 #[test]
 fn overlay_actions_are_bounded_and_do_not_replace_text_output() {
+    let no_secrets = runtime::ScriptVariables::default();
     let script = r#"
         overlay.show(#{text: message.author + " WON!", duration_ms: 8000});
         viewer.winner = true;
         "Winner recorded"
     "#;
-    let result =
-        runtime::evaluate(script, &message("alert"), vec![], Map::new(), Map::new(), 1).unwrap();
+    let result = runtime::evaluate(
+        script,
+        &message("alert"),
+        vec![],
+        Map::new(),
+        Map::new(),
+        &no_secrets,
+        1,
+    )
+    .unwrap();
     assert_eq!(result.output, "Winner recorded");
     assert_eq!(result.viewer["winner"], true);
     assert_eq!(result.alerts.len(), 1);
     assert_eq!(result.alerts[0].text, "Viewer WON!");
     let positioned = runtime::evaluate(
         "overlay.show(#{image: \"winner.gif\", position: #{x: -30, y: 10, width: 25, height: 30}, duration_ms: 1000});",
-        &message("positioned"), vec![], Map::new(), Map::new(), 1,
-    ).unwrap();
+        &message("positioned"),
+        vec![],
+        Map::new(),
+        Map::new(),
+        &no_secrets,
+        1,
+    )
+    .unwrap();
     assert_eq!(positioned.alerts[0].position.as_ref().unwrap().x, -30);
     for invalid in [
         "overlay.show(#{text: \"x\", duration_ms: 0});",
@@ -397,6 +461,7 @@ fn overlay_actions_are_bounded_and_do_not_replace_text_output() {
                 vec![],
                 Map::new(),
                 Map::new(),
+                &no_secrets,
                 1
             )
             .is_err(),
@@ -461,6 +526,7 @@ async fn test_alerts_can_be_previewed_offline_and_missing_media_is_rejected() {
             "^hello$".into(),
             script.into(),
             "hello".into(),
+            false,
         )
     };
     let draft =
@@ -484,7 +550,8 @@ async fn test_alerts_can_be_previewed_offline_and_missing_media_is_rejected() {
                 AutomationTrigger::Chat,
                 "^other$".into(),
                 "1".into(),
-                "hello".into()
+                "hello".into(),
+                false,
             )
             .await
             .unwrap()
@@ -496,7 +563,8 @@ async fn test_alerts_can_be_previewed_offline_and_missing_media_is_rejected() {
                 AutomationTrigger::Chat,
                 "[".into(),
                 "1".into(),
-                "hello".into()
+                "hello".into(),
+                false,
             )
             .await
             .is_err()
@@ -712,6 +780,7 @@ async fn webhook_draft_test_works_offline_with_example_script() {
             "event_type == 'channel.followed'".into(),
             runtime::EXAMPLE_WEBHOOK_SCRIPT.into(),
             r#"{"event_type":"channel.followed","follower":{"username":"Bob"}}"#.into(),
+            false,
         )
         .await
         .unwrap()
@@ -728,6 +797,7 @@ async fn webhook_draft_test_works_offline_with_example_script() {
                 "event_type == 'other'".into(),
                 runtime::EXAMPLE_WEBHOOK_SCRIPT.into(),
                 r#"{"event_type":"channel.followed"}"#.into(),
+                false,
             )
             .await
             .unwrap()
@@ -740,10 +810,141 @@ async fn webhook_draft_test_works_offline_with_example_script() {
                 "event_type ==".into(),
                 runtime::EXAMPLE_WEBHOOK_SCRIPT.into(),
                 r#"{"event_type":"channel.followed"}"#.into(),
+                false,
             )
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn internal_events_run_offline_with_variables_secrets_and_redacted_preview() {
+    let (db, _) = database().await;
+    let (_status, rx) = watch::channel(StreamStatus {
+        state: StreamState::Offline,
+    });
+    let variables = BTreeMap::from([
+        (
+            "discord_webhook".into(),
+            crate::config::EventVariable {
+                value: "https://192.0.2.1/api/webhooks/super-secret-token".into(),
+                secret: true,
+            },
+        ),
+        (
+            "channel_tag".into(),
+            crate::config::EventVariable {
+                value: "[LIVE]".into(),
+                secret: false,
+            },
+        ),
+    ]);
+    let handle = handle_with_variables(&db, rx, variables).await;
+
+    // Test draft with isolated internal example script previews redacted outbound request.
+    let draft = handle
+        .test_automation(
+            AutomationTrigger::Internal,
+            "type == 'stream.started'".into(),
+            runtime::EXAMPLE_INTERNAL_SCRIPT.into(),
+            r#"{"type":"stream.started","targets":[{"name":"Twitch","public_url":"https://192.0.2.2/watch"}]}"#.into(),
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.result.output, "Queued Discord live announcement");
+    assert_eq!(draft.outbound_preview.len(), 1);
+    assert_eq!(draft.outbound_preview[0].url, "[redacted]");
+    assert_eq!(draft.outbound_preview[0].body["content"], "Stream is live!");
+    assert_eq!(
+        draft.outbound_preview[0].body["embeds"][0]["description"],
+        "[Twitch](https://192.0.2.2/watch)"
+    );
+    assert!(draft.outbound_delivery.is_none());
+
+    // Internal rules run even while Offline, access var.<name> and secret.<name>, and scrub secrets from output.
+    handle
+        .save_automation(
+            None,
+            AutomationDefinition {
+                name: "Inactivity reminder".into(),
+                trigger: AutomationTrigger::Internal,
+                pattern: "type == 'stream.inactive' && days >= `7`".into(),
+                script: r#"
+                    state.last_day = event.days;
+                    http.post(secret.discord_webhook, #{ days: event.days, tag: vars.channel_tag }, #{ "X-Custom": "ok" });
+                    vars.channel_tag + " " + secret.discord_webhook
+                "#
+                .into(),
+                enabled: true,
+                consume: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    let event = InternalEvent::new(
+        "stream.inactive",
+        "stream.inactive:100:7",
+        serde_json::json!({ "days": 7, "last_ended_at": 100 }),
+    );
+    assert!(handle.process_internal_event(event.clone()).await.unwrap());
+    let recent = handle.automations().await.unwrap().recent;
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].source, "internal");
+    assert_eq!(recent[0].author, "stream.inactive");
+    assert_eq!(recent[0].output, "[LIVE] [redacted]");
+
+    // Duplicate internal event is deduplicated.
+    assert!(!handle.process_internal_event(event).await.unwrap());
+}
+
+#[test]
+fn outbound_apis_validate_urls_headers_and_caps() {
+    let variables = runtime::ScriptVariables {
+        vars: BTreeMap::from([("prefix".into(), "Alert:".into())]),
+        secrets: BTreeMap::from([("hook".into(), "https://192.0.2.1/hook".into())]),
+    };
+    let event = InternalEvent::new("stream.ended", "ended-1", serde_json::json!({}));
+    let ok = runtime::evaluate_internal(
+        r#"
+            discord.send(secret.hook, vars.prefix + " Stream ended!");
+            http.post(secret.hook, #{ ok: true }, #{ "X-Event": "ended" });
+            "ok"
+        "#,
+        &event,
+        Value::Bool(true),
+        Map::new(),
+        &variables,
+        1,
+    )
+    .unwrap();
+    assert_eq!(ok.outbound.len(), 2);
+    assert_eq!(ok.outbound[0].kind, runtime::OutboundKind::Discord);
+    assert_eq!(ok.outbound[0].body["content"], "Alert: Stream ended!");
+    assert_eq!(ok.outbound[1].kind, runtime::OutboundKind::Webhook);
+    assert_eq!(ok.outbound[1].headers.get("X-Event").map(String::as_str), Some("ended"));
+
+    for invalid in [
+        r#"discord.send("ftp://192.0.2.1/hook", "hi");"#,
+        r#"discord.send(secret.hook, "   ");"#,
+        r#"http.post(secret.hook, #{}, #{ "Host": "evil.example" });"#,
+        r#"for i in 0..9 { discord.send(secret.hook, "hi"); }"#,
+    ] {
+        assert!(
+            runtime::evaluate_internal(
+                invalid,
+                &event,
+                Value::Bool(true),
+                Map::new(),
+                &variables,
+                1,
+            )
+            .is_err(),
+            "{invalid}"
+        );
+    }
 }
 
 #[tokio::test]

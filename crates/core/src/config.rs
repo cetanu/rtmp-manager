@@ -1,11 +1,9 @@
 use crate::chat::automations::{self, AutomationDefinition, alerts::ExportedMedia};
-use crate::notifications::{
-    MAX_NOTIFICATION_RULES, NotificationFormat, NotificationRule, NotificationTrigger,
-};
 use crate::util::non_empty;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_valid::Validate;
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -14,6 +12,15 @@ use tokio::sync::{Mutex, watch};
 
 pub const MAX_TARGET_COUNT: usize = 10;
 pub const MAX_TEST_STREAM_DURATION_SECS: u64 = 300;
+pub const MAX_EVENT_VARIABLES: usize = 64;
+pub const MAX_EVENT_VARIABLE_VALUE_BYTES: usize = 8192;
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct EventVariable {
+    pub value: String,
+    #[serde(default)]
+    pub secret: bool,
+}
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Validate)]
 pub struct ServerSettings {
@@ -238,7 +245,7 @@ pub struct AppConfig {
     pub server: ServerSettings,
 
     #[serde(default)]
-    pub notification_rules: Vec<NotificationRule>,
+    pub event_variables: BTreeMap<String, EventVariable>,
 
     #[serde(default)]
     pub targets: Vec<TargetConfig>,
@@ -288,8 +295,10 @@ impl AppConfig {
     pub fn redacted(&self) -> Self {
         let mut redacted = self.clone();
         redacted.server.ingest_stream_key.clear();
-        for rule in &mut redacted.notification_rules {
-            rule.webhook_url = None;
+        for var in redacted.event_variables.values_mut() {
+            if var.secret {
+                var.value.clear();
+            }
         }
         for target in &mut redacted.targets {
             target.stream_key.clear();
@@ -307,6 +316,19 @@ impl AppConfig {
         redacted
     }
 
+    pub fn split_event_variables(&self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let mut vars = BTreeMap::new();
+        let mut secrets = BTreeMap::new();
+        for (name, variable) in &self.event_variables {
+            if variable.secret {
+                secrets.insert(name.clone(), variable.value.clone());
+            } else {
+                vars.insert(name.clone(), variable.value.clone());
+            }
+        }
+        (vars, secrets)
+    }
+
     /// Validate enabled target URLs and credentials.
     pub fn validate(&self) -> Result<()> {
         validate_server(&self.server)?;
@@ -315,7 +337,7 @@ impl AppConfig {
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         validate_web_auth(&self.web_auth)?;
         validate_chat(&self.chat)?;
-        validate_notification_rules(&self.notification_rules)?;
+        validate_event_variables(&self.event_variables)?;
         validate_targets(&self.targets)?;
         Ok(())
     }
@@ -362,13 +384,7 @@ fn parse_imported_bundle(body: &[u8]) -> Result<RawImportedConfig> {
         .as_object()
         .context("The JSON configuration must be an object")?;
 
-    for field in [
-        "server",
-        "notification_rules",
-        "targets",
-        "web_auth",
-        "chat",
-    ] {
+    for field in ["server", "targets", "web_auth", "chat"] {
         if !object.contains_key(field) {
             bail!("JSON configuration is missing required field '{field}'");
         }
@@ -666,39 +682,36 @@ fn validate_chat(chat: &ChatSettings) -> Result<()> {
     Ok(())
 }
 
-fn validate_notification_rules(rules: &[NotificationRule]) -> Result<()> {
+pub fn validate_event_variable_name(name: &str) -> Result<()> {
     anyhow::ensure!(
-        rules.len() <= MAX_NOTIFICATION_RULES,
-        "At most {MAX_NOTIFICATION_RULES} notification rules may be configured"
+        !name.is_empty() && name.len() <= 64,
+        "Variable name must be 1–64 characters"
     );
-    let mut ids = std::collections::HashSet::new();
-    for rule in rules {
+    let mut bytes = name.bytes();
+    let first = bytes.next().unwrap_or_default();
+    anyhow::ensure!(
+        (first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "Variable name must start with a letter or '_' and contain only ASCII letters, digits, and '_'"
+    );
+    Ok(())
+}
+
+fn validate_event_variables(variables: &BTreeMap<String, EventVariable>) -> Result<()> {
+    anyhow::ensure!(
+        variables.len() <= MAX_EVENT_VARIABLES,
+        "At most {MAX_EVENT_VARIABLES} variables may be configured"
+    );
+    for (name, var) in variables {
+        validate_event_variable_name(name)?;
         anyhow::ensure!(
-            rule.id.len() == 32
-                && rule.id.bytes().all(|b| b.is_ascii_hexdigit())
-                && ids.insert(&rule.id),
-            "Notification rule IDs must be unique and contain 32 hexadecimal characters"
+            !var.value.is_empty(),
+            "Variable '{name}' must have a non-empty value"
         );
         anyhow::ensure!(
-            !rule.name.trim().is_empty() && rule.name.chars().count() <= 100,
-            "Notification rule names must contain 1–100 characters"
+            var.value.len() <= MAX_EVENT_VARIABLE_VALUE_BYTES,
+            "Variable '{name}' exceeds {MAX_EVENT_VARIABLE_VALUE_BYTES} bytes"
         );
-        anyhow::ensure!(
-            rule.message.chars().count() <= 2000,
-            "Notification messages are limited to 2000 characters"
-        );
-        anyhow::ensure!(
-            (1..=365).contains(&rule.inactive_days),
-            "Inactivity threshold must be between 1 and 365 days"
-        );
-        if let Some(url) = rule.webhook_url.as_deref() {
-            validate_outbound_url(url, &["http", "https"], "Notification webhook")?;
-        } else {
-            anyhow::ensure!(
-                !rule.enabled,
-                "Enabled notification rules require a webhook URL"
-            );
-        }
     }
     Ok(())
 }
@@ -847,19 +860,6 @@ pub struct ServerForm {
     pub telemetry_usage: bool,
     #[serde(default)]
     pub telemetry_errors: bool,
-}
-
-pub struct NotificationRuleInput {
-    pub id: Option<String>,
-    pub name: String,
-    pub enabled: bool,
-    pub trigger: NotificationTrigger,
-    pub inactive_days: Option<u16>,
-    pub repeat_daily: bool,
-    pub format: NotificationFormat,
-    pub message: String,
-    pub webhook_url: Option<String>,
-    pub clear_webhook_url: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1188,49 +1188,71 @@ impl ConfigHandle {
         self.save_updated(current_config, updated).await
     }
 
-    pub async fn save_notification_rule(&self, input: NotificationRuleInput) -> Result<()> {
+    pub async fn save_event_variable(
+        &self,
+        original_name: Option<String>,
+        name: String,
+        value: String,
+        secret: bool,
+    ) -> Result<()> {
         let _guard = self.update_lock.lock().await;
         let current = self.get();
         let mut updated = (*current).clone();
-        let rule = if let Some(id) = input.id {
-            updated
-                .notification_rules
-                .iter_mut()
-                .find(|rule| rule.id == id)
-                .context("Notification rule no longer exists")?
-        } else {
-            anyhow::ensure!(
-                updated.notification_rules.len() < MAX_NOTIFICATION_RULES,
-                "At most {MAX_NOTIFICATION_RULES} notification rules may be configured"
-            );
-            updated.notification_rules.push(NotificationRule::new()?);
-            updated.notification_rules.last_mut().unwrap()
-        };
-        rule.name = input.name.trim().to_owned();
-        rule.enabled = input.enabled && !input.clear_webhook_url;
-        rule.trigger = input.trigger;
-        if input.trigger == NotificationTrigger::StreamInactive {
-            rule.inactive_days = input
-                .inactive_days
-                .context("Enter the number of days before sending an inactivity reminder")?;
-            rule.repeat_daily = input.repeat_daily;
+        let name = name.trim().to_owned();
+        validate_event_variable_name(&name)?;
+
+        let existing = original_name
+            .as_deref()
+            .and_then(|orig| updated.event_variables.get(orig).cloned());
+
+        if let Some(orig) = original_name.as_deref() {
+            if orig != name && updated.event_variables.contains_key(&name) {
+                bail!("A variable named '{name}' already exists");
+            }
+        } else if updated.event_variables.contains_key(&name) {
+            bail!("A variable named '{name}' already exists");
         }
-        rule.format = input.format;
-        rule.message = input.message;
-        rule.webhook_url = updated_secret(
-            input.webhook_url,
-            input.clear_webhook_url,
-            rule.webhook_url.take(),
+
+        if existing.as_ref().is_some_and(|prev| prev.secret) && !secret {
+            bail!("Secret variables cannot be converted back to plain variables");
+        }
+
+        let resolved_value = if value.is_empty() {
+            match &existing {
+                Some(prev) if prev.secret => prev.value.clone(),
+                _ => bail!("Variable value cannot be empty"),
+            }
+        } else {
+            value
+        };
+
+        if let Some(orig) = original_name.as_deref()
+            && orig != name
+        {
+            updated.event_variables.remove(orig);
+        }
+        if !updated.event_variables.contains_key(&name) {
+            anyhow::ensure!(
+                updated.event_variables.len() < MAX_EVENT_VARIABLES,
+                "At most {MAX_EVENT_VARIABLES} variables may be configured"
+            );
+        }
+        updated.event_variables.insert(
+            name,
+            EventVariable {
+                value: resolved_value,
+                secret,
+            },
         );
         self.save_updated(current, updated).await?;
         Ok(())
     }
 
-    pub async fn delete_notification_rule(&self, id: &str) -> Result<()> {
+    pub async fn delete_event_variable(&self, name: &str) -> Result<()> {
         let _guard = self.update_lock.lock().await;
         let current = self.get();
         let mut updated = (*current).clone();
-        updated.notification_rules.retain(|rule| rule.id != id);
+        updated.event_variables.remove(name);
         self.save_updated(current, updated).await?;
         Ok(())
     }
@@ -1372,18 +1394,20 @@ fn restore_redacted_secrets(current: &AppConfig, mut imported: AppConfig) -> App
     if imported.server.ingest_stream_key.is_empty() {
         imported.server.ingest_stream_key = current.server.ingest_stream_key.clone();
     }
-    for rule in &mut imported.notification_rules {
-        if rule.webhook_url.is_none() {
-            rule.webhook_url = current
-                .notification_rules
-                .iter()
-                .find(|existing| existing.id == rule.id)
-                .and_then(|existing| existing.webhook_url.clone());
-            if rule.webhook_url.is_none() {
-                rule.enabled = false;
+    imported.event_variables.retain(|name, var| {
+        if var.secret && var.value.is_empty() {
+            if let Some(existing) = current.event_variables.get(name)
+                && existing.secret
+            {
+                var.value = existing.value.clone();
+                true
+            } else {
+                false
             }
+        } else {
+            true
         }
-    }
+    });
     if imported.web_auth.backup_passphrase_hash.is_empty() {
         imported.web_auth.backup_passphrase_hash = current.web_auth.backup_passphrase_hash.clone();
     }
@@ -1447,17 +1471,22 @@ mod tests {
                 telemetry_usage: true,
                 telemetry_errors: true,
             },
-            notification_rules: vec![NotificationRule {
-                id: "12345678901234567890123456789012".into(),
-                name: "Go live".into(),
-                enabled: true,
-                trigger: NotificationTrigger::StreamStarted,
-                inactive_days: 7,
-                repeat_daily: false,
-                format: NotificationFormat::Discord,
-                webhook_url: Some("https://192.0.2.1/hook".into()),
-                message: "Still live".into(),
-            }],
+            event_variables: BTreeMap::from([
+                (
+                    "discord_webhook".into(),
+                    EventVariable {
+                        value: "https://192.0.2.1/hook".into(),
+                        secret: true,
+                    },
+                ),
+                (
+                    "channel_name".into(),
+                    EventVariable {
+                        value: "streamer".into(),
+                        secret: false,
+                    },
+                ),
+            ]),
             targets: vec![TargetConfig {
                 name: "Twitch".into(),
                 url: "rtmps://192.0.2.3/app".into(),
@@ -1560,8 +1589,14 @@ mod tests {
         let (store, mut config) = ConfigStore::open(&database_path).await.unwrap();
         config.server.test_stream_duration_secs = 30;
         config.server.ingest_stream_key = "new-ingest-key".into();
-        config.notification_rules = populated_config().notification_rules;
-        config.notification_rules[0].message = "saved in sqlite".into();
+        config.event_variables = populated_config().event_variables;
+        config.event_variables.insert(
+            "discord_webhook".into(),
+            EventVariable {
+                value: "saved-in-sqlite".into(),
+                secret: true,
+            },
+        );
         config.web_auth = WebAuthSettings {
             backup_passphrase_hash: String::new(),
             username: "operator".into(),
@@ -1575,7 +1610,13 @@ mod tests {
         let (_, reloaded) = ConfigStore::open(&database_path).await.unwrap();
         assert_eq!(reloaded.server.test_stream_duration_secs, 30);
         assert_eq!(reloaded.server.ingest_stream_key, "new-ingest-key");
-        assert_eq!(reloaded.notification_rules[0].message, "saved in sqlite");
+        assert_eq!(
+            reloaded
+                .event_variables
+                .get("discord_webhook")
+                .map(|v| v.value.as_str()),
+            Some("saved-in-sqlite")
+        );
         assert_eq!(reloaded.web_auth.username, "operator");
         assert_eq!(reloaded.web_auth.password, "correct horse battery staple");
         assert_eq!(reloaded.web_auth.overlay_token, "overlay-token-for-tests");
@@ -1719,7 +1760,13 @@ mod tests {
         assert_eq!(updated.server.api_listen, "10.0.0.1:3000".parse().unwrap());
         assert_eq!(updated.server.test_stream_duration_secs, 15);
         assert_eq!(updated.server.ingest_stream_key, "existing-ingest-key");
-        assert_eq!(updated.notification_rules[0].message, "Still live");
+        assert_eq!(
+            updated
+                .event_variables
+                .get("discord_webhook")
+                .map(|v| v.value.as_str()),
+            Some("https://192.0.2.1/hook")
+        );
         assert_eq!(updated.targets.len(), 1);
         assert_eq!(updated.targets[0].stream_key, "secret");
         assert_eq!(updated.web_auth.password, "correct horse battery staple");
@@ -1857,49 +1904,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn notification_edits_preserve_or_clear_the_saved_url() {
-        let directory = std::env::temp_dir().join(format!(
-            "rtmp-rule-edit-{}",
-            NotificationRule::new().unwrap().id
-        ));
+    async fn event_variables_can_be_saved_updated_and_deleted() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("rtmp-var-edit-{unique}"));
         fs::create_dir(&directory).unwrap();
         let (handle, _) = ConfigHandle::open(directory.join("config.sqlite3"))
             .await
             .unwrap();
-        let input = |id, webhook_url, clear_webhook_url| NotificationRuleInput {
-            id,
-            name: "Go live".into(),
-            enabled: true,
-            trigger: NotificationTrigger::StreamStarted,
-            inactive_days: None,
-            repeat_daily: false,
-            format: NotificationFormat::Discord,
-            webhook_url,
-            clear_webhook_url,
-            message: "Updated".into(),
-        };
         handle
-            .save_notification_rule(input(None, Some("https://192.0.2.1/hook".into()), false))
+            .save_event_variable(
+                None,
+                "discord_live".into(),
+                "https://192.0.2.1/hook".into(),
+                true,
+            )
             .await
             .unwrap();
-        let id = handle.get().notification_rules[0].id.clone();
+        // Blank value preserves an existing secret.
         handle
-            .save_notification_rule(input(Some(id.clone()), None, false))
+            .save_event_variable(
+                Some("discord_live".into()),
+                "discord_live".into(),
+                String::new(),
+                true,
+            )
             .await
             .unwrap();
         assert_eq!(
-            handle.get().notification_rules[0].webhook_url.as_deref(),
-            Some("https://192.0.2.1/hook")
+            handle
+                .get()
+                .event_variables
+                .get("discord_live")
+                .map(|v| (v.value.as_str(), v.secret)),
+            Some(("https://192.0.2.1/hook", true))
         );
+        // Once marked secret, a variable cannot be converted back to plain (even with a new value).
+        assert!(
+            handle
+                .save_event_variable(
+                    Some("discord_live".into()),
+                    "discord_live".into(),
+                    "replacement-value".into(),
+                    false,
+                )
+                .await
+                .is_err()
+        );
+        // Plain variable can be created and renamed.
         handle
-            .save_notification_rule(input(Some(id.clone()), None, true))
+            .save_event_variable(None, "prefix".into(), "[LIVE]".into(), false)
             .await
             .unwrap();
-        let config = handle.get();
-        assert!(config.notification_rules[0].webhook_url.is_none());
-        assert!(!config.notification_rules[0].enabled);
-        handle.delete_notification_rule(&id).await.unwrap();
-        assert!(handle.get().notification_rules.is_empty());
+        handle
+            .save_event_variable(
+                Some("prefix".into()),
+                "tag".into(),
+                "[ON AIR]".into(),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!handle.get().event_variables.contains_key("prefix"));
+        assert_eq!(
+            handle
+                .get()
+                .event_variables
+                .get("tag")
+                .map(|v| (v.value.as_str(), v.secret)),
+            Some(("[ON AIR]", false))
+        );
+        assert!(
+            handle
+                .save_event_variable(None, "invalid-name".into(), "val".into(), false)
+                .await
+                .is_err()
+        );
+        handle.delete_event_variable("discord_live").await.unwrap();
+        handle.delete_event_variable("tag").await.unwrap();
+        assert!(handle.get().event_variables.is_empty());
         drop(handle);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -2045,30 +2130,44 @@ mod tests {
         let imported = AppConfig::parse_imported(&json).unwrap();
 
         assert_eq!(imported.server.api_listen, original.server.api_listen);
-        assert_eq!(imported.notification_rules, original.notification_rules);
+        assert_eq!(imported.event_variables, original.event_variables);
         assert_eq!(imported.targets[0].stream_key, "secret");
         assert!(imported.targets[0].enabled);
     }
 
     #[test]
-    fn redacted_notification_urls_are_restored_by_rule_id() {
+    fn redacted_event_variables_preserve_plain_values_and_restore_secrets() {
         let original = AppConfig {
-            notification_rules: populated_config().notification_rules,
+            event_variables: populated_config().event_variables,
             ..AppConfig::default()
         };
         let mut exported = original.redacted();
-        assert!(exported.notification_rules[0].webhook_url.is_none());
-        exported
-            .notification_rules
-            .insert(0, NotificationRule::new().unwrap());
-        let restored = restore_redacted_secrets(&original, exported.clone());
-        assert!(restored.notification_rules[0].webhook_url.is_none());
         assert_eq!(
-            restored.notification_rules[1],
-            original.notification_rules[0]
+            exported
+                .event_variables
+                .get("discord_webhook")
+                .map(|v| (v.value.as_str(), v.secret)),
+            Some(("", true))
         );
+        assert_eq!(
+            exported
+                .event_variables
+                .get("channel_name")
+                .map(|v| (v.value.as_str(), v.secret)),
+            Some(("streamer", false))
+        );
+        exported.event_variables.insert(
+            "other_secret".into(),
+            EventVariable {
+                value: String::new(),
+                secret: true,
+            },
+        );
+        let restored = restore_redacted_secrets(&original, exported.clone());
+        assert_eq!(restored.event_variables, original.event_variables);
         let imported_elsewhere = restore_redacted_secrets(&AppConfig::default(), exported);
-        assert!(!imported_elsewhere.notification_rules[1].enabled);
+        assert_eq!(imported_elsewhere.event_variables.len(), 1);
+        assert!(imported_elsewhere.event_variables.contains_key("channel_name"));
         imported_elsewhere.validate().unwrap();
     }
 
@@ -2079,20 +2178,11 @@ mod tests {
             AppConfig::parse_imported(incomplete)
                 .unwrap_err()
                 .to_string()
-                .contains("notification_rules")
-        );
-
-        let legacy_export = br#"{"server": {}, "notification_rules": [], "targets": []}"#;
-        assert!(
-            AppConfig::parse_imported(legacy_export)
-                .unwrap_err()
-                .to_string()
                 .contains("web_auth")
         );
 
         let invalid_target = br#"{
             "server": {},
-            "notification_rules": [],
             "web_auth": {},
             "chat": {},
             "targets": [{

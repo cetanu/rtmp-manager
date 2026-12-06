@@ -1,16 +1,17 @@
+use crate::chat::ChatHandle;
+use crate::chat::automations::InternalEvent;
 use crate::config::{
     AppConfig, ConfigHandle, MAX_TARGET_COUNT, MAX_TEST_STREAM_DURATION_SECS, TargetConfig,
 };
 use crate::metrics::Metrics;
-use crate::notifications::{NotificationLog, Notifications};
 use crate::server::preview::{
     StreamState, StreamStatus, create_preview_dir, valid_preview_file_name,
 };
 use crate::server::relay::{RelayProcess, cancel_relays, run_direct_test, spawn_relay};
 use crate::telemetry::Telemetry;
-use crate::util::redact_secrets;
+use crate::util::{now_unix_ms, now_unix_secs, redact_secrets};
 use anyhow::{Context, Result, bail};
-use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,6 +21,145 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot, watch};
+
+const DAY_SECONDS: u64 = 86_400;
+
+#[derive(Debug, toasty::Model)]
+#[table = "notification_state"]
+struct StoredBroadcastHistory {
+    #[key]
+    id: i64,
+    data: String,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+enum BroadcastHistory {
+    #[default]
+    NeverPublished,
+    Publishing,
+    Ended {
+        at: u64,
+        #[serde(default)]
+        last_inactive_day: u64,
+    },
+}
+
+struct BroadcastHistoryTracker {
+    database: toasty::Db,
+    history: BroadcastHistory,
+    dirty: bool,
+}
+
+impl BroadcastHistoryTracker {
+    async fn load(mut database: toasty::Db) -> Result<Self> {
+        let record = StoredBroadcastHistory::filter(StoredBroadcastHistory::fields().id().eq(1_i64))
+            .first()
+            .exec(&mut database)
+            .await?;
+        let mut history = match record {
+            Some(record) => serde_json::from_str(&record.data).unwrap_or_default(),
+            None => BroadcastHistory::default(),
+        };
+        let dirty = matches!(history, BroadcastHistory::Publishing);
+        if dirty {
+            history = BroadcastHistory::Ended {
+                at: now_unix_secs(),
+                last_inactive_day: 0,
+            };
+        }
+        let mut tracker = Self {
+            database,
+            history,
+            dirty,
+        };
+        tracker.flush().await;
+        Ok(tracker)
+    }
+
+    async fn started(&mut self) {
+        self.history = BroadcastHistory::Publishing;
+        self.dirty = true;
+        self.flush().await;
+    }
+
+    async fn ended(&mut self) -> u64 {
+        let at = now_unix_secs();
+        self.history = BroadcastHistory::Ended {
+            at,
+            last_inactive_day: 0,
+        };
+        self.dirty = true;
+        self.flush().await;
+        at
+    }
+
+    async fn claim_inactivity(&mut self) -> Option<InternalEvent> {
+        if !self.flush().await {
+            return None;
+        }
+        let now = now_unix_secs();
+        let mut next = self.history.clone();
+        let BroadcastHistory::Ended {
+            at,
+            last_inactive_day,
+        } = &mut next
+        else {
+            return None;
+        };
+        let days = now.saturating_sub(*at) / DAY_SECONDS;
+        if days == 0 || days <= *last_inactive_day {
+            return None;
+        }
+        let ended_at = *at;
+        *last_inactive_day = days;
+        match self.save(&next).await {
+            Ok(()) => {
+                self.history = next;
+                Some(InternalEvent::new(
+                    "stream.inactive",
+                    format!("stream.inactive:{ended_at}:{days}"),
+                    serde_json::json!({
+                        "days": days,
+                        "last_ended_at": ended_at,
+                    }),
+                ))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Failed to save broadcast inactivity state");
+                None
+            }
+        }
+    }
+
+    async fn flush(&mut self) -> bool {
+        if self.dirty {
+            if let Err(error) = self.save(&self.history).await {
+                tracing::warn!(%error, "Failed to save broadcast history");
+                return false;
+            }
+            self.dirty = false;
+        }
+        true
+    }
+
+    async fn save(&self, history: &BroadcastHistory) -> Result<()> {
+        let data = serde_json::to_string(history)?;
+        let mut database = self.database.clone();
+        if let Some(mut record) =
+            StoredBroadcastHistory::filter(StoredBroadcastHistory::fields().id().eq(1_i64))
+                .first()
+                .exec(&mut database)
+                .await?
+        {
+            record.update().data(data).exec(&mut database).await?;
+        } else {
+            toasty::create!(StoredBroadcastHistory { id: 1, data })
+                .exec(&mut database)
+                .await?;
+        }
+        Ok(())
+    }
+}
 
 struct StagedStream {
     stream_key: String,
@@ -54,7 +194,8 @@ pub struct StreamActor {
     listen_port: u16,
     metrics: Arc<Metrics>,
     telemetry: Arc<Telemetry>,
-    notifications: Notifications,
+    history: BroadcastHistoryTracker,
+    chat: ChatHandle,
     config_rx: watch::Receiver<Arc<AppConfig>>,
     status_tx: watch::Sender<StreamStatus>,
     preview_playlist_ready: bool,
@@ -70,8 +211,9 @@ impl StreamActor {
         loop {
             tokio::select! {
                 _ = inactivity_check.tick() => {
-                    let config = self.config_rx.borrow().clone();
-                    self.notifications.check_inactivity(&config.notification_rules).await;
+                    if let Some(event) = self.history.claim_inactivity().await {
+                        self.emit_internal_event(event);
+                    }
                 }
                 _ = &mut status_check => {
                     self.check_preview_process_health().await;
@@ -291,12 +433,33 @@ impl StreamActor {
         self.active_relays.insert(stream_key, relays);
         self.update_status();
 
-        self.notifications
-            .started(&config.notification_rules, &active_targets)
-            .await;
+        self.history.started().await;
+        let targets: Vec<serde_json::Value> = active_targets
+            .iter()
+            .map(|target| {
+                serde_json::json!({
+                    "name": target.name,
+                    "public_url": target.public_url,
+                })
+            })
+            .collect();
+        self.emit_internal_event(InternalEvent::new(
+            "stream.started",
+            format!("stream.started:{}", now_unix_ms()),
+            serde_json::json!({ "targets": targets }),
+        ));
 
         tracing::info!("Staged stream published to enabled targets");
         Ok(())
+    }
+
+    fn emit_internal_event(&self, event: InternalEvent) {
+        let chat = self.chat.clone();
+        tokio::spawn(async move {
+            if let Err(error) = chat.process_internal_event(event).await {
+                tracing::warn!("Failed to process internal event automation: {error:#}");
+            }
+        });
     }
 
     async fn handle_stop_publishing(&mut self) -> Result<()> {
@@ -307,7 +470,12 @@ impl StreamActor {
         let was_publishing = std::mem::replace(&mut stream.published, false);
         let stream_key = stream.stream_key.clone();
         if was_publishing {
-            self.notifications.ended().await;
+            let ended_at = self.history.ended().await;
+            self.emit_internal_event(InternalEvent::new(
+                "stream.ended",
+                format!("stream.ended:{}", now_unix_ms()),
+                serde_json::json!({ "ended_at": ended_at }),
+            ));
         }
 
         if let Some(relays) = self.active_relays.remove(&stream_key) {
@@ -334,7 +502,12 @@ impl StreamActor {
     async fn end_current_stream(&mut self) {
         if let Some(mut stream) = self.staged.take() {
             if stream.published {
-                self.notifications.ended().await;
+                let ended_at = self.history.ended().await;
+                self.emit_internal_event(InternalEvent::new(
+                    "stream.ended",
+                    format!("stream.ended:{}", now_unix_ms()),
+                    serde_json::json!({ "ended_at": ended_at }),
+                ));
             }
             let _ = stream.preview_process.kill().await;
             let _ =
@@ -355,7 +528,12 @@ impl StreamActor {
     async fn cleanup(&mut self) {
         if let Some(mut stream) = self.staged.take() {
             if stream.published {
-                self.notifications.ended().await;
+                let ended_at = self.history.ended().await;
+                self.emit_internal_event(InternalEvent::new(
+                    "stream.ended",
+                    format!("stream.ended:{}", now_unix_ms()),
+                    serde_json::json!({ "ended_at": ended_at }),
+                ));
             }
             let _ = stream.preview_process.kill().await;
             let _ =
@@ -455,12 +633,12 @@ impl StreamHandle {
         listen_port: u16,
         metrics: Arc<Metrics>,
         telemetry: Arc<Telemetry>,
-        http_client: Client,
         config: &ConfigHandle,
-        notification_log: NotificationLog,
+        chat: ChatHandle,
+        status_tx: watch::Sender<StreamStatus>,
+        status_rx: watch::Receiver<StreamStatus>,
     ) -> Result<Self> {
-        let notifications =
-            Notifications::load(config.database().clone(), http_client, notification_log).await?;
+        let history = BroadcastHistoryTracker::load(config.database().clone()).await?;
         // `SystemTime` can fail on clock skew; fall back to a pid + random suffix
         // instead of failing server startup.
         let unique = SystemTime::now()
@@ -478,9 +656,6 @@ impl StreamHandle {
             std::env::temp_dir().join(format!("rtmp-manager-hls-{}-{unique}", std::process::id()));
         create_preview_dir(&preview_dir).await?;
 
-        let (status_tx, status_rx) = watch::channel(StreamStatus {
-            state: StreamState::Offline,
-        });
         let (sender, receiver) = mpsc::channel(64);
         let test_stream_running = Arc::new(AtomicBool::new(false));
 
@@ -499,7 +674,8 @@ impl StreamHandle {
             listen_port,
             metrics,
             telemetry,
-            notifications,
+            history,
+            chat,
             config_rx: config.subscribe(),
             status_tx,
             preview_playlist_ready: false,

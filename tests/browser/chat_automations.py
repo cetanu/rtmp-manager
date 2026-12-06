@@ -28,17 +28,12 @@ def check_automations(browser, base_url, viewport):
     page.on("pageerror", lambda error: errors.append(str(error)))
     stream = None
     try:
-        page.goto(base_url + "/comms")
+        page.goto(base_url + "/events")
         panel = page.locator("#chat-automations")
-        inbox = page.locator("[data-chat-inbox]")
         audit = page.locator("#webhook-audit")
-        # The automations are a sibling section below the complete chat panel,
-        # and webhook audit sits underneath automations.
-        assert panel.evaluate("node => !node.closest('[data-chat-inbox]')")
-        assert (
-            panel.bounding_box()["y"]
-            >= inbox.bounding_box()["y"] + inbox.bounding_box()["height"]
-        )
+        # Automations sit at the top of Events with the Variables button inside,
+        # followed by Webhook Audit underneath.
+        expect(panel.get_by_role("button", name="Variables", exact=True)).to_be_visible()
         assert (
             audit.bounding_box()["y"]
             >= panel.bounding_box()["y"] + panel.bounding_box()["height"]

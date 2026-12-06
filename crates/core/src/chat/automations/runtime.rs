@@ -1,15 +1,165 @@
 //! Bounded synchronous script evaluation, with no filesystem, networking or database access.
-use super::{AutomationDefinition, AutomationTrigger, IncomingWebhook, alerts::Alert};
+use super::{
+    AutomationDefinition, AutomationTrigger, IncomingWebhook, InternalEvent, alerts::Alert,
+};
 use crate::chat::IncomingChatMessage;
 use anyhow::{Result, anyhow};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use parking_lot::Mutex;
 use rhai::{Dynamic, Engine, EvalAltResult, Scope};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+pub const MAX_OUTBOUND_REQUESTS: usize = 8;
+const MAX_OUTBOUND_BODY_BYTES: usize = 64 * 1024;
+const MAX_OUTBOUND_HEADERS: usize = 16;
+
+#[derive(Debug, Clone, Default)]
+pub struct ScriptVariables {
+    pub vars: BTreeMap<String, String>,
+    pub secrets: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundKind {
+    Discord,
+    Webhook,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutboundRequest {
+    pub kind: OutboundKind,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    pub body: Value,
+}
+
+impl OutboundRequest {
+    pub fn redacted(&self, secrets: &BTreeMap<String, String>) -> Self {
+        let mut headers = BTreeMap::new();
+        for (k, v) in &self.headers {
+            let safe = if is_sensitive_header(k) {
+                "[redacted]".to_owned()
+            } else {
+                scrub_secrets(v, secrets)
+            };
+            headers.insert(k.clone(), safe);
+        }
+        Self {
+            kind: self.kind,
+            url: scrub_secrets(&self.url, secrets),
+            headers,
+            body: scrub_json_secrets(&self.body, secrets),
+        }
+    }
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "x-api-key"
+    )
+}
+
+fn is_forbidden_outbound_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection" | "upgrade"
+    )
+}
+
+pub fn scrub_secrets(input: &str, secrets: &BTreeMap<String, String>) -> String {
+    let mut out = input.to_owned();
+    for value in secrets.values() {
+        if value.len() >= 4 && out.contains(value.as_str()) {
+            out = out.replace(value.as_str(), "[redacted]");
+        }
+    }
+    out
+}
+
+fn scrub_json_secrets(value: &Value, secrets: &BTreeMap<String, String>) -> Value {
+    match value {
+        Value::String(s) => Value::String(scrub_secrets(s, secrets)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| scrub_json_secrets(item, secrets))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), scrub_json_secrets(v, secrets)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
 
 #[derive(Clone)]
 struct Overlay(Arc<Mutex<Vec<Alert>>>);
+
+#[derive(Clone)]
+struct DiscordApi(Arc<Mutex<Vec<OutboundRequest>>>);
+
+#[derive(Clone)]
+struct WebhookApi(Arc<Mutex<Vec<OutboundRequest>>>);
+
+fn push_outbound(
+    queue: &Arc<Mutex<Vec<OutboundRequest>>>,
+    kind: OutboundKind,
+    url: String,
+    headers: BTreeMap<String, String>,
+    body: Value,
+) -> Result<(), Box<EvalAltResult>> {
+    let trimmed = url.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("Outbound URL cannot be empty".into());
+    }
+    let parsed = reqwest::Url::parse(&trimmed)
+        .map_err(|e| Box::<EvalAltResult>::from(format!("Invalid outbound URL: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("Outbound URL must use http or https".into());
+    }
+    let body_bytes = serde_json::to_vec(&body)
+        .map_err(|e| Box::<EvalAltResult>::from(format!("Invalid JSON body: {e}")))?;
+    if body_bytes.len() > MAX_OUTBOUND_BODY_BYTES {
+        return Err("Outbound request body exceeds 64 KiB".into());
+    }
+    let mut requests = queue.lock();
+    if requests.len() >= MAX_OUTBOUND_REQUESTS {
+        return Err(format!("At most {MAX_OUTBOUND_REQUESTS} outbound requests per execution").into());
+    }
+    requests.push(OutboundRequest {
+        kind,
+        url: trimmed,
+        headers,
+        body,
+    });
+    Ok(())
+}
+
+fn parse_headers(map: rhai::Map) -> Result<BTreeMap<String, String>, Box<EvalAltResult>> {
+    if map.len() > MAX_OUTBOUND_HEADERS {
+        return Err(format!("At most {MAX_OUTBOUND_HEADERS} outbound headers are allowed").into());
+    }
+    let mut headers = BTreeMap::new();
+    for (key, value) in map {
+        let name = key.trim().to_owned();
+        if name.is_empty() || is_forbidden_outbound_header(&name) {
+            return Err(format!("Header '{name}' is not allowed").into());
+        }
+        let val = value
+            .into_string()
+            .map_err(|_| Box::<EvalAltResult>::from(format!("Header '{name}' must be a string")))?;
+        headers.insert(name, val);
+    }
+    Ok(headers)
+}
 
 pub const EXAMPLE_SCRIPT: &str = r#"// This script runs when the message matches your pattern.
 // Example pattern: (?i)^!roll(?:\s+(\w+))?$
@@ -86,6 +236,30 @@ overlay.show(#{
 result
 "#;
 
+pub const EXAMPLE_INTERNAL_SCRIPT: &str = r#"// Isolated example: post to Discord when the stream goes live.
+// Expression: type == 'stream.started'
+// Add a secret variable named `discord_webhook` via the Variables button first.
+if !secret.contains("discord_webhook") {
+    throw "Configure a secret variable named 'discord_webhook' first";
+}
+
+let links = "";
+for target in event.targets {
+    if target.public_url != () && target.public_url != "" {
+        if links != "" { links += "\n"; }
+        links += "[" + target.name + "](" + target.public_url + ")";
+    }
+}
+
+let payload = #{ content: "Stream is live!" };
+if links != "" {
+    payload.embeds = [#{ title: "Watch live", description: links }];
+}
+
+discord.send(secret.discord_webhook, payload);
+"Queued Discord live announcement"
+"#;
+
 pub const GIVEAWAY_SCRIPT: &str = r#"// One attempt per platform account. Change these rules however you like.
 if message.user_id == "" { throw "A platform user ID is required"; }
 let attempts = if viewer.contains("attempts") { viewer.attempts } else { 0 };
@@ -118,6 +292,8 @@ fn engine() -> Engine {
         .set_max_array_size(256)
         .set_max_map_size(256);
     engine.register_type_with_name::<Overlay>("Overlay");
+    engine.register_type_with_name::<DiscordApi>("Discord");
+    engine.register_type_with_name::<WebhookApi>("Webhook");
     engine.register_fn(
         "show",
         |overlay: &mut Overlay, options: rhai::Map| -> Result<(), Box<EvalAltResult>> {
@@ -132,6 +308,86 @@ fn engine() -> Engine {
             }
             alerts.push(alert);
             Ok(())
+        },
+    );
+    engine.register_fn(
+        "send",
+        |discord: &mut DiscordApi, url: &str, content: &str| -> Result<(), Box<EvalAltResult>> {
+            let content: String = content.chars().take(2000).collect();
+            if content.trim().is_empty() {
+                return Err("Discord message content cannot be empty".into());
+            }
+            let body = serde_json::json!({
+                "content": content,
+                "allowed_mentions": { "parse": [] },
+            });
+            push_outbound(
+                &discord.0,
+                OutboundKind::Discord,
+                url.to_owned(),
+                BTreeMap::new(),
+                body,
+            )
+        },
+    );
+    engine.register_fn(
+        "send",
+        |discord: &mut DiscordApi,
+         url: &str,
+         payload: rhai::Map|
+         -> Result<(), Box<EvalAltResult>> {
+            let mut body: Map<String, Value> =
+                rhai::serde::from_dynamic(&Dynamic::from_map(payload))
+                    .map_err(|e| Box::<EvalAltResult>::from(e.to_string()))?;
+            if !body.contains_key("allowed_mentions") {
+                body.insert(
+                    "allowed_mentions".into(),
+                    serde_json::json!({ "parse": [] }),
+                );
+            }
+            if let Some(Value::String(content)) = body.get_mut("content") {
+                *content = content.chars().take(2000).collect();
+            }
+            push_outbound(
+                &discord.0,
+                OutboundKind::Discord,
+                url.to_owned(),
+                BTreeMap::new(),
+                Value::Object(body),
+            )
+        },
+    );
+    engine.register_fn(
+        "post",
+        |webhook: &mut WebhookApi, url: &str, body: Dynamic| -> Result<(), Box<EvalAltResult>> {
+            let json_body: Value = rhai::serde::from_dynamic(&body)
+                .map_err(|e| Box::<EvalAltResult>::from(e.to_string()))?;
+            push_outbound(
+                &webhook.0,
+                OutboundKind::Webhook,
+                url.to_owned(),
+                BTreeMap::new(),
+                json_body,
+            )
+        },
+    );
+    engine.register_fn(
+        "post",
+        |webhook: &mut WebhookApi,
+         url: &str,
+         body: Dynamic,
+         headers: rhai::Map|
+         -> Result<(), Box<EvalAltResult>> {
+            let json_body: Value = rhai::serde::from_dynamic(&body)
+                .map_err(|e| Box::<EvalAltResult>::from(e.to_string()))?;
+            let headers = parse_headers(headers)?;
+            push_outbound(
+                &webhook.0,
+                OutboundKind::Webhook,
+                url.to_owned(),
+                headers,
+                json_body,
+            )
         },
     );
     engine.on_print(|_| {});
@@ -172,7 +428,7 @@ pub fn validate(definition: &AutomationDefinition) -> Result<()> {
         AutomationTrigger::Chat => {
             regex::Regex::new(&definition.pattern).map_err(|e| anyhow!("Invalid pattern: {e}"))?;
         }
-        AutomationTrigger::Webhook => {
+        AutomationTrigger::Webhook | AutomationTrigger::Internal => {
             jmespath::compile(&definition.pattern)
                 .map_err(|e| anyhow!("Invalid JMESPath expression: {e}"))?;
         }
@@ -192,12 +448,14 @@ pub struct ScriptResult {
     pub viewer: Map<String, Value>,
     pub output: String,
     pub alerts: Vec<Alert>,
+    pub outbound: Vec<OutboundRequest>,
 }
 
 /// Runs an editor draft with fresh state and no persistent side effects.
 pub fn test_message(
     definition: &AutomationDefinition,
     message: &IncomingChatMessage,
+    variables: &ScriptVariables,
 ) -> Result<Option<ScriptResult>> {
     validate(definition)?;
     anyhow::ensure!(
@@ -218,6 +476,7 @@ pub fn test_message(
         captures,
         Map::new(),
         Map::new(),
+        variables,
         crate::util::now_unix_ms(),
     )
     .map(Some)
@@ -270,6 +529,7 @@ pub fn match_webhook(expression: &str, webhook: &IncomingWebhook) -> Result<Opti
 pub fn test_webhook(
     definition: &AutomationDefinition,
     webhook: &IncomingWebhook,
+    variables: &ScriptVariables,
 ) -> Result<Option<ScriptResult>> {
     validate(definition)?;
     anyhow::ensure!(
@@ -284,29 +544,80 @@ pub fn test_webhook(
         webhook,
         matched,
         Map::new(),
+        variables,
         crate::util::now_unix_ms(),
     )
     .map(Some)
 }
 
-pub fn evaluate_webhook(
+pub fn internal_event_value(event: &InternalEvent) -> Value {
+    let mut map = match &event.payload {
+        Value::Object(obj) => obj.clone(),
+        _ => Map::new(),
+    };
+    map.insert("type".into(), Value::String(event.event_type.clone()));
+    map.insert("id".into(), Value::String(event.external_id.clone()));
+    Value::Object(map)
+}
+
+pub fn match_internal_event(expression: &str, event: &InternalEvent) -> Result<Option<Value>> {
+    let compiled =
+        jmespath::compile(expression).map_err(|e| anyhow!("Invalid JMESPath expression: {e}"))?;
+    let data = internal_event_value(event);
+    let result = compiled
+        .search(&data)
+        .map_err(|e| anyhow!("JMESPath evaluation failed: {e}"))?;
+    if !result.is_truthy() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_value(result.as_ref())?))
+}
+
+/// Runs an editor internal-event draft with fresh state and no persistent side effects.
+pub fn test_internal_event(
+    definition: &AutomationDefinition,
+    event: &InternalEvent,
+    variables: &ScriptVariables,
+) -> Result<Option<ScriptResult>> {
+    validate(definition)?;
+    let Some(matched) = match_internal_event(&definition.pattern, event)? else {
+        return Ok(None);
+    };
+    evaluate_internal(
+        &definition.script,
+        event,
+        matched,
+        Map::new(),
+        variables,
+        crate::util::now_unix_ms(),
+    )
+    .map(Some)
+}
+
+pub fn evaluate_internal(
     script: &str,
-    webhook: &IncomingWebhook,
+    event: &InternalEvent,
     matched: Value,
     state: Map<String, Value>,
+    variables: &ScriptVariables,
     now_ms: u64,
 ) -> Result<ScriptResult> {
     let engine = engine();
     let mut scope = Scope::new();
     let overlay = Overlay(Arc::new(Mutex::new(Vec::new())));
+    let outbound = Arc::new(Mutex::new(Vec::new()));
     scope.push("overlay", overlay.clone());
-    scope.push_constant_dynamic("webhook", dynamic(webhook_value(webhook))?);
+    scope.push("discord", DiscordApi(Arc::clone(&outbound)));
+    scope.push("http", WebhookApi(Arc::clone(&outbound)));
+    scope.push_constant_dynamic("vars", dynamic(&variables.vars)?);
+    scope.push_constant_dynamic("secret", dynamic(&variables.secrets)?);
+    scope.push_constant_dynamic("event", dynamic(internal_event_value(event))?);
     scope.push_constant_dynamic("matched", dynamic(matched)?);
     scope.push_constant("now_ms", i64::try_from(now_ms)?);
     scope.push_dynamic("state", dynamic(state)?);
     let result: Dynamic = engine
         .eval_with_scope(&mut scope, script)
-        .map_err(|e| anyhow!(e.to_string()))?;
+        .map_err(|e| anyhow!(scrub_secrets(&e.to_string(), &variables.secrets)))?;
     let output = if result.is_unit() {
         String::new()
     } else {
@@ -314,6 +625,7 @@ pub fn evaluate_webhook(
             .try_cast::<String>()
             .ok_or_else(|| anyhow!("Script must return a string or ()"))?
     };
+    let output = scrub_secrets(&output, &variables.secrets);
     anyhow::ensure!(output.len() <= 4096, "Script output exceeds 4 KiB");
     let state = read_map(&scope, "state")?;
     Ok(ScriptResult {
@@ -321,6 +633,50 @@ pub fn evaluate_webhook(
         viewer: Map::new(),
         output,
         alerts: overlay.0.lock().clone(),
+        outbound: outbound.lock().clone(),
+    })
+}
+
+pub fn evaluate_webhook(
+    script: &str,
+    webhook: &IncomingWebhook,
+    matched: Value,
+    state: Map<String, Value>,
+    variables: &ScriptVariables,
+    now_ms: u64,
+) -> Result<ScriptResult> {
+    let engine = engine();
+    let mut scope = Scope::new();
+    let overlay = Overlay(Arc::new(Mutex::new(Vec::new())));
+    let outbound = Arc::new(Mutex::new(Vec::new()));
+    scope.push("overlay", overlay.clone());
+    scope.push("discord", DiscordApi(Arc::clone(&outbound)));
+    scope.push("http", WebhookApi(Arc::clone(&outbound)));
+    scope.push_constant_dynamic("vars", dynamic(&variables.vars)?);
+    scope.push_constant_dynamic("secret", dynamic(&variables.secrets)?);
+    scope.push_constant_dynamic("webhook", dynamic(webhook_value(webhook))?);
+    scope.push_constant_dynamic("matched", dynamic(matched)?);
+    scope.push_constant("now_ms", i64::try_from(now_ms)?);
+    scope.push_dynamic("state", dynamic(state)?);
+    let result: Dynamic = engine
+        .eval_with_scope(&mut scope, script)
+        .map_err(|e| anyhow!(scrub_secrets(&e.to_string(), &variables.secrets)))?;
+    let output = if result.is_unit() {
+        String::new()
+    } else {
+        result
+            .try_cast::<String>()
+            .ok_or_else(|| anyhow!("Script must return a string or ()"))?
+    };
+    let output = scrub_secrets(&output, &variables.secrets);
+    anyhow::ensure!(output.len() <= 4096, "Script output exceeds 4 KiB");
+    let state = read_map(&scope, "state")?;
+    Ok(ScriptResult {
+        state,
+        viewer: Map::new(),
+        output,
+        alerts: overlay.0.lock().clone(),
+        outbound: outbound.lock().clone(),
     })
 }
 
@@ -330,12 +686,18 @@ pub fn evaluate(
     captures: Vec<String>,
     state: Map<String, Value>,
     viewer: Map<String, Value>,
+    variables: &ScriptVariables,
     now_ms: u64,
 ) -> Result<ScriptResult> {
     let engine = engine();
     let mut scope = Scope::new();
     let overlay = Overlay(Arc::new(Mutex::new(Vec::new())));
+    let outbound = Arc::new(Mutex::new(Vec::new()));
     scope.push("overlay", overlay.clone());
+    scope.push("discord", DiscordApi(Arc::clone(&outbound)));
+    scope.push("http", WebhookApi(Arc::clone(&outbound)));
+    scope.push_constant_dynamic("vars", dynamic(&variables.vars)?);
+    scope.push_constant_dynamic("secret", dynamic(&variables.secrets)?);
     scope.push_constant_dynamic("message", dynamic(serde_json::json!({
         "platform": message.source.as_str(), "id": message.external_id,
         "author": message.author, "user_id": message.user_id.as_deref().unwrap_or(""), "text": message.text,
@@ -346,7 +708,7 @@ pub fn evaluate(
     scope.push_dynamic("viewer", dynamic(viewer)?);
     let result: Dynamic = engine
         .eval_with_scope(&mut scope, script)
-        .map_err(|e| anyhow!(e.to_string()))?;
+        .map_err(|e| anyhow!(scrub_secrets(&e.to_string(), &variables.secrets)))?;
     let output = if result.is_unit() {
         String::new()
     } else {
@@ -354,6 +716,7 @@ pub fn evaluate(
             .try_cast::<String>()
             .ok_or_else(|| anyhow!("Script must return a string or ()"))?
     };
+    let output = scrub_secrets(&output, &variables.secrets);
     anyhow::ensure!(output.len() <= 4096, "Script output exceeds 4 KiB");
     let state = read_map(&scope, "state")?;
     let viewer = read_map(&scope, "viewer")?;
@@ -366,5 +729,6 @@ pub fn evaluate(
         viewer,
         output,
         alerts: overlay.0.lock().clone(),
+        outbound: outbound.lock().clone(),
     })
 }

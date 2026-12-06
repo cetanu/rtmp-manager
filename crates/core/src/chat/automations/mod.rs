@@ -3,13 +3,18 @@ pub mod alerts;
 pub mod runtime;
 use crate::chat::IncomingChatMessage;
 use crate::chat::util::WebhookEvent;
+use crate::config::AppConfig;
 use crate::util::now_unix_ms;
 use anyhow::{Context, Result};
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
 use toasty::Executor;
+use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,6 +22,7 @@ pub enum AutomationTrigger {
     #[default]
     Chat,
     Webhook,
+    Internal,
 }
 
 impl AutomationTrigger {
@@ -24,6 +30,7 @@ impl AutomationTrigger {
         match self {
             Self::Chat => "chat",
             Self::Webhook => "webhook",
+            Self::Internal => "internal",
         }
     }
 
@@ -31,8 +38,50 @@ impl AutomationTrigger {
         match value.trim() {
             "" | "chat" => Ok(Self::Chat),
             "webhook" => Ok(Self::Webhook),
+            "internal" => Ok(Self::Internal),
             other => anyhow::bail!("Unsupported automation trigger: {other}"),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InternalEvent {
+    pub event_type: String,
+    pub external_id: String,
+    pub payload: Value,
+}
+
+impl InternalEvent {
+    pub fn new(event_type: impl Into<String>, external_id: impl Into<String>, payload: Value) -> Self {
+        Self {
+            event_type: event_type.into(),
+            external_id: external_id.into(),
+            payload,
+        }
+    }
+
+    pub fn from_test_payload(body: String) -> Result<Self> {
+        let trimmed = body.trim();
+        let value: Value = if trimmed.is_empty() {
+            serde_json::json!({ "type": "stream.started", "targets": [] })
+        } else {
+            serde_json::from_str(trimmed).context("Test internal event must be valid JSON")?
+        };
+        let obj = value
+            .as_object()
+            .context("Test internal event must be a JSON object")?;
+        let event_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("stream.started")
+            .to_owned();
+        Ok(Self {
+            event_type,
+            external_id: "test-internal".to_owned(),
+            payload: value,
+        })
     }
 }
 
@@ -123,22 +172,28 @@ fn hash_body(body: &[u8]) -> String {
     out
 }
 
-/// Owns live execution and the shared alert schedule.
+/// Owns live execution, outbound webhook delivery, and the shared alert schedule.
 #[derive(Clone)]
 pub struct AutomationEngine {
     db: toasty::Db,
-    status: tokio::sync::watch::Receiver<crate::server::preview::StreamStatus>,
+    status: watch::Receiver<crate::server::preview::StreamStatus>,
+    config: watch::Receiver<Arc<AppConfig>>,
+    http_client: Client,
     queue: alerts::AlertQueue,
 }
 
 impl AutomationEngine {
     pub fn new(
         db: toasty::Db,
-        status: tokio::sync::watch::Receiver<crate::server::preview::StreamStatus>,
+        status: watch::Receiver<crate::server::preview::StreamStatus>,
+        config: watch::Receiver<Arc<AppConfig>>,
+        http_client: Client,
     ) -> Self {
         Self {
             db: db.clone(),
             status,
+            config,
+            http_client,
             queue: alerts::AlertQueue::new(db),
         }
     }
@@ -147,13 +202,21 @@ impl AutomationEngine {
         self.queue.subscribe()
     }
 
+    fn current_variables(&self) -> runtime::ScriptVariables {
+        let (vars, secrets) = self.config.borrow().split_event_variables();
+        runtime::ScriptVariables { vars, secrets }
+    }
+
     pub async fn test_draft(
         &self,
         trigger: AutomationTrigger,
         pattern: String,
         script: String,
         text: String,
+        send_outbound: bool,
     ) -> Result<Option<DraftResult>> {
+        let variables = self.current_variables();
+        let variables_for_eval = variables.clone();
         let result = tokio::task::spawn_blocking(move || {
             let definition = AutomationDefinition {
                 name: "Test".into(),
@@ -175,11 +238,15 @@ impl AutomationEngine {
                         avatar_url: None,
                         sent_at: None,
                     };
-                    runtime::test_message(&definition, &message)
+                    runtime::test_message(&definition, &message, &variables_for_eval)
                 }
                 AutomationTrigger::Webhook => {
                     let webhook = IncomingWebhook::from_test_payload(text);
-                    runtime::test_webhook(&definition, &webhook)
+                    runtime::test_webhook(&definition, &webhook, &variables_for_eval)
+                }
+                AutomationTrigger::Internal => {
+                    let event = InternalEvent::from_test_payload(text)?;
+                    runtime::test_internal_event(&definition, &event, &variables_for_eval)
                 }
             }
         })
@@ -197,7 +264,31 @@ impl AutomationEngine {
                 },
             )
         };
-        Ok(Some(DraftResult { result, preview }))
+        let outbound_preview: Vec<runtime::OutboundRequest> = result
+            .outbound
+            .iter()
+            .map(|req| req.redacted(&variables.secrets))
+            .collect();
+        let outbound_delivery = if send_outbound && !result.outbound.is_empty() {
+            let mut results = Vec::with_capacity(result.outbound.len());
+            for request in &result.outbound {
+                let res = send_outbound_request(&self.http_client, request)
+                    .await
+                    .map_err(|error| {
+                        runtime::scrub_secrets(&format!("{error:#}"), &variables.secrets)
+                    });
+                results.push(res);
+            }
+            Some(results)
+        } else {
+            None
+        };
+        Ok(Some(DraftResult {
+            result,
+            preview,
+            outbound_preview,
+            outbound_delivery,
+        }))
     }
 
     pub async fn process_message(
@@ -210,14 +301,10 @@ impl AutomationEngine {
         if self.status.borrow().state != crate::server::preview::StreamState::Live {
             return Ok(Some(ProcessOutcome::empty()));
         }
-        let mut outcome = process(&self.db, message).await?;
-        if let Err(error) = self
-            .queue
-            .enqueue(std::mem::take(&mut outcome.alerts))
-            .await
-        {
-            tracing::warn!("Could not queue committed automation alerts: {error:#}");
-        }
+        let variables = self.current_variables();
+        let mut outcome = process(&self.db, message, &variables).await?;
+        self.dispatch_side_effects(&mut outcome, variables.secrets)
+            .await;
         Ok(Some(outcome))
     }
 
@@ -231,7 +318,32 @@ impl AutomationEngine {
         if self.status.borrow().state != crate::server::preview::StreamState::Live {
             return Ok(Some(ProcessOutcome::empty()));
         }
-        let mut outcome = process_webhook(&self.db, webhook).await?;
+        let variables = self.current_variables();
+        let mut outcome = process_webhook(&self.db, webhook, &variables).await?;
+        self.dispatch_side_effects(&mut outcome, variables.secrets)
+            .await;
+        Ok(Some(outcome))
+    }
+
+    pub async fn process_internal_event(
+        &self,
+        event: &InternalEvent,
+    ) -> Result<Option<ProcessOutcome>> {
+        if was_internal_event_processed(&self.db, event).await? {
+            return Ok(None);
+        }
+        let variables = self.current_variables();
+        let mut outcome = process_internal_event(&self.db, event, &variables).await?;
+        self.dispatch_side_effects(&mut outcome, variables.secrets)
+            .await;
+        Ok(Some(outcome))
+    }
+
+    async fn dispatch_side_effects(
+        &self,
+        outcome: &mut ProcessOutcome,
+        secrets: BTreeMap<String, String>,
+    ) {
         if let Err(error) = self
             .queue
             .enqueue(std::mem::take(&mut outcome.alerts))
@@ -239,13 +351,92 @@ impl AutomationEngine {
         {
             tracing::warn!("Could not queue committed automation alerts: {error:#}");
         }
-        Ok(Some(outcome))
+        let pending = std::mem::take(&mut outcome.outbound);
+        if !pending.is_empty() {
+            let client = self.http_client.clone();
+            let db = self.db.clone();
+            tokio::spawn(async move {
+                deliver_pending_outbound(db, client, pending, secrets).await;
+            });
+        }
     }
 }
 
 pub struct DraftResult {
     pub result: runtime::ScriptResult,
     pub preview: Option<Result<usize>>,
+    pub outbound_preview: Vec<runtime::OutboundRequest>,
+    pub outbound_delivery: Option<Vec<std::result::Result<(), String>>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingOutbound {
+    pub run_id: u64,
+    pub requests: Vec<runtime::OutboundRequest>,
+}
+
+async fn send_outbound_request(client: &Client, request: &runtime::OutboundRequest) -> Result<()> {
+    let url = request.url.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::config::validate_outbound_url(&url, &["http", "https"], "Outbound webhook")
+    })
+    .await??;
+    let mut builder = client
+        .post(&request.url)
+        .timeout(Duration::from_secs(10))
+        .json(&request.body);
+    for (name, value) in &request.headers {
+        builder = builder.header(name, value);
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|error| error.without_url())
+        .context("Outbound webhook request failed")?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "Outbound webhook returned HTTP {}",
+        response.status()
+    );
+    Ok(())
+}
+
+async fn deliver_pending_outbound(
+    db: toasty::Db,
+    client: Client,
+    pending: Vec<PendingOutbound>,
+    secrets: BTreeMap<String, String>,
+) {
+    for batch in pending {
+        let mut errors = Vec::new();
+        for request in &batch.requests {
+            if let Err(error) = send_outbound_request(&client, request).await {
+                let msg = runtime::scrub_secrets(&format!("{error:#}"), &secrets);
+                tracing::warn!(run_id = batch.run_id, error = %msg, "Automation outbound webhook failed");
+                errors.push(msg);
+            }
+        }
+        if !errors.is_empty() {
+            let combined: String = errors.join("; ").chars().take(4096).collect();
+            let mut db = db.clone();
+            if let Ok(Some(mut row)) =
+                StoredRun::filter(StoredRun::fields().id().eq(batch.run_id))
+                    .first()
+                    .exec(&mut db)
+                    .await
+            {
+                let next_error = if row.error.is_empty() {
+                    combined
+                } else {
+                    format!("{}; {combined}", row.error)
+                        .chars()
+                        .take(4096)
+                        .collect()
+                };
+                let _ = row.update().error(next_error).exec(&mut db).await;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,7 +571,7 @@ pub async fn save(
     mut definition: AutomationDefinition,
 ) -> Result<()> {
     definition.name = definition.name.trim().to_string();
-    if definition.trigger == AutomationTrigger::Webhook {
+    if definition.trigger != AutomationTrigger::Chat {
         definition.consume = false;
     }
     // Validate on the blocking pool as scripts and regular expressions are compiled here.
@@ -454,7 +645,7 @@ pub async fn validate_definitions(
     );
     for definition in &mut definitions {
         definition.name = definition.name.trim().to_string();
-        if definition.trigger == AutomationTrigger::Webhook {
+        if definition.trigger != AutomationTrigger::Chat {
             definition.consume = false;
         }
     }
@@ -596,6 +787,22 @@ pub async fn was_webhook_processed(db: &toasty::Db, webhook: &IncomingWebhook) -
     .is_some())
 }
 
+pub async fn was_internal_event_processed(
+    db: &toasty::Db,
+    event: &InternalEvent,
+) -> Result<bool> {
+    Ok(StoredRun::filter(
+        StoredRun::fields()
+            .source()
+            .eq("internal")
+            .and(StoredRun::fields().external_id().eq(&event.external_id)),
+    )
+    .first()
+    .exec(&mut db.clone())
+    .await?
+    .is_some())
+}
+
 fn webhook_run_source(platform: &str) -> String {
     format!("webhook:{platform}")
 }
@@ -606,6 +813,7 @@ pub struct ProcessOutcome {
     pub failed: u64,
     pub consumed: bool,
     pub alerts: Vec<alerts::Alert>,
+    pub outbound: Vec<PendingOutbound>,
 }
 
 impl ProcessOutcome {
@@ -616,23 +824,22 @@ impl ProcessOutcome {
             failed: 0,
             consumed: false,
             alerts: Vec::new(),
+            outbound: Vec::new(),
         }
     }
 }
 
 /// The actor calls this only while Live. All matching scripts run in ID order.
 /// Successful state changes and all execution records commit together.
-pub async fn process(db: &toasty::Db, message: &IncomingChatMessage) -> Result<ProcessOutcome> {
+pub async fn process(
+    db: &toasty::Db,
+    message: &IncomingChatMessage,
+    variables: &runtime::ScriptVariables,
+) -> Result<ProcessOutcome> {
     let media_db = db.clone();
     let mut db = db.clone();
     let mut tx = db.transaction().await?;
-    let mut outcome = ProcessOutcome {
-        executed: false,
-        succeeded: 0,
-        failed: 0,
-        consumed: false,
-        alerts: Vec::new(),
-    };
+    let mut outcome = ProcessOutcome::empty();
     let rules = StoredAutomation::filter(StoredAutomation::fields().enabled().eq(true))
         .order_by(StoredAutomation::fields().id().asc())
         .exec(&mut tx)
@@ -660,9 +867,18 @@ pub async fn process(db: &toasty::Db, message: &IncomingChatMessage) -> Result<P
         };
         let script = rule.script.clone();
         let incoming = message.clone();
+        let variables_clone = variables.clone();
         let now = now_unix_ms();
         let result = tokio::task::spawn_blocking(move || {
-            runtime::evaluate(&script, &incoming, captures, state, viewer, now)
+            runtime::evaluate(
+                &script,
+                &incoming,
+                captures,
+                state,
+                viewer,
+                &variables_clone,
+                now,
+            )
         })
         .await?;
         let result = match result {
@@ -671,7 +887,7 @@ pub async fn process(db: &toasty::Db, message: &IncomingChatMessage) -> Result<P
                 .map(|()| result),
             Err(error) => Err(error),
         };
-        let (output, error) = match result {
+        let (output, error, outbound) = match result {
             Ok(result) => {
                 save_data(&mut tx, rule.id, "global", result.state).await?;
                 if let Some(key) = viewer_key {
@@ -679,11 +895,15 @@ pub async fn process(db: &toasty::Db, message: &IncomingChatMessage) -> Result<P
                 }
                 outcome.alerts.extend(result.alerts);
                 outcome.consumed |= rule.consume;
-                (result.output, String::new())
+                (result.output, String::new(), result.outbound)
             }
             Err(error) => (
                 String::new(),
-                error.to_string().chars().take(4096).collect(),
+                runtime::scrub_secrets(&error.to_string(), &variables.secrets)
+                    .chars()
+                    .take(4096)
+                    .collect(),
+                Vec::new(),
             ),
         };
         if error.is_empty() {
@@ -691,7 +911,7 @@ pub async fn process(db: &toasty::Db, message: &IncomingChatMessage) -> Result<P
         } else {
             outcome.failed += 1;
         }
-        toasty::create!(StoredRun {
+        let stored_run = toasty::create!(StoredRun {
             automation_id: rule.id,
             automation_name: rule.name,
             source: message.source.to_string(),
@@ -703,6 +923,12 @@ pub async fn process(db: &toasty::Db, message: &IncomingChatMessage) -> Result<P
         })
         .exec(&mut tx)
         .await?;
+        if !outbound.is_empty() {
+            outcome.outbound.push(PendingOutbound {
+                run_id: stored_run.id,
+                requests: outbound,
+            });
+        }
         outcome.executed = true;
     }
     tx.commit().await?;
@@ -711,7 +937,11 @@ pub async fn process(db: &toasty::Db, message: &IncomingChatMessage) -> Result<P
 
 /// Runs all matching enabled webhook automations in ID order.
 /// Successful state changes and all execution records commit together.
-pub async fn process_webhook(db: &toasty::Db, webhook: &IncomingWebhook) -> Result<ProcessOutcome> {
+pub async fn process_webhook(
+    db: &toasty::Db,
+    webhook: &IncomingWebhook,
+    variables: &runtime::ScriptVariables,
+) -> Result<ProcessOutcome> {
     let media_db = db.clone();
     let mut db = db.clone();
     let mut tx = db.transaction().await?;
@@ -737,9 +967,10 @@ pub async fn process_webhook(db: &toasty::Db, webhook: &IncomingWebhook) -> Resu
         let state = load_data(&mut tx, rule.id, "global").await?;
         let script = rule.script.clone();
         let incoming = webhook.clone();
+        let variables_clone = variables.clone();
         let now = now_unix_ms();
         let result = tokio::task::spawn_blocking(move || {
-            runtime::evaluate_webhook(&script, &incoming, matched, state, now)
+            runtime::evaluate_webhook(&script, &incoming, matched, state, &variables_clone, now)
         })
         .await?;
         let result = match result {
@@ -748,15 +979,19 @@ pub async fn process_webhook(db: &toasty::Db, webhook: &IncomingWebhook) -> Resu
                 .map(|()| result),
             Err(error) => Err(error),
         };
-        let (output, error) = match result {
+        let (output, error, outbound) = match result {
             Ok(result) => {
                 save_data(&mut tx, rule.id, "global", result.state).await?;
                 outcome.alerts.extend(result.alerts);
-                (result.output, String::new())
+                (result.output, String::new(), result.outbound)
             }
             Err(error) => (
                 String::new(),
-                error.to_string().chars().take(4096).collect(),
+                runtime::scrub_secrets(&error.to_string(), &variables.secrets)
+                    .chars()
+                    .take(4096)
+                    .collect(),
+                Vec::new(),
             ),
         };
         if error.is_empty() {
@@ -764,7 +999,7 @@ pub async fn process_webhook(db: &toasty::Db, webhook: &IncomingWebhook) -> Resu
         } else {
             outcome.failed += 1;
         }
-        toasty::create!(StoredRun {
+        let stored_run = toasty::create!(StoredRun {
             automation_id: rule.id,
             automation_name: rule.name,
             source: run_source.clone(),
@@ -776,6 +1011,94 @@ pub async fn process_webhook(db: &toasty::Db, webhook: &IncomingWebhook) -> Resu
         })
         .exec(&mut tx)
         .await?;
+        if !outbound.is_empty() {
+            outcome.outbound.push(PendingOutbound {
+                run_id: stored_run.id,
+                requests: outbound,
+            });
+        }
+        outcome.executed = true;
+    }
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Runs all matching enabled internal-event automations in ID order (regardless of live state).
+pub async fn process_internal_event(
+    db: &toasty::Db,
+    event: &InternalEvent,
+    variables: &runtime::ScriptVariables,
+) -> Result<ProcessOutcome> {
+    let media_db = db.clone();
+    let mut db = db.clone();
+    let mut tx = db.transaction().await?;
+    let mut outcome = ProcessOutcome::empty();
+    let rules = StoredAutomation::filter(StoredAutomation::fields().enabled().eq(true))
+        .order_by(StoredAutomation::fields().id().asc())
+        .exec(&mut tx)
+        .await?;
+    for rule in rules {
+        if AutomationTrigger::parse(&rule.trigger).unwrap_or_default()
+            != AutomationTrigger::Internal
+        {
+            continue;
+        }
+        let Some(matched) = runtime::match_internal_event(&rule.pattern, event)? else {
+            continue;
+        };
+        let state = load_data(&mut tx, rule.id, "global").await?;
+        let script = rule.script.clone();
+        let incoming = event.clone();
+        let variables_clone = variables.clone();
+        let now = now_unix_ms();
+        let result = tokio::task::spawn_blocking(move || {
+            runtime::evaluate_internal(&script, &incoming, matched, state, &variables_clone, now)
+        })
+        .await?;
+        let result = match result {
+            Ok(result) => alerts::validate_media(&media_db, &result.alerts)
+                .await
+                .map(|()| result),
+            Err(error) => Err(error),
+        };
+        let (output, error, outbound) = match result {
+            Ok(result) => {
+                save_data(&mut tx, rule.id, "global", result.state).await?;
+                outcome.alerts.extend(result.alerts);
+                (result.output, String::new(), result.outbound)
+            }
+            Err(error) => (
+                String::new(),
+                runtime::scrub_secrets(&error.to_string(), &variables.secrets)
+                    .chars()
+                    .take(4096)
+                    .collect(),
+                Vec::new(),
+            ),
+        };
+        if error.is_empty() {
+            outcome.succeeded += 1;
+        } else {
+            outcome.failed += 1;
+        }
+        let stored_run = toasty::create!(StoredRun {
+            automation_id: rule.id,
+            automation_name: rule.name,
+            source: "internal".to_owned(),
+            external_id: event.external_id.clone(),
+            author: event.event_type.clone(),
+            output,
+            error,
+            received_at_unix_ms: now,
+        })
+        .exec(&mut tx)
+        .await?;
+        if !outbound.is_empty() {
+            outcome.outbound.push(PendingOutbound {
+                run_id: stored_run.id,
+                requests: outbound,
+            });
+        }
         outcome.executed = true;
     }
     tx.commit().await?;
