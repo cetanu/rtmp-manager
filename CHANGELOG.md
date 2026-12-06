@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.15](https://github.com/cetanu/rtmp-manager/compare/v0.12.14...v0.12.15) - 2026-12-06
+
+### Added
+
+- memory is viewable on events page
+- add scripting ref to events page
+- notifications for more things + its own page
+- *(media)* remove file capacity limit and refine upload header
+- WIP: notifications for multiple thingies
+
+### Fixed
+
+- fill the viewport on the Logs page
+
+### Other
+
+- formatting
+- offload backup passphrase PBKDF2 work to the blocking pool
+- build target bitrate series in one pass per metrics update
+- stream HLS preview segments with bounded response buffering
+- load webhook audit payload details on demand when inspected
+- update live log viewer incrementally and coalesce bursts
+- load and refresh automation memory inspector only when open and relevant
+- *(alerts)* serve conditional alert media requests from stored ETag metadata
+- restrict alert metadata queries to referenced media
+- reuse compiled automation matchers, scripts, and Rhai engine across events
+- *(chat)* expire spam window keys incrementally in insertion order
+- *(overlay)* stream incremental chat appends via shared overlay hub
+- *(srt)* reject connections promptly before handshake when FFmpeg slots are full
+- release SRT bridge resources when FFmpeg closes stdin
+- bound preview restarts when FFmpeg repeatedly exits
+- bound shutdown time across relay targets
+- bound chat seen ID retention maintenance
+- add perf tasks to look into
+- add benchmark skeleton
+- formatting
+- misc, see body
+- combine automations and notifications into events page
+- font adjustments and consistency
+
 ## [0.12.14](https://github.com/cetanu/rtmp-manager/compare/v0.12.13...v0.12.14) - 2026-12-04
 
 ### Fixed
