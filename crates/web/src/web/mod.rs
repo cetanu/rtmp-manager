@@ -232,7 +232,16 @@ async fn media_page(cx: &Cx) -> Result<impl View> {
 
 #[component]
 async fn events_content(cx: &Cx) -> Result<impl View> {
-    Ok(view! { crate::web::components::chat_automations::chat_automations() })
+    Ok(view! {
+        <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+            <div class="min-w-0">
+                crate::web::components::chat_automations::chat_automations()
+            </div>
+            <div class="min-w-0">
+                crate::web::components::scripting_reference::scripting_reference()
+            </div>
+        </div>
+    })
 }
 
 #[page(
@@ -1299,6 +1308,14 @@ mod tests {
             assert!(html.contains("id=\"chat-automations\""));
             assert!(html.contains("data-variables-button"));
             assert!(html.contains("No variables configured."));
+            assert!(html.contains("lg:grid-cols-2"));
+            assert!(html.contains("id=\"scripting-reference\""));
+            assert!(html.contains("id=\"scripting-reference-body\""));
+            assert!(html.contains("aria-expanded=\"true\""));
+            assert!(html.contains("overlay.show"));
+            assert!(html.contains("discord.send"));
+            assert!(html.contains("http.post"));
+            assert!(html.contains("stream.started"));
         })
         .await
         .unwrap();

@@ -30,9 +30,32 @@ def check_automations(browser, base_url, viewport):
     try:
         page.goto(base_url + "/events")
         panel = page.locator("#chat-automations")
+        reference = page.locator("#scripting-reference")
+        reference_body = page.locator("#scripting-reference-body")
         # Automations sit on Events with the Variables button inside;
         # execution log and webhook audit live on Logs.
         expect(panel.get_by_role("button", name="Variables", exact=True)).to_be_visible()
+        expect(reference).to_be_visible()
+        expect(reference_body).to_be_visible()
+        panel_box = panel.bounding_box()
+        ref_box = reference.bounding_box()
+        if viewport["width"] >= 1024:
+            # Split side-by-side in two roughly equal halves on wide screens.
+            assert panel_box["x"] + panel_box["width"] <= ref_box["x"] + 1
+            assert abs(panel_box["width"] - ref_box["width"]) < 4
+            expect(reference.get_by_role("button", name="Collapse", exact=True)).to_be_hidden()
+        else:
+            # Stacked and collapsible on small screens, expanded by default.
+            assert panel_box["y"] + panel_box["height"] <= ref_box["y"] + 1
+            toggle_ref = reference.get_by_role("button", name="Collapse", exact=True)
+            expect(toggle_ref).to_be_visible()
+            expect(toggle_ref).to_have_attribute("aria-expanded", "true")
+            toggle_ref.click()
+            expect(reference_body).to_be_hidden()
+            expand_ref = reference.get_by_role("button", name="Expand", exact=True)
+            expect(expand_ref).to_have_attribute("aria-expanded", "false")
+            expand_ref.click()
+            expect(reference_body).to_be_visible()
         expect(page.locator("#webhook-audit")).to_have_count(0)
         expect(panel.locator("[data-automation-log]")).to_have_count(0)
         logs_page = context.new_page()

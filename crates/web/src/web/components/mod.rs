@@ -13,6 +13,7 @@ pub mod event_variables;
 pub mod log_viewer;
 pub mod metrics;
 pub mod publishing_controls;
+pub mod scripting_reference;
 pub mod server_settings;
 pub mod stream_preview;
 pub mod targets;
