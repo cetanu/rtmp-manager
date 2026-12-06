@@ -5,10 +5,11 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_valid::Validate;
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use toasty::Executor;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -1028,11 +1029,114 @@ enum ChatCommand {
     ExpirePollResults,
 }
 
+pub type SpamKey = (Source, String, String);
+
+/// Tracks recently accepted chat messages within a configurable time window
+/// to suppress duplicate spam without scanning all active entries on each arrival.
+///
+/// Expects non-decreasing `Instant` timestamps (monotonic clock).
+#[derive(Debug, Clone)]
+pub struct SpamWindow {
+    active: HashSet<Arc<SpamKey>>,
+    expiry_order: VecDeque<(Instant, Arc<SpamKey>)>,
+    window: Duration,
+}
+
+impl SpamWindow {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            active: HashSet::new(),
+            expiry_order: VecDeque::new(),
+            window,
+        }
+    }
+
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
+    pub fn set_window(&mut self, window: Duration) {
+        self.window = window;
+    }
+
+    pub fn len(&self) -> usize {
+        self.active.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    pub fn key_for(message: &IncomingChatMessage) -> SpamKey {
+        let identity = message
+            .user_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| format!("id:{id}"))
+            .unwrap_or_else(|| format!("name:{}", message.author.trim().to_lowercase()));
+        (message.source, identity, message.text.trim().to_lowercase())
+    }
+
+    /// Expires entries outside the configured window as of `now`, returning the
+    /// number of entries examined.
+    pub fn expire(&mut self, now: Instant) -> usize {
+        if let Some((newest_seen, _)) = self.expiry_order.back()
+            && now.saturating_duration_since(*newest_seen) >= self.window
+        {
+            let expired = self.expiry_order.len();
+            self.expiry_order.clear();
+            self.active.clear();
+            return expired;
+        }
+
+        let mut examined = 0;
+        while let Some((seen, _)) = self.expiry_order.front() {
+            examined += 1;
+            if now.saturating_duration_since(*seen) < self.window {
+                break;
+            }
+            if let Some((_, key)) = self.expiry_order.pop_front() {
+                self.active.remove(&key);
+            }
+        }
+        examined
+    }
+
+    /// Expires stale entries as of `now` and returns whether `key` is currently
+    /// active in the spam window.
+    pub fn check_duplicate(&mut self, key: &SpamKey, now: Instant) -> bool {
+        self.expire(now);
+        self.active.contains(key)
+    }
+
+    /// Records `key` as accepted at `now` without refreshing an already-active entry.
+    pub fn record(&mut self, key: SpamKey, now: Instant) {
+        if self.active.contains(&key) {
+            return;
+        }
+        let key = Arc::new(key);
+        self.active.insert(Arc::clone(&key));
+        self.expiry_order.push_back((now, key));
+    }
+
+    /// Checks whether `key` is a duplicate as of `now`, recording it if fresh.
+    /// Returns `(admitted, keys_examined)`.
+    pub fn admit(&mut self, key: SpamKey, now: Instant) -> (bool, usize) {
+        let examined = self.expire(now);
+        if self.active.contains(&key) {
+            return (false, examined);
+        }
+        let key = Arc::new(key);
+        self.active.insert(Arc::clone(&key));
+        self.expiry_order.push_back((now, key));
+        (true, examined)
+    }
+}
+
 /// Actor owning chat queue storage and background platform workers exclusively without mutexes.
 struct ChatActor {
     inbox: ChatInbox,
-    recent_messages: std::collections::HashMap<(Source, String, String), std::time::Instant>,
-    spam_window: Duration,
+    spam_window: SpamWindow,
     automation: automations::AutomationEngine,
     twitch_task: Option<JoinHandle<()>>,
     youtube_task: Option<JoinHandle<()>>,
@@ -1294,22 +1398,14 @@ impl ChatActor {
         if message_seen(&mut self.inbox.database.clone(), &message).await? {
             return Ok(EnqueueOutcome::Duplicate);
         }
-        let now = std::time::Instant::now();
-        self.recent_messages
-            .retain(|_, seen| now.duration_since(*seen) < self.spam_window);
-        let identity = message
-            .user_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .map(|id| format!("id:{id}"))
-            .unwrap_or_else(|| format!("name:{}", message.author.trim().to_lowercase()));
-        let key = (message.source, identity, message.text.trim().to_lowercase());
-        if self.recent_messages.contains_key(&key) {
+        let now = Instant::now();
+        let key = SpamWindow::key_for(&message);
+        if self.spam_window.check_duplicate(&key, now) {
             return Ok(EnqueueOutcome::Duplicate);
         }
         let outcome = self.handle_new_message(message, metrics).await?;
         if outcome != EnqueueOutcome::Duplicate {
-            self.recent_messages.insert(key, now);
+            self.spam_window.record(key, now);
         }
         Ok(outcome)
     }
@@ -1545,7 +1641,8 @@ impl ChatActor {
             .inbox
             .apply_queue_settings(chat.queue_mode, chat.queue_capacity)
             .await?;
-        self.spam_window = Duration::from_secs(chat.spam_window_secs);
+        self.spam_window
+            .set_window(Duration::from_secs(chat.spam_window_secs));
         if overlay_changed {
             self.notify_overlay_reset();
         }
@@ -1850,8 +1947,7 @@ impl ChatHandle {
 
         let actor = ChatActor {
             inbox,
-            recent_messages: Default::default(),
-            spam_window: Duration::from_secs(30),
+            spam_window: SpamWindow::new(Duration::from_secs(30)),
             automation,
             twitch_task: None,
             youtube_task: None,
@@ -2434,8 +2530,7 @@ mod tests {
         .await
         .unwrap();
         let mut actor = ChatActor {
-            recent_messages: Default::default(),
-            spam_window: Duration::from_secs(30),
+            spam_window: SpamWindow::new(Duration::from_secs(30)),
             automation: automations::AutomationEngine::new(
                 inbox.database.clone(),
                 watch::channel(crate::server::preview::StreamStatus {
@@ -2877,5 +2972,188 @@ mod tests {
                 PollVoteOutcome::Duplicate
             ));
         }
+    }
+
+    #[test]
+    fn spam_window_key_preserves_source_identity_and_text_normalization() {
+        let mut with_user_id = message("twitch", "1", "  Hello WORLD  ");
+        with_user_id.author = "Alice".into();
+        with_user_id.user_id = Some("uid-42".into());
+
+        let mut same_user_renamed = message("twitch", "2", "hello world");
+        same_user_renamed.author = "AliceRenamed".into();
+        same_user_renamed.user_id = Some("uid-42".into());
+
+        assert_eq!(
+            SpamWindow::key_for(&with_user_id),
+            SpamWindow::key_for(&same_user_renamed)
+        );
+        assert_eq!(
+            SpamWindow::key_for(&with_user_id),
+            (Source::Twitch, "id:uid-42".into(), "hello world".into())
+        );
+
+        let mut blank_user_id = message("twitch", "3", "  Hi ");
+        blank_user_id.author = "  BoB ".into();
+        blank_user_id.user_id = Some("   ".into());
+        assert_eq!(
+            SpamWindow::key_for(&blank_user_id),
+            (Source::Twitch, "name:bob".into(), "hi".into())
+        );
+
+        let mut different_source = blank_user_id.clone();
+        different_source.source = Source::YouTube;
+        assert_ne!(
+            SpamWindow::key_for(&blank_user_id),
+            SpamWindow::key_for(&different_source)
+        );
+    }
+
+    #[test]
+    fn spam_window_expires_incrementally_and_preserves_window_boundary() {
+        let base = Instant::now();
+        let window_dur = Duration::from_secs(30);
+        let mut window = SpamWindow::new(window_dur);
+
+        for idx in 0..1_000usize {
+            let key = (Source::Twitch, format!("id:{idx}"), format!("msg-{idx}"));
+            let (admitted, examined) = window.admit(key, base + Duration::from_millis(idx as u64));
+            assert!(admitted);
+            assert!(
+                examined <= 1,
+                "steady-state admission before expiry should inspect at most 1 entry, got {examined}"
+            );
+        }
+        assert_eq!(window.len(), 1_000);
+
+        // 1ns before the oldest key (idx=0 at base) expires: still duplicate, inspects only 1 key.
+        let oldest_key = (Source::Twitch, "id:0".into(), "msg-0".into());
+        let (admitted, examined) = window.admit(
+            oldest_key.clone(),
+            base + window_dur - Duration::from_nanos(1),
+        );
+        assert!(!admitted);
+        assert_eq!(examined, 1);
+        assert_eq!(window.len(), 1_000);
+
+        // Exactly at the window boundary: oldest key expires and is re-admitted.
+        let (admitted, examined) = window.admit(oldest_key, base + window_dur);
+        assert!(admitted);
+        assert_eq!(examined, 2); // idx=0 popped, idx=1 stopped the scan
+        assert_eq!(window.len(), 1_000);
+        assert_eq!(window.active.len(), window.expiry_order.len());
+
+        // Advance so idx=1..=250 expire together (250 keys).
+        let (admitted, examined) = window.admit(
+            (Source::Twitch, "id:fresh".into(), "fresh".into()),
+            base + window_dur + Duration::from_millis(250),
+        );
+        assert!(admitted);
+        assert_eq!(examined, 251); // 250 expired + 1 non-expired front
+        assert_eq!(window.len(), 751);
+        assert_eq!(window.active.len(), window.expiry_order.len());
+    }
+
+    #[test]
+    fn spam_window_duplicates_do_not_refresh_timestamp() {
+        let base = Instant::now();
+        let window_dur = Duration::from_secs(30);
+        let mut window = SpamWindow::new(window_dur);
+        let key = (Source::Twitch, "id:1".into(), "repeat me".into());
+
+        assert!(window.admit(key.clone(), base).0);
+
+        // Repeated arrivals at t=15s and t=29s are rejected and must not refresh timestamp.
+        assert!(!window.admit(key.clone(), base + Duration::from_secs(15)).0);
+        assert!(!window.admit(key.clone(), base + Duration::from_secs(29)).0);
+        // Even calling record directly on an active key must not refresh or duplicate it.
+        window.record(key.clone(), base + Duration::from_secs(29));
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.expiry_order.len(), 1);
+
+        // At t=30s (exact original expiry), the key expires and is admitted again.
+        assert!(window.admit(key, base + window_dur).0);
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.expiry_order.len(), 1);
+    }
+
+    #[test]
+    fn spam_window_handles_runtime_window_changes_and_zero_window() {
+        let base = Instant::now();
+        let mut window = SpamWindow::new(Duration::from_secs(30));
+
+        let k1 = (Source::Twitch, "id:1".into(), "one".into());
+        let k2 = (Source::Twitch, "id:2".into(), "two".into());
+        let k3 = (Source::Twitch, "id:3".into(), "three".into());
+
+        assert!(window.admit(k1.clone(), base).0);
+        assert!(window.admit(k2.clone(), base + Duration::from_secs(5)).0);
+        assert!(window.admit(k3.clone(), base + Duration::from_secs(15)).0);
+
+        // Shrink window to 10s at t=20s: k1 (age 20s) and k2 (age 15s) expire, k3 (age 5s) stays.
+        window.set_window(Duration::from_secs(10));
+        assert!(!window.check_duplicate(&k1, base + Duration::from_secs(20)));
+        assert!(!window.check_duplicate(&k2, base + Duration::from_secs(20)));
+        assert!(window.check_duplicate(&k3, base + Duration::from_secs(20)));
+        assert_eq!(window.len(), 1);
+
+        // Grow window to 60s: k3 (inserted at t=15s) remains active at t=40s (age 25s < 60s).
+        window.set_window(Duration::from_secs(60));
+        assert!(window.check_duplicate(&k3, base + Duration::from_secs(40)));
+        assert_eq!(window.len(), 1);
+
+        // Shrink window to 0s: everything expires immediately and duplicates are never suppressed.
+        window.set_window(Duration::ZERO);
+        assert!(!window.check_duplicate(&k3, base + Duration::from_secs(40)));
+        assert!(window.is_empty());
+        assert!(window.admit(k3.clone(), base + Duration::from_secs(40)).0);
+        assert!(window.admit(k3, base + Duration::from_secs(40)).0);
+    }
+
+    #[test]
+    fn spam_window_evicts_expiring_bursts_without_retaining_stale_keys() {
+        let base = Instant::now();
+        let window_dur = Duration::from_secs(30);
+        let mut window = SpamWindow::new(window_dur);
+
+        // Burst 1: 1,000 keys at t=0..1s.
+        for idx in 0..1_000usize {
+            let key = (Source::Twitch, format!("id:b1-{idx}"), "burst".into());
+            assert!(
+                window
+                    .admit(key, base + Duration::from_millis(idx as u64))
+                    .0
+            );
+        }
+        // Burst 2: 500 keys at t=20s..20.5s.
+        for idx in 0..500usize {
+            let key = (Source::YouTube, format!("id:b2-{idx}"), "burst".into());
+            assert!(
+                window
+                    .admit(
+                        key,
+                        base + Duration::from_secs(20) + Duration::from_millis(idx as u64)
+                    )
+                    .0
+            );
+        }
+        assert_eq!(window.len(), 1_500);
+        assert_eq!(window.expiry_order.len(), 1_500);
+
+        // At t=31s, all of burst 1 expires together; burst 2 remains intact.
+        let probe = (Source::Kick, "id:probe".into(), "probe".into());
+        let (admitted, examined) = window.admit(probe, base + Duration::from_secs(31));
+        assert!(admitted);
+        assert_eq!(examined, 1_001);
+        assert_eq!(window.len(), 501);
+        assert_eq!(window.expiry_order.len(), 501);
+
+        // At t=62s, all remaining entries expire together via the whole-window clear path.
+        let after = (Source::X, "id:after".into(), "after".into());
+        let (admitted, examined) = window.admit(after, base + Duration::from_secs(62));
+        assert!(admitted);
+        assert_eq!(examined, 501);
+        assert_eq!(window.len(), 1);
+        assert_eq!(window.expiry_order.len(), 1);
     }
 }
