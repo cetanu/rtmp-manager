@@ -38,7 +38,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                             data-media-form=""
                             class="group relative"
                         >
-                            <label class=(primary.clone()) for="alert-media-upload">
+                            <label class=(outline.clone()) for="alert-media-upload">
                                 "Upload"
                             </label>
                             <input
@@ -70,9 +70,6 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                     </div>
                 )
                 card_content(
-                    <p class="hud-description mb-4">
-                        "Set the OBS browser source to your stream canvas size. Choose Position on an image or video to drag and size it on a 16:9 canvas, then copy the generated script. Coordinates remain percentages of the canvas."
-                    </p>
                     <section
                         data-position-editor=""
                         class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 p-4"
@@ -139,7 +136,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                     <button
                                         type="button"
                                         data-editor-copy=""
-                                        class=(primary.clone())
+                                        class=(primary)
                                     >
                                         "Copy script"
                                     </button>

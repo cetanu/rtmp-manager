@@ -1,6 +1,7 @@
 use crate::chat::ChatHandle;
 use crate::config::ConfigHandle;
 use crate::metrics::Metrics;
+use crate::notifications::NotificationLog;
 use crate::server::stream_actor::StreamHandle;
 use crate::telemetry::Telemetry;
 use crate::webhook_audit::WebhookAudit;
@@ -19,6 +20,7 @@ pub struct AppHandle {
     pub metrics: Arc<Metrics>,
     pub telemetry: Arc<Telemetry>,
     pub http_client: Client,
+    pub notification_log: NotificationLog,
     pub webhook_audit: Arc<WebhookAudit>,
 }
 
@@ -31,12 +33,14 @@ impl AppHandle {
     ) -> Result<Self> {
         let initial_config = config_handle.get();
         let telemetry = Telemetry::load_or_create(config_handle.database()).await?;
+        let notification_log = NotificationLog::new(config_handle.database().clone());
         let stream = StreamHandle::spawn(
             listen_port,
             Arc::clone(&metrics),
             Arc::clone(&telemetry),
             http_client.clone(),
             &config_handle,
+            notification_log.clone(),
         )
         .await?;
         let chat = ChatHandle::spawn_with_database(
@@ -57,6 +61,7 @@ impl AppHandle {
             metrics,
             telemetry,
             http_client,
+            notification_log,
             webhook_audit: Arc::new(WebhookAudit::new()),
         };
 

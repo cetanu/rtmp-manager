@@ -2,7 +2,7 @@ use crate::config::{
     AppConfig, ConfigHandle, MAX_TARGET_COUNT, MAX_TEST_STREAM_DURATION_SECS, TargetConfig,
 };
 use crate::metrics::Metrics;
-use crate::notifications::Notifications;
+use crate::notifications::{NotificationLog, Notifications};
 use crate::server::preview::{
     StreamState, StreamStatus, create_preview_dir, valid_preview_file_name,
 };
@@ -457,8 +457,10 @@ impl StreamHandle {
         telemetry: Arc<Telemetry>,
         http_client: Client,
         config: &ConfigHandle,
+        notification_log: NotificationLog,
     ) -> Result<Self> {
-        let notifications = Notifications::load(config.database().clone(), http_client).await?;
+        let notifications =
+            Notifications::load(config.database().clone(), http_client, notification_log).await?;
         // `SystemTime` can fail on clock skew; fall back to a pid + random suffix
         // instead of failing server startup.
         let unique = SystemTime::now()

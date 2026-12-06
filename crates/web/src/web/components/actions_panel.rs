@@ -78,7 +78,7 @@ pub async fn actions_panel(cx: &Cx) -> Result<impl View> {
                     "Revert"
                 )
                 button(
-                    variant: ButtonVariant::Primary,
+                    variant: ButtonVariant::Outline,
                     attrs: attributes! {
                         type="submit"
                         id="saveBtn"

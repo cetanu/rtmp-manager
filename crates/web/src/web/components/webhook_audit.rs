@@ -19,11 +19,8 @@ pub async fn webhook_audit(cx: &Cx) -> Result<impl View> {
             <div class="mb-2 flex items-center justify-between gap-4">
                 <div>
                     <h2 id="webhook-audit-heading" class="hud-label text-foreground">
-                        "Webhook audit"
+                        "Webhooks received (last 25)"
                     </h2>
-                    <p class="hud-description">
-                        "Latest 25 requests to /api/webhook, including rejected and ignored hits. Payloads are concealed by default."
-                    </p>
                 </div>
             </div>
             webhook_audit_table()

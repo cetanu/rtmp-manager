@@ -24,7 +24,7 @@ use topcoat::{
         response::{IntoResponse, Response},
         route,
     },
-    view::{View, component, view},
+    view::{Child, View, component, view},
 };
 
 mod alerts;
@@ -39,6 +39,7 @@ use components::{
     configuration_form::configuration_form,
     log_viewer::log_viewer,
     metrics::metrics_page,
+    notifications::notifications,
     stream_preview::stream_preview,
     webhook_audit::webhook_audit,
 };
@@ -141,7 +142,7 @@ async fn app_styles(cx: &Cx) -> Result<impl View> {
 }
 
 #[component]
-async fn app_page(cx: &Cx, active_page: &'static str) -> Result<impl View> {
+async fn app_page(cx: &Cx, active_page: &'static str, child: Child<'_>) -> Result<impl View> {
     Ok(view! {
         <!DOCTYPE html>
         <html lang="en" class="dark">
@@ -170,34 +171,7 @@ async fn app_page(cx: &Cx, active_page: &'static str) -> Result<impl View> {
                 ></error-toaster>
                 app_navigation(active_page: active_page)
                 <main class="mx-auto w-full max-w-[1600px] px-4 py-4 sm:px-5">
-                    match active_page {
-                        "preview" => {
-                            stream_preview()
-                        }
-                        "metrics" => {
-                            metrics_page()
-                        }
-                        "comms" => {
-                            chat_inbox()
-                            crate::web::components::chat_automations::chat_automations()
-                            webhook_audit()
-                        }
-                        "media" => {
-                            crate::web::components::automation_media::automation_media()
-                        }
-                        "logs" => {
-                            log_viewer()
-                        }
-                        "settings" | "targets" => {
-                            configuration_form(active_page: active_page)
-                        }
-                        "export" => {
-                            config_transfer()
-                        }
-                        _ => {
-
-                        }
-                    }
+                    (child)
                 </main>
             </body>
         </html>
@@ -206,7 +180,7 @@ async fn app_page(cx: &Cx, active_page: &'static str) -> Result<impl View> {
 
 #[page("/", with(topcoat::metadata::Metadata::new().title("Preview · RTMP Manager")))]
 async fn home(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "preview") })
+    Ok(view! { app_page(active_page: "preview", stream_preview()) })
 }
 
 #[page(
@@ -214,7 +188,7 @@ async fn home(cx: &Cx) -> Result<impl View> {
     with(topcoat::metadata::Metadata::new().title("Preview · RTMP Manager"))
 )]
 async fn overview_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "preview") })
+    Ok(view! { app_page(active_page: "preview", stream_preview()) })
 }
 
 #[page(
@@ -222,7 +196,7 @@ async fn overview_page(cx: &Cx) -> Result<impl View> {
     with(topcoat::metadata::Metadata::new().title("Preview · RTMP Manager"))
 )]
 async fn preview_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "preview") })
+    Ok(view! { app_page(active_page: "preview", stream_preview()) })
 }
 
 #[page(
@@ -230,22 +204,44 @@ async fn preview_page(cx: &Cx) -> Result<impl View> {
     with(topcoat::metadata::Metadata::new().title("Metrics · RTMP Manager"))
 )]
 async fn metrics_page_route(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "metrics") })
+    Ok(view! { app_page(active_page: "metrics", metrics_page()) })
+}
+
+#[component]
+async fn comms_content(cx: &Cx) -> Result<impl View> {
+    Ok(view! {
+        chat_inbox()
+        crate::web::components::chat_automations::chat_automations()
+        webhook_audit()
+    })
 }
 
 #[page("/comms", with(topcoat::metadata::Metadata::new().title("Comms · RTMP Manager")))]
 async fn comms_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "comms") })
+    Ok(view! { app_page(active_page: "comms", comms_content()) })
 }
 
 #[page("/chat", with(topcoat::metadata::Metadata::new().title("Comms · RTMP Manager")))]
 async fn chat_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "comms") })
+    Ok(view! { app_page(active_page: "comms", comms_content()) })
 }
 
 #[page("/media", with(topcoat::metadata::Metadata::new().title("Media · RTMP Manager")))]
 async fn media_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "media") })
+    Ok(view! {
+        app_page(
+            active_page: "media",
+            crate::web::components::automation_media::automation_media()
+        )
+    })
+}
+
+#[page(
+    "/notifications",
+    with(topcoat::metadata::Metadata::new().title("Notifications · RTMP Manager"))
+)]
+async fn notifications_page(cx: &Cx) -> Result<impl View> {
+    Ok(view! { app_page(active_page: "notifications", notifications()) })
 }
 
 #[page("/overlay/chat")]
@@ -255,7 +251,7 @@ async fn chat_overlay_route(cx: &Cx) -> Result<impl View> {
 
 #[page("/logs", with(topcoat::metadata::Metadata::new().title("Logs · RTMP Manager")))]
 async fn logs_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "logs") })
+    Ok(view! { app_page(active_page: "logs", log_viewer()) })
 }
 
 #[page(
@@ -263,7 +259,9 @@ async fn logs_page(cx: &Cx) -> Result<impl View> {
     with(topcoat::metadata::Metadata::new().title("Settings · RTMP Manager"))
 )]
 async fn settings_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "settings") })
+    Ok(view! {
+        app_page(active_page: "settings", configuration_form(active_page: "settings"))
+    })
 }
 
 #[page(
@@ -271,7 +269,9 @@ async fn settings_page(cx: &Cx) -> Result<impl View> {
     with(topcoat::metadata::Metadata::new().title("Targets · RTMP Manager"))
 )]
 async fn targets_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "targets") })
+    Ok(view! {
+        app_page(active_page: "targets", configuration_form(active_page: "targets"))
+    })
 }
 
 #[page(
@@ -279,7 +279,7 @@ async fn targets_page(cx: &Cx) -> Result<impl View> {
     with(topcoat::metadata::Metadata::new().title("Export · RTMP Manager"))
 )]
 async fn export_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! { app_page(active_page: "export") })
+    Ok(view! { app_page(active_page: "export", config_transfer()) })
 }
 
 topcoat::router::path_param!(preview_file);
@@ -1259,6 +1259,51 @@ mod tests {
                 AssetBundle::load_dir(bundle_dir).expect("test asset bundle should load")
             })
             .clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn notifications_page_renders_on_a_default_worker_stack() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-notifications-page-test-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let (config, _) = rtmp_core::config::ConfigHandle::open(&temp_dir.join("config.sqlite3"))
+            .await
+            .unwrap();
+        let app = AppHandle::new(Arc::default(), config, reqwest::Client::new(), 1935)
+            .await
+            .unwrap();
+        let router = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app)
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        tokio::spawn(async move {
+            let response = router
+                .handle(
+                    topcoat::router::request::Request::builder()
+                        .uri("/notifications")
+                        .body(topcoat::router::Body::empty())
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(response.status(), topcoat::router::StatusCode::OK);
+            let body = topcoat::router::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert!(html.contains("aria-labelledby=\"notification-rules-heading\""));
+            assert!(html.contains("aria-labelledby=\"notification-log-heading\""));
+            assert!(html.contains("No notification deliveries yet."));
+        })
+        .await
+        .unwrap();
+
+        std::fs::remove_dir_all(temp_dir).unwrap();
     }
 
     #[tokio::test]
