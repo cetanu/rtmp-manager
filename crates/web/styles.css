@@ -197,6 +197,19 @@
   }
 }
 
+body[data-page="logs"] {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 0;
+}
+
+body[data-page="logs"] > main {
+  flex: 1;
+  min-height: 0;
+  max-width: none;
+}
+
 /* Adjustable chat message text size on the chat page only (unlayered to beat .text-sm). */
 [data-chat-messages] article p {
   font-size: var(--chat-message-size, 0.875rem);

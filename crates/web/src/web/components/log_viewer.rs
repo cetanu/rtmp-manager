@@ -14,16 +14,16 @@ pub async fn log_viewer(cx: &Cx) -> Result<impl View> {
         loop {
             let entries = logs.snapshot();
             let token = emit! {
-                <div class="hud-panel !gap-0 overflow-hidden">
+                <div class="hud-panel h-full !gap-0 overflow-hidden">
                     <div
-                        class="flex items-center gap-2 border-b border-border px-4 py-2"
+                        class="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2"
                     >
                         <span class="hud-label">"SYSTEM LOG //"</span>
                     </div>
                     <div
                         role="log"
                         aria-live="polite"
-                        class="hud-scanlines flex h-[65vh] flex-col-reverse overflow-auto bg-black/80 p-4 font-mono text-xs leading-5 text-signal/80"
+                        class="hud-scanlines min-h-0 flex-1 overflow-auto bg-black/80 p-4 font-mono text-xs leading-5 text-signal/80"
                     >
                         <div>
                             if entries.is_empty() {
