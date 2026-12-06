@@ -7,6 +7,7 @@ fn benchmark_core(criterion: &mut Criterion) {
     benchmarks::chat_seen::register(criterion);
     benchmarks::preview_restart::register(criterion);
     benchmarks::relay_shutdown::register(criterion);
+    benchmarks::srt_bridge::register(criterion);
 }
 
 criterion_group!(benches, benchmark_core);
