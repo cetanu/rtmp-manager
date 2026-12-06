@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.16](https://github.com/cetanu/rtmp-manager/compare/v0.12.15...v0.12.16) - 2026-12-06
+
+### Fixed
+
+- *(deploy)* replace curl with urllib and accept 401 readiness check
+- *(web)* keep the WebSocket open across navigation
+
 ## [0.12.15](https://github.com/cetanu/rtmp-manager/compare/v0.12.14...v0.12.15) - 2026-12-06
 
 ### Added
