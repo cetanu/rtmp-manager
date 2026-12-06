@@ -8,6 +8,7 @@ fn benchmark_web(criterion: &mut Criterion) {
     benchmarks::chat_overlay::register(criterion);
     benchmarks::conditional_media::register(criterion);
     benchmarks::log_viewer::register(criterion);
+    benchmarks::metrics_charts::register(criterion);
     benchmarks::preview_segments::register(criterion);
     benchmarks::webhook_inspector::register(criterion);
 }

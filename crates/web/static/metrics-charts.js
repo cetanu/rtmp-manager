@@ -26,6 +26,74 @@ customElements.define("rtmp-metrics", class extends HTMLElement {
     const abort = new AbortController();
     this.cleanup = () => abort.abort();
     let samples = [];
+    let windowStartSeq = 0;
+    let nextSeq = 0;
+
+    const targetSeries = new Map();
+    const targetCards = cards.map((card) => {
+      const name = card.dataset.targetMetric;
+      let series = targetSeries.get(name);
+      if (!series) {
+        series = { values: [], lastSeenSeq: -1, lastSeenBps: 0 };
+        targetSeries.set(name, series);
+      }
+      return {
+        series,
+        bitrateEl: card.querySelector("[data-bitrate-out]"),
+        canvas: card.querySelector("canvas"),
+      };
+    });
+
+    function rebuildTargetSeries() {
+      windowStartSeq = 0;
+      nextSeq = samples.length;
+      if (!targetSeries.size) return;
+      for (const entry of targetSeries.values()) {
+        entry.values = new Array(samples.length).fill(0);
+        entry.lastSeenSeq = -1;
+        entry.lastSeenBps = 0;
+      }
+      for (let index = 0; index < samples.length; index += 1) {
+        const targets = samples[index]?.targets;
+        if (!targets) continue;
+        for (const target of targets) {
+          const entry = targetSeries.get(target.name);
+          if (!entry || entry.lastSeenSeq === index) continue;
+          const bps = target.outbound_bps || 0;
+          entry.values[index] = bps;
+          entry.lastSeenSeq = index;
+          entry.lastSeenBps = bps;
+        }
+      }
+    }
+
+    function appendTargetSample(sample) {
+      const seq = nextSeq;
+      nextSeq += 1;
+      if (!targetSeries.size) return;
+      const sampleIndex = samples.length - 1;
+      for (const entry of targetSeries.values()) {
+        entry.values.push(0);
+      }
+      const targets = sample.targets;
+      if (targets) {
+        for (const target of targets) {
+          const entry = targetSeries.get(target.name);
+          if (!entry || entry.lastSeenSeq === seq) continue;
+          const bps = target.outbound_bps || 0;
+          entry.values[sampleIndex] = bps;
+          entry.lastSeenSeq = seq;
+          entry.lastSeenBps = bps;
+        }
+      }
+    }
+
+    function evictOldestTargetSample() {
+      windowStartSeq += 1;
+      for (const entry of targetSeries.values()) {
+        entry.values.shift();
+      }
+    }
 
     const formatRate = (bps) => {
       if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
@@ -125,15 +193,12 @@ customElements.define("rtmp-metrics", class extends HTMLElement {
           1_000,
         );
       });
-      cards.forEach((card) => {
-        const name = card.dataset.targetMetric;
-        const latest = [...samples].reverse().map((sample) =>
-          sample.targets.find((target) => target.name === name)).find(Boolean);
-        card.querySelector("[data-bitrate-out]").textContent = formatRate(latest?.outbound_bps || 0);
+      targetCards.forEach(({ series, bitrateEl, canvas }) => {
+        const latestBps = series.lastSeenSeq >= windowStartSeq ? series.lastSeenBps : 0;
+        bitrateEl.textContent = formatRate(latestBps);
         draw(
-          card.querySelector("canvas"),
-          samples.map((sample) =>
-            sample.targets.find((target) => target.name === name)?.outbound_bps || 0),
+          canvas,
+          series.values,
           "rgb(56, 189, 248)",
           "Outbound",
           formatRate,
@@ -182,6 +247,7 @@ customElements.define("rtmp-metrics", class extends HTMLElement {
     abort.signal.addEventListener("abort", () => events.close(), { once: true });
     events.addEventListener("metrics_history", (event) => {
       samples = JSON.parse(event.data);
+      rebuildTargetSeries();
       render();
     });
     events.addEventListener("metrics_sample", (event) => {
@@ -189,8 +255,12 @@ customElements.define("rtmp-metrics", class extends HTMLElement {
       if (!sample) return;
       if (samples.at(-1)?.timestamp_ms !== sample.timestamp_ms) {
         samples.push(sample);
+        appendTargetSample(sample);
+        if (samples.length > 300) {
+          samples.shift();
+          evictOldestTargetSample();
+        }
       }
-      if (samples.length > 300) samples.shift();
       render();
     });
 
