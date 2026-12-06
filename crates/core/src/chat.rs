@@ -253,11 +253,16 @@ pub fn validate_poll(
 /// SQLite-backed persistent chat inbox with bounded queue capacity and deduplication.
 pub struct ChatInbox {
     capacity: usize,
+    seen_count: usize,
     queue_mode: bool,
     database: toasty::Db,
 }
 
 impl ChatInbox {
+    fn seen_retention_capacity(&self) -> usize {
+        self.capacity.saturating_mul(SEEN_ID_RETENTION_MULTIPLIER)
+    }
+
     pub async fn open(path: &Path, capacity: usize) -> Result<Self> {
         anyhow::ensure!(capacity > 0, "chat queue capacity must be positive");
         // Full model registry: this file is shared with the config store
@@ -282,6 +287,7 @@ impl ChatInbox {
 
         let mut inbox = Self {
             capacity,
+            seen_count: 0,
             queue_mode: true,
             database,
         };
@@ -297,9 +303,10 @@ impl ChatInbox {
         if !claim_message(&mut transaction, &incoming).await? {
             return Ok(EnqueueOutcome::Duplicate);
         }
-        trim_seen(
+        let next_seen_count = trim_seen_after_claim(
             &mut transaction,
-            self.capacity.saturating_mul(SEEN_ID_RETENTION_MULTIPLIER),
+            self.seen_count,
+            self.seen_retention_capacity(),
         )
         .await?;
 
@@ -308,6 +315,7 @@ impl ChatInbox {
             increment_dropped(&mut transaction, 1).await?;
             if self.capacity == 1 {
                 transaction.commit().await?;
+                self.seen_count = next_seen_count;
                 return Ok(EnqueueOutcome::Dropped);
             }
             let mut messages = ordered_messages(&mut transaction, 2).await?;
@@ -330,6 +338,7 @@ impl ChatInbox {
         .exec(&mut transaction)
         .await?;
         transaction.commit().await?;
+        self.seen_count = next_seen_count;
         Ok(EnqueueOutcome::Accepted)
     }
 
@@ -382,6 +391,13 @@ impl ChatInbox {
         self.capacity = capacity;
         if self.queue_mode {
             self.trim_to_capacity().await?;
+        } else {
+            let mut database = self.database.clone();
+            let mut transaction = database.transaction().await?;
+            let seen_count =
+                trim_seen_to_capacity(&mut transaction, self.seen_retention_capacity()).await?;
+            transaction.commit().await?;
+            self.seen_count = seen_count;
         }
         Ok(())
     }
@@ -532,7 +548,7 @@ impl ChatInbox {
     }
 
     async fn record_poll_vote(
-        &self,
+        &mut self,
         incoming: &IncomingChatMessage,
         option_number: u8,
     ) -> Result<PollVoteOutcome> {
@@ -541,9 +557,10 @@ impl ChatInbox {
         if !claim_message(&mut transaction, incoming).await? {
             return Ok(PollVoteOutcome::Duplicate);
         }
-        trim_seen(
+        let next_seen_count = trim_seen_after_claim(
             &mut transaction,
-            self.capacity.saturating_mul(SEEN_ID_RETENTION_MULTIPLIER),
+            self.seen_count,
+            self.seen_retention_capacity(),
         )
         .await?;
 
@@ -576,6 +593,7 @@ impl ChatInbox {
             None
         };
         transaction.commit().await?;
+        self.seen_count = next_seen_count;
         Ok(PollVoteOutcome::Accepted { previous_option })
     }
 
@@ -588,12 +606,10 @@ impl ChatInbox {
         if excess > 0 {
             increment_dropped(&mut transaction, excess).await?;
         }
-        trim_seen(
-            &mut transaction,
-            self.capacity.saturating_mul(SEEN_ID_RETENTION_MULTIPLIER),
-        )
-        .await?;
+        let seen_count =
+            trim_seen_to_capacity(&mut transaction, self.seen_retention_capacity()).await?;
         transaction.commit().await?;
+        self.seen_count = seen_count;
         Ok(())
     }
 }
@@ -739,24 +755,84 @@ async fn message_seen(executor: &mut dyn Executor, incoming: &IncomingChatMessag
     Ok(seen.is_some())
 }
 
-async fn trim_seen(executor: &mut dyn Executor, capacity: usize) -> Result<()> {
-    let Some(boundary) = StoredChatSeen::all()
-        .order_by(StoredChatSeen::fields().id().asc())
-        .limit(1)
-        .offset(capacity)
-        .exec(executor)
-        .await?
-        .into_iter()
-        .next()
-    else {
-        return Ok(());
+async fn count_seen(executor: &mut dyn Executor) -> Result<usize> {
+    let count = StoredChatSeen::all().count().exec(executor).await?;
+    usize::try_from(count).context("Chat seen count exceeds platform limits")
+}
+
+/// Steady-state maintenance after a single new row has been inserted into `chat_seen`.
+/// Avoids scanning the table on every claim by deleting only the single oldest row
+/// via the primary key index when at capacity.
+async fn trim_seen_after_claim(
+    executor: &mut dyn Executor,
+    previous_count: usize,
+    retention_capacity: usize,
+) -> Result<usize> {
+    let after_insert = previous_count.saturating_add(1);
+    if after_insert <= retention_capacity {
+        return Ok(after_insert);
+    }
+    if after_insert == retention_capacity.saturating_add(1) && retention_capacity > 0 {
+        toasty::sql::statement("DELETE FROM chat_seen WHERE id = (SELECT MIN(id) FROM chat_seen)")
+            .exec(executor)
+            .await?;
+        return Ok(retention_capacity);
+    }
+    trim_seen_to_capacity(executor, retention_capacity).await
+}
+
+/// Reconciles `chat_seen` to at most `retention_capacity` newest rows on open or resize,
+/// using actual row ordering so gaps in primary-key IDs are preserved accurately.
+async fn trim_seen_to_capacity(
+    executor: &mut dyn Executor,
+    retention_capacity: usize,
+) -> Result<usize> {
+    let total = count_seen(executor).await?;
+    if total <= retention_capacity {
+        return Ok(total);
+    }
+    if retention_capacity == 0 {
+        toasty::sql::statement("DELETE FROM chat_seen")
+            .exec(executor)
+            .await?;
+        return Ok(0);
+    }
+
+    let excess = total - retention_capacity;
+    if excess == 1 {
+        toasty::sql::statement("DELETE FROM chat_seen WHERE id = (SELECT MIN(id) FROM chat_seen)")
+            .exec(executor)
+            .await?;
+        return Ok(retention_capacity);
+    }
+
+    let boundary = if excess <= retention_capacity {
+        StoredChatSeen::all()
+            .order_by(StoredChatSeen::fields().id().asc())
+            .limit(1)
+            .offset(excess - 1)
+            .exec(executor)
+            .await?
+            .into_iter()
+            .next()
+    } else {
+        StoredChatSeen::all()
+            .order_by(StoredChatSeen::fields().id().desc())
+            .limit(1)
+            .offset(retention_capacity)
+            .exec(executor)
+            .await?
+            .into_iter()
+            .next()
     };
 
-    toasty::sql::statement("DELETE FROM chat_seen WHERE id < ?1")
-        .bind(boundary.id)
-        .exec(executor)
-        .await?;
-    Ok(())
+    if let Some(boundary) = boundary {
+        toasty::sql::statement("DELETE FROM chat_seen WHERE id <= ?1")
+            .bind(boundary.id)
+            .exec(executor)
+            .await?;
+    }
+    Ok(retention_capacity)
 }
 
 async fn load_state(executor: &mut dyn Executor) -> Result<StoredChatState> {
@@ -2462,5 +2538,159 @@ mod tests {
         assert!(reopened.load_persisted_pomodoro().await.unwrap().is_none());
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn seen_retention_preserves_full_window_across_overflow() {
+        let mut inbox = inbox(1).await; // retention = 4
+        assert_eq!(
+            inbox.enqueue(message("twitch", "m1", "1")).await.unwrap(),
+            EnqueueOutcome::Accepted
+        );
+        for id in ["m2", "m3", "m4", "m5"] {
+            assert_eq!(
+                inbox.enqueue(message("twitch", id, id)).await.unwrap(),
+                EnqueueOutcome::Dropped
+            );
+        }
+
+        // Exact retention window of 4 newest IDs: m2, m3, m4, m5.
+        assert_eq!(count_seen(&mut inbox.database.clone()).await.unwrap(), 4);
+        assert_eq!(inbox.seen_count, 4);
+
+        // Every ID inside the retention window must remain suppressed immediately after overflow.
+        for id in ["m2", "m3", "m4", "m5"] {
+            assert_eq!(
+                inbox.enqueue(message("twitch", id, id)).await.unwrap(),
+                EnqueueOutcome::Duplicate,
+                "expected {id} to remain deduplicated inside retention window"
+            );
+        }
+
+        // m1 was evicted when m5 arrived, so re-sending m1 is accepted (dropped by queue cap=1)
+        // and evicts m2.
+        assert_eq!(
+            inbox.enqueue(message("twitch", "m1", "1")).await.unwrap(),
+            EnqueueOutcome::Dropped
+        );
+        assert_eq!(count_seen(&mut inbox.database.clone()).await.unwrap(), 4);
+        assert_eq!(
+            inbox.enqueue(message("twitch", "m3", "3")).await.unwrap(),
+            EnqueueOutcome::Duplicate
+        );
+        assert_eq!(
+            inbox.enqueue(message("twitch", "m2", "2")).await.unwrap(),
+            EnqueueOutcome::Dropped
+        );
+    }
+
+    #[tokio::test]
+    async fn seen_retention_handles_id_gaps_reopen_and_resize() {
+        let path = database_path();
+        let inbox = ChatInbox::open(&path, 3).await.unwrap(); // retention = 12
+        let mut db = inbox.database.clone();
+        // Insert gapped primary-key IDs directly to simulate gaps from deletions/rollbacks.
+        for (pk, ext) in [
+            (10_u64, "g1"),
+            (25, "g2"),
+            (40, "g3"),
+            (100, "g4"),
+            (150, "g5"),
+            (500, "g6"),
+            (999, "g7"),
+            (1500, "g8"),
+        ] {
+            toasty::sql::statement(
+                "INSERT INTO chat_seen (id, source, external_id) VALUES (?1, 'twitch', ?2)",
+            )
+            .bind(pk)
+            .bind(ext)
+            .exec(&mut db)
+            .await
+            .unwrap();
+        }
+        drop(inbox);
+
+        // Reopen with capacity=1 (retention=4): should keep g5, g6, g7, g8.
+        let mut reopened = ChatInbox::open(&path, 1).await.unwrap();
+        assert_eq!(count_seen(&mut reopened.database.clone()).await.unwrap(), 4);
+        assert_eq!(reopened.seen_count, 4);
+        for kept in ["g5", "g6", "g7", "g8"] {
+            assert_eq!(
+                reopened
+                    .enqueue(message("twitch", kept, kept))
+                    .await
+                    .unwrap(),
+                EnqueueOutcome::Duplicate
+            );
+        }
+
+        // Resize up to capacity=2 (retention=8), add 5 new messages -> total stays at 8 (g6..g8 + n1..n5).
+        reopened.resize(2).await.unwrap();
+        for ext in ["n1", "n2", "n3", "n4", "n5"] {
+            assert_eq!(
+                reopened.enqueue(message("twitch", ext, ext)).await.unwrap(),
+                EnqueueOutcome::Accepted
+            );
+        }
+        assert_eq!(count_seen(&mut reopened.database.clone()).await.unwrap(), 8);
+        assert_eq!(reopened.seen_count, 8);
+        assert_eq!(
+            reopened
+                .enqueue(message("twitch", "g6", "g6"))
+                .await
+                .unwrap(),
+            EnqueueOutcome::Duplicate
+        );
+
+        // Resize down while queue_mode is off: should still trim chat_seen to retention=4 (n2..n5).
+        reopened.set_queue_mode(false).await.unwrap();
+        reopened.resize(1).await.unwrap();
+        assert_eq!(count_seen(&mut reopened.database.clone()).await.unwrap(), 4);
+        assert_eq!(reopened.seen_count, 4);
+        for kept in ["n2", "n3", "n4", "n5"] {
+            assert_eq!(
+                reopened
+                    .enqueue(message("twitch", kept, kept))
+                    .await
+                    .unwrap(),
+                EnqueueOutcome::Duplicate
+            );
+        }
+        // n1 was evicted by resize down.
+        assert_eq!(
+            reopened
+                .enqueue(message("twitch", "n1", "n1"))
+                .await
+                .unwrap(),
+            EnqueueOutcome::Accepted
+        );
+        assert_eq!(count_seen(&mut reopened.database.clone()).await.unwrap(), 4);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn poll_votes_maintain_bounded_seen_window() {
+        let mut inbox = inbox(1).await; // retention = 4
+        for idx in 1..=6 {
+            let incoming = message("twitch", &format!("vote-{idx}"), "1");
+            assert!(matches!(
+                inbox.record_poll_vote(&incoming, 1).await.unwrap(),
+                PollVoteOutcome::Accepted { .. }
+            ));
+        }
+
+        assert_eq!(count_seen(&mut inbox.database.clone()).await.unwrap(), 4);
+        assert_eq!(inbox.seen_count, 4);
+
+        // Newest 4 votes (vote-3..=vote-6) remain deduplicated.
+        for idx in 3..=6 {
+            let incoming = message("twitch", &format!("vote-{idx}"), "1");
+            assert!(matches!(
+                inbox.record_poll_vote(&incoming, 1).await.unwrap(),
+                PollVoteOutcome::Duplicate
+            ));
+        }
     }
 }
