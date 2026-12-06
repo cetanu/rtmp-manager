@@ -4,7 +4,6 @@ Static review of revision `3740c29`. Priority reflects the affected path and how
 
 ## Repeated work during live operation
 
-- [Update the live log viewer without rebuilding the ring per entry](log-viewer.md)
 - [Load webhook payload details when an entry is inspected](webhook-inspector.md)
 
 ## Workload-dependent improvements

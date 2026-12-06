@@ -9,7 +9,7 @@ use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
-const CAPACITY: usize = 500;
+pub const CAPACITY: usize = 500;
 static LOGS: OnceLock<Arc<LogBuffer>> = OnceLock::new();
 
 #[derive(Clone, Debug, Serialize)]
@@ -21,12 +21,17 @@ pub struct LogEntry {
     pub message: String,
 }
 
+struct LogBufferState {
+    entries: VecDeque<Arc<LogEntry>>,
+    next_id: u64,
+}
+
 pub struct LogBuffer {
-    entries: Mutex<VecDeque<LogEntry>>,
-    next_id: AtomicU64,
+    state: Mutex<LogBufferState>,
     error_count: AtomicU64,
     warn_count: AtomicU64,
-    sender: broadcast::Sender<LogEntry>,
+    snapshot_count: AtomicU64,
+    sender: broadcast::Sender<Arc<LogEntry>>,
 }
 
 pub fn init() -> (Arc<LogBuffer>, LogLayer) {
@@ -41,14 +46,23 @@ pub fn global() -> anyhow::Result<Arc<LogBuffer>> {
         .ok_or_else(|| anyhow::anyhow!("log buffer is not initialized"))
 }
 
+impl Default for LogBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LogBuffer {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (sender, _) = broadcast::channel(CAPACITY);
         Self {
-            entries: Mutex::new(VecDeque::with_capacity(CAPACITY)),
-            next_id: AtomicU64::new(1),
+            state: Mutex::new(LogBufferState {
+                entries: VecDeque::with_capacity(CAPACITY),
+                next_id: 1,
+            }),
             error_count: AtomicU64::new(0),
             warn_count: AtomicU64::new(0),
+            snapshot_count: AtomicU64::new(0),
             sender,
         }
     }
@@ -61,25 +75,49 @@ impl LogBuffer {
         self.warn_count.load(Ordering::Relaxed)
     }
 
-    pub fn snapshot(&self) -> Vec<LogEntry> {
-        self.entries.lock().iter().cloned().collect()
+    #[doc(hidden)]
+    pub fn snapshot_count(&self) -> u64 {
+        self.snapshot_count.load(Ordering::Relaxed)
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<LogEntry> {
+    pub fn snapshot_shared(&self) -> Vec<Arc<LogEntry>> {
+        self.snapshot_count.fetch_add(1, Ordering::Relaxed);
+        self.state.lock().entries.iter().cloned().collect()
+    }
+
+    pub fn snapshot(&self) -> Vec<LogEntry> {
+        self.snapshot_shared()
+            .into_iter()
+            .map(|entry| (*entry).clone())
+            .collect()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<LogEntry>> {
         self.sender.subscribe()
     }
 
-    fn push(&self, mut entry: LogEntry) {
+    pub fn subscribe_with_snapshot(
+        &self,
+    ) -> (Vec<Arc<LogEntry>>, broadcast::Receiver<Arc<LogEntry>>) {
+        self.snapshot_count.fetch_add(1, Ordering::Relaxed);
+        let state = self.state.lock();
+        let receiver = self.sender.subscribe();
+        let snapshot = state.entries.iter().cloned().collect();
+        (snapshot, receiver)
+    }
+
+    pub fn push(&self, mut entry: LogEntry) {
         // Best-effort URL redaction for the live log viewer: full secret
         // redaction happens at the log call site via `redact_secrets`.
         entry.message = crate::util::redact_urls(&entry.message);
-        entry.id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut entries = self.entries.lock();
-        if entries.len() == CAPACITY {
-            entries.pop_front();
+        let mut state = self.state.lock();
+        entry.id = state.next_id;
+        state.next_id += 1;
+        let entry = Arc::new(entry);
+        if state.entries.len() == CAPACITY {
+            state.entries.pop_front();
         }
-        entries.push_back(entry.clone());
-        drop(entries);
+        state.entries.push_back(Arc::clone(&entry));
         let _ = self.sender.send(entry);
     }
 }
@@ -179,21 +217,77 @@ impl FieldVisitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
+
+    fn test_entry(message: impl Into<String>) -> LogEntry {
+        LogEntry {
+            id: 0,
+            timestamp_ms: 0,
+            level: "INFO".into(),
+            target: "test".into(),
+            message: message.into(),
+        }
+    }
 
     #[test]
     fn buffer_retains_only_the_latest_entries() {
         let buffer = LogBuffer::new();
         for number in 0..CAPACITY + 2 {
-            buffer.push(LogEntry {
-                id: 0,
-                timestamp_ms: 0,
-                level: "INFO".into(),
-                target: "test".into(),
-                message: number.to_string(),
-            });
+            buffer.push(test_entry(number.to_string()));
         }
         let entries = buffer.snapshot();
         assert_eq!(entries.len(), CAPACITY);
         assert_eq!(entries.first().unwrap().message, "2");
+        assert_eq!(entries.last().unwrap().message, (CAPACITY + 1).to_string());
+    }
+
+    #[test]
+    fn subscribe_with_snapshot_has_no_gaps_or_duplicates_under_concurrent_writes() {
+        let buffer = Arc::new(LogBuffer::new());
+        for number in 0..100 {
+            buffer.push(test_entry(format!("seed-{number}")));
+        }
+
+        let writer_count = 4;
+        let writes_per_thread = 60; // 240 total < CAPACITY so receiver does not lag
+        let mut handles = Vec::new();
+        for writer in 0..writer_count {
+            let buffer = Arc::clone(&buffer);
+            handles.push(thread::spawn(move || {
+                for index in 0..writes_per_thread {
+                    buffer.push(test_entry(format!("w{writer}-{index}")));
+                }
+            }));
+        }
+
+        let mut subscribers = Vec::new();
+        for _ in 0..8 {
+            subscribers.push(buffer.subscribe_with_snapshot());
+            thread::yield_now();
+        }
+
+        for handle in handles {
+            handle.join().expect("writer thread finished");
+        }
+
+        let final_snapshot = buffer.snapshot();
+        let expected_last_id = (100 + writer_count * writes_per_thread) as u64;
+        assert_eq!(final_snapshot.last().unwrap().id, expected_last_id);
+
+        for (initial, mut rx) in subscribers {
+            let mut combined: Vec<u64> = initial.iter().map(|entry| entry.id).collect();
+            while let Ok(entry) = rx.try_recv() {
+                combined.push(entry.id);
+            }
+            assert!(!combined.is_empty());
+            assert_eq!(*combined.last().unwrap(), expected_last_id);
+            for window in combined.windows(2) {
+                assert_eq!(
+                    window[1],
+                    window[0] + 1,
+                    "expected contiguous ids without gaps or duplicates"
+                );
+            }
+        }
     }
 }

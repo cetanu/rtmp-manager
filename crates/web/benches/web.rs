@@ -7,6 +7,7 @@ fn benchmark_web(criterion: &mut Criterion) {
     benchmarks::automation_memory::register(criterion);
     benchmarks::chat_overlay::register(criterion);
     benchmarks::conditional_media::register(criterion);
+    benchmarks::log_viewer::register(criterion);
 }
 
 criterion_group!(benches, benchmark_web);
