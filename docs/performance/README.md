@@ -4,7 +4,6 @@ Static review of revision `3740c29`. Priority reflects the affected path and how
 
 ## Repeated work during live operation
 
-- [Restrict alert metadata queries to referenced media](alert-validation.md)
 - [Serve conditional alert media requests from metadata](conditional-media.md)
 - [Refresh automation memory only when the inspector needs it](automation-memory.md)
 - [Update the live log viewer without rebuilding the ring per entry](log-viewer.md)

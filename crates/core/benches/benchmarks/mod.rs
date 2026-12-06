@@ -1,3 +1,4 @@
+pub mod alert_validation;
 pub mod automation_compilation;
 pub mod chat_seen;
 pub mod preview_restart;

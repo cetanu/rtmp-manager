@@ -3,7 +3,7 @@ use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -24,11 +24,43 @@ struct QueueState {
     waiting: VecDeque<Alert>,
 }
 
+const MEDIA_LOOKUP_CHUNK_SIZE: usize = 500;
+
 fn names(alert: &Alert) -> impl Iterator<Item = &str> {
     [&alert.image, &alert.video, &alert.sound]
         .into_iter()
         .map(String::as_str)
         .filter(|name| !name.is_empty())
+}
+
+fn distinct_referenced_names(alerts: &[Alert]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut referenced = Vec::new();
+    for alert in alerts {
+        for name in names(alert) {
+            if seen.insert(name) {
+                referenced.push(name.to_owned());
+            }
+        }
+    }
+    referenced
+}
+
+async fn load_restricted_media(db: &toasty::Db, names: &[String]) -> Result<HashSet<String>> {
+    let mut restricted = HashSet::new();
+    for chunk in names.chunks(MEDIA_LOOKUP_CHUNK_SIZE) {
+        let rows = Media::filter(
+            Media::fields()
+                .name()
+                .in_list(chunk.to_vec())
+                .and(Media::fields().allow_repeats().eq(false)),
+        )
+        .select(Media::fields().name())
+        .exec(&mut db.clone())
+        .await?;
+        restricted.extend(rows);
+    }
+    Ok(restricted)
 }
 
 impl AlertQueue {
@@ -49,12 +81,12 @@ impl AlertQueue {
         if listeners == 0 || alerts.is_empty() {
             return Ok(0);
         }
-        let restricted: HashSet<String> = list(&self.db)
-            .await?
-            .into_iter()
-            .filter(|media| !media.allow_repeats)
-            .map(|media| media.name)
-            .collect();
+        let referenced = distinct_referenced_names(&alerts);
+        let restricted = if referenced.is_empty() {
+            HashSet::new()
+        } else {
+            load_restricted_media(&self.db, &referenced).await?
+        };
         let mut state = self.state.lock().unwrap();
         let mut accepted = false;
         for alert in alerts {
@@ -264,7 +296,20 @@ pub fn etag(media: &Media) -> String {
 }
 
 pub async fn validate_media(db: &toasty::Db, alerts: &[Alert]) -> Result<()> {
-    let library = list(db).await?;
+    let referenced = distinct_referenced_names(alerts);
+    if referenced.is_empty() {
+        return Ok(());
+    }
+    let mut content_types = HashMap::with_capacity(referenced.len());
+    for chunk in referenced.chunks(MEDIA_LOOKUP_CHUNK_SIZE) {
+        let rows = Media::filter(Media::fields().name().in_list(chunk.to_vec()))
+            .select((Media::fields().name(), Media::fields().content_type()))
+            .exec(&mut db.clone())
+            .await?;
+        for (name, content_type) in rows {
+            content_types.insert(name, content_type);
+        }
+    }
     for alert in alerts {
         for (name, prefix) in [
             (&alert.image, "image/"),
@@ -275,9 +320,9 @@ pub async fn validate_media(db: &toasty::Db, alerts: &[Alert]) -> Result<()> {
                 continue;
             }
             ensure!(
-                library
-                    .iter()
-                    .any(|m| m.name == *name && m.content_type.starts_with(prefix)),
+                content_types
+                    .get(name.as_str())
+                    .is_some_and(|content_type| content_type.starts_with(prefix)),
                 "Missing or incorrect media type: {name}"
             );
         }

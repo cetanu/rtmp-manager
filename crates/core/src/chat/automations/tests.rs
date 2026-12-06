@@ -1542,3 +1542,243 @@ async fn compiled_engine_preserves_live_state_gates_for_external_vs_internal_eve
     );
     assert_eq!(engine.compile_count(), compiled_once);
 }
+
+#[tokio::test]
+async fn alert_validation_and_enqueue_skip_metadata_reads_without_media_names() {
+    let (db, _) = database().await;
+    // Dropping the media table proves neither validate_media nor AlertQueue::enqueue
+    // executes any query against automation_media when no media names are referenced.
+    let mut conn = db.connection().await.unwrap();
+    toasty::sql::statement("DROP TABLE automation_media")
+        .exec(&mut conn)
+        .await
+        .unwrap();
+
+    alerts::validate_media(&db, &[]).await.unwrap();
+
+    let text_alert = alerts::Alert {
+        text: "text only".into(),
+        image: String::new(),
+        video: String::new(),
+        sound: String::new(),
+        position: None,
+        duration_ms: 250,
+    };
+    alerts::validate_media(&db, std::slice::from_ref(&text_alert))
+        .await
+        .unwrap();
+
+    let queue = alerts::AlertQueue::new(db.clone());
+    let mut listener = queue.subscribe();
+    assert_eq!(queue.enqueue(Vec::new()).await.unwrap(), 0);
+    assert_eq!(queue.enqueue(vec![text_alert.clone()]).await.unwrap(), 1);
+    assert_eq!(listener.recv().await.unwrap().text, "text only");
+}
+
+#[tokio::test]
+async fn alert_validation_checks_types_missing_files_and_chunked_distinct_names() {
+    let (db, _) = database().await;
+    alerts::upload(&db, "img.png".into(), b"\x89PNG\r\n\x1a\nbody")
+        .await
+        .unwrap();
+    alerts::upload(&db, "clip.mp4".into(), b"\0\0\0\x18ftypisombody")
+        .await
+        .unwrap();
+    alerts::upload(&db, "ding.ogg".into(), b"OggSbody")
+        .await
+        .unwrap();
+
+    let valid = alerts::Alert {
+        text: "combo".into(),
+        image: "img.png".into(),
+        video: "clip.mp4".into(),
+        sound: "ding.ogg".into(),
+        position: None,
+        duration_ms: 1000,
+    };
+    // Repeated references across alerts validate cleanly.
+    alerts::validate_media(&db, &[valid.clone(), valid.clone()])
+        .await
+        .unwrap();
+
+    // Missing file error.
+    let mut missing = valid.clone();
+    missing.image = "missing.png".into();
+    let err = alerts::validate_media(&db, &[missing]).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Missing or incorrect media type: missing.png")
+    );
+
+    // Type mismatch errors for every slot.
+    let mut wrong_image = valid.clone();
+    wrong_image.image = "ding.ogg".into();
+    assert!(alerts::validate_media(&db, &[wrong_image]).await.is_err());
+
+    let mut wrong_video = valid.clone();
+    wrong_video.video = "img.png".into();
+    assert!(alerts::validate_media(&db, &[wrong_video]).await.is_err());
+
+    let mut wrong_sound = valid.clone();
+    wrong_sound.sound = "clip.mp4".into();
+    assert!(alerts::validate_media(&db, &[wrong_sound]).await.is_err());
+
+    // More than one lookup chunk (> 500 distinct referenced names).
+    let mut conn = db.connection().await.unwrap();
+    let mut sql = String::from(
+        "INSERT INTO automation_media (name, content_type, data, allow_repeats) VALUES ",
+    );
+    let extra_count = 510usize;
+    for i in 0..extra_count {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str(&format!("('bulk-{i}.png','image/png','',1)"));
+    }
+    toasty::sql::statement(&sql).exec(&mut conn).await.unwrap();
+
+    let mut bulk_alerts: Vec<alerts::Alert> = (0..extra_count)
+        .map(|i| alerts::Alert {
+            text: String::new(),
+            image: format!("bulk-{i}.png"),
+            video: String::new(),
+            sound: String::new(),
+            position: None,
+            duration_ms: 500,
+        })
+        .collect();
+    alerts::validate_media(&db, &bulk_alerts).await.unwrap();
+
+    // Missing file in the second chunk is still rejected.
+    bulk_alerts.push(alerts::Alert {
+        text: String::new(),
+        image: "bulk-missing.png".into(),
+        video: String::new(),
+        sound: String::new(),
+        position: None,
+        duration_ms: 500,
+    });
+    let err = alerts::validate_media(&db, &bulk_alerts).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Missing or incorrect media type: bulk-missing.png")
+    );
+}
+
+#[tokio::test]
+async fn alert_queue_suppresses_restricted_media_against_playing_and_waiting_and_reflects_policy_changes()
+ {
+    let (db, _) = database().await;
+    alerts::upload(&db, "a.gif".into(), b"GIF89aa")
+        .await
+        .unwrap();
+    alerts::upload(&db, "b.gif".into(), b"GIF89ab")
+        .await
+        .unwrap();
+    alerts::upload(&db, "c.gif".into(), b"GIF89ac")
+        .await
+        .unwrap();
+    alerts::set_allow_repeats(&db, "a.gif", false)
+        .await
+        .unwrap();
+    alerts::set_allow_repeats(&db, "b.gif", false)
+        .await
+        .unwrap();
+    alerts::set_allow_repeats(&db, "c.gif", false)
+        .await
+        .unwrap();
+
+    let make_alert = |text: &str, image: &str| alerts::Alert {
+        text: text.into(),
+        image: image.into(),
+        video: String::new(),
+        sound: String::new(),
+        position: None,
+        duration_ms: 250,
+    };
+
+    let queue = alerts::AlertQueue::new(db.clone());
+    let mut rx = queue.subscribe();
+
+    // First alert starts playing immediately.
+    assert_eq!(
+        queue
+            .enqueue(vec![make_alert("play-a", "a.gif")])
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(rx.recv().await.unwrap().text, "play-a");
+
+    // Second alert with distinct media enters the waiting queue.
+    assert_eq!(
+        queue
+            .enqueue(vec![make_alert("wait-b", "b.gif")])
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Duplicate of playing media is suppressed.
+    assert_eq!(
+        queue
+            .enqueue(vec![make_alert("dup-a", "a.gif")])
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Duplicate of waiting media is suppressed.
+    assert_eq!(
+        queue
+            .enqueue(vec![make_alert("dup-b", "b.gif")])
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Duplicate within the same batch is also suppressed against the newly queued waiting alert.
+    assert_eq!(
+        queue
+            .enqueue(vec![
+                make_alert("wait-c-1", "c.gif"),
+                make_alert("wait-c-2", "c.gif"),
+            ])
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Allowing repeats on b.gif lets a new b.gif alert enqueue while wait-b is still waiting.
+    alerts::set_allow_repeats(&db, "b.gif", true).await.unwrap();
+    assert_eq!(
+        queue
+            .enqueue(vec![make_alert("allow-b", "b.gif")])
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Disallowing repeats again suppresses subsequent b.gif alerts against the waiting ones.
+    alerts::set_allow_repeats(&db, "b.gif", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        queue
+            .enqueue(vec![make_alert("suppress-b-again", "b.gif")])
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Drain the queued alerts and confirm only the accepted ones play in order.
+    let expected = ["wait-b", "wait-c-1", "allow-b"];
+    for title in expected {
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.text, title);
+    }
+    assert!(rx.try_recv().is_err());
+}
