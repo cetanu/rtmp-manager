@@ -2882,4 +2882,85 @@ mod tests {
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);
     }
+
+    #[tokio::test]
+    async fn events_page_does_not_query_or_embed_automation_memory_while_closed() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-events-memory-lazy-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let config_path = temp_dir.join("config.sqlite3");
+        let client = reqwest::Client::new();
+        let (config_handle, _config) = rtmp_core::config::ConfigHandle::open(&config_path)
+            .await
+            .unwrap();
+        let metrics = Arc::new(rtmp_core::metrics::Metrics::default());
+        let app_handle = AppHandle::new(metrics, config_handle, client.clone(), 1935)
+            .await
+            .unwrap();
+
+        app_handle
+            .chat
+            .save_automation(
+                None,
+                rtmp_core::chat::automations::AutomationDefinition {
+                    name: "Lazy Rule".to_owned(),
+                    trigger: rtmp_core::chat::automations::AutomationTrigger::Internal,
+                    pattern: "type == 'lazy.seed'".to_owned(),
+                    script: "state.secret_marker = event.marker;".to_owned(),
+                    enabled: true,
+                    consume: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            app_handle
+                .chat
+                .process_internal_event(rtmp_core::chat::automations::InternalEvent::new(
+                    "lazy.seed",
+                    "lazy-seed-1",
+                    serde_json::json!({ "marker": "lazy-memory-sentinel" }),
+                ))
+                .await
+                .unwrap()
+        );
+        assert_eq!(app_handle.chat.automation_memory_queries(), 0);
+
+        let app = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app_handle.clone())
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = topcoat::serve(listener, app).await;
+        });
+
+        let response = client
+            .get(format!("http://{local_addr}/events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let html = response.text().await.unwrap();
+        assert!(html.contains("data-memory-button"));
+        assert!(
+            !html.contains("lazy-memory-sentinel"),
+            "closed memory dialog must not render stored memory on initial page load"
+        );
+        assert_eq!(
+            app_handle.chat.automation_memory_queries(),
+            0,
+            "initial /events load must not query automation memory while dialog is closed"
+        );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
 }

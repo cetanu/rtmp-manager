@@ -4,6 +4,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 
 // Run with `cargo bench -p rtmp-web --bench web`.
 fn benchmark_web(criterion: &mut Criterion) {
+    benchmarks::automation_memory::register(criterion);
     benchmarks::chat_overlay::register(criterion);
     benchmarks::conditional_media::register(criterion);
 }

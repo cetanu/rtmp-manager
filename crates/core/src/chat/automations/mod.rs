@@ -862,8 +862,17 @@ pub async fn snapshot(db: &toasty::Db) -> Result<AutomationSnapshot> {
 pub async fn save(
     db: &toasty::Db,
     id: Option<u64>,
-    mut definition: AutomationDefinition,
+    definition: AutomationDefinition,
 ) -> Result<()> {
+    let _ = save_with_memory_change(db, id, definition).await?;
+    Ok(())
+}
+
+pub(crate) async fn save_with_memory_change(
+    db: &toasty::Db,
+    id: Option<u64>,
+    mut definition: AutomationDefinition,
+) -> Result<bool> {
     definition.name = definition.name.trim().to_string();
     if definition.trigger != AutomationTrigger::Chat {
         definition.consume = false;
@@ -873,12 +882,13 @@ pub async fn save(
     tokio::task::spawn_blocking(move || runtime::validate(&validated)).await??;
     let trigger = definition.trigger.as_str().to_owned();
     let mut db = db.clone();
-    if let Some(id) = id {
+    let memory_view_changed = if let Some(id) = id {
         let mut row = StoredAutomation::filter(StoredAutomation::fields().id().eq(id))
             .first()
             .exec(&mut db)
             .await?
             .context("Automation no longer exists")?;
+        let metadata_changed = row.name != definition.name || row.trigger != trigger;
         row.update()
             .name(definition.name)
             .trigger(trigger)
@@ -888,6 +898,7 @@ pub async fn save(
             .consume(definition.consume)
             .exec(&mut db)
             .await?;
+        metadata_changed && has_stored_memory(&mut db, id).await?
     } else {
         anyhow::ensure!(
             StoredAutomation::all().count().exec(&mut db).await? < 64,
@@ -903,9 +914,10 @@ pub async fn save(
         })
         .exec(&mut db)
         .await?;
-    }
+        false
+    };
     invalidate_compiled_rules();
-    Ok(())
+    Ok(memory_view_changed)
 }
 
 pub async fn set_enabled(db: &toasty::Db, id: u64, enabled: bool) -> Result<()> {
@@ -988,6 +1000,11 @@ pub async fn replace_all_validated(
 }
 
 pub async fn delete(db: &toasty::Db, id: u64) -> Result<()> {
+    let _ = delete_with_memory_change(db, id).await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_with_memory_change(db: &toasty::Db, id: u64) -> Result<bool> {
     let mut db = db.clone();
     let mut tx = db.transaction().await?;
     let row = StoredAutomation::filter(StoredAutomation::fields().id().eq(id))
@@ -995,6 +1012,7 @@ pub async fn delete(db: &toasty::Db, id: u64) -> Result<()> {
         .exec(&mut tx)
         .await?
         .context("Automation no longer exists")?;
+    let had_memory = has_stored_memory(&mut tx, id).await?;
     row.delete().exec(&mut tx).await?;
     toasty::sql::statement("DELETE FROM chat_automation_data WHERE automation_id = ?1")
         .bind(id)
@@ -1003,7 +1021,17 @@ pub async fn delete(db: &toasty::Db, id: u64) -> Result<()> {
     // Keep executions as an audit trail and delivery deduplication ledger.
     tx.commit().await?;
     invalidate_compiled_rules();
-    Ok(())
+    Ok(had_memory)
+}
+
+async fn has_stored_memory(db: &mut dyn Executor, automation_id: u64) -> Result<bool> {
+    Ok(
+        StoredData::filter(StoredData::fields().automation_id().eq(automation_id))
+            .first()
+            .exec(db)
+            .await?
+            .is_some(),
+    )
 }
 
 async fn load_data(
@@ -1031,7 +1059,7 @@ async fn save_data(
     automation_id: u64,
     scope: &str,
     data: Map<String, Value>,
-) -> Result<()> {
+) -> Result<bool> {
     let row = StoredData::filter(
         StoredData::fields()
             .automation_id()
@@ -1042,10 +1070,12 @@ async fn save_data(
     .exec(db)
     .await?;
     if let Some(mut row) = row {
-        row.update()
-            .data(serde_json::to_string(&data)?)
-            .exec(db)
-            .await?;
+        let next = serde_json::to_string(&data)?;
+        if row.data == next {
+            return Ok(false);
+        }
+        row.update().data(next).exec(db).await?;
+        Ok(true)
     } else if !data.is_empty() {
         toasty::create!(StoredData {
             automation_id,
@@ -1054,8 +1084,10 @@ async fn save_data(
         })
         .exec(db)
         .await?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
-    Ok(())
 }
 
 pub async fn was_processed(db: &toasty::Db, message: &IncomingChatMessage) -> Result<bool> {
@@ -1104,6 +1136,7 @@ fn webhook_run_source(platform: &str) -> String {
 
 pub struct ProcessOutcome {
     pub executed: bool,
+    pub memory_changed: bool,
     pub succeeded: u64,
     pub failed: u64,
     pub consumed: bool,
@@ -1115,6 +1148,7 @@ impl ProcessOutcome {
     fn empty() -> Self {
         Self {
             executed: false,
+            memory_changed: false,
             succeeded: 0,
             failed: 0,
             consumed: false,
@@ -1216,9 +1250,11 @@ async fn process_with_rules(
         };
         let (output, error, outbound) = match result {
             Ok(result) => {
-                save_data(&mut tx, rule.id, "global", result.state).await?;
+                outcome.memory_changed |=
+                    save_data(&mut tx, rule.id, "global", result.state).await?;
                 if let Some(key) = &viewer_key {
-                    save_data(&mut tx, rule.id, key, result.viewer).await?;
+                    outcome.memory_changed |=
+                        save_data(&mut tx, rule.id, key, result.viewer).await?;
                 }
                 outcome.alerts.extend(result.alerts);
                 outcome.consumed |= rule.consume;
@@ -1330,7 +1366,8 @@ async fn process_webhook_with_rules(
         };
         let (output, error, outbound) = match result {
             Ok(result) => {
-                save_data(&mut tx, rule.id, "global", result.state).await?;
+                outcome.memory_changed |=
+                    save_data(&mut tx, rule.id, "global", result.state).await?;
                 outcome.alerts.extend(result.alerts);
                 (result.output, String::new(), result.outbound)
             }
@@ -1426,7 +1463,8 @@ async fn process_internal_event_with_rules(
         };
         let (output, error, outbound) = match result {
             Ok(result) => {
-                save_data(&mut tx, rule.id, "global", result.state).await?;
+                outcome.memory_changed |=
+                    save_data(&mut tx, rule.id, "global", result.state).await?;
                 outcome.alerts.extend(result.alerts);
                 (result.output, String::new(), result.outbound)
             }

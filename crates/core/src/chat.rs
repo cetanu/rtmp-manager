@@ -1145,6 +1145,8 @@ struct ChatActor {
     poll_results_secs: u64,
     state: ChatState,
     state_tx: watch::Sender<ChatState>,
+    memory_revision: u64,
+    memory_revision_tx: watch::Sender<u64>,
     overlay_tx: broadcast::Sender<ChatOverlayChange>,
     http_client: Client,
 }
@@ -1158,11 +1160,20 @@ impl ChatActor {
                     definition,
                     respond_to,
                 } => {
-                    let result = automations::save(&self.inbox.database, id, definition).await;
-                    if result.is_ok() {
-                        self.notify_changed();
-                    }
-                    let _ = respond_to.send(result);
+                    let result =
+                        automations::save_with_memory_change(&self.inbox.database, id, definition)
+                            .await;
+                    let response = match result {
+                        Ok(memory_changed) => {
+                            self.notify_changed();
+                            if memory_changed {
+                                self.notify_memory_changed();
+                            }
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let _ = respond_to.send(response);
                 }
                 ChatCommand::ToggleAutomation {
                     id,
@@ -1176,11 +1187,19 @@ impl ChatActor {
                     let _ = respond_to.send(result);
                 }
                 ChatCommand::DeleteAutomation { id, respond_to } => {
-                    let result = automations::delete(&self.inbox.database, id).await;
-                    if result.is_ok() {
-                        self.notify_changed();
-                    }
-                    let _ = respond_to.send(result);
+                    let result =
+                        automations::delete_with_memory_change(&self.inbox.database, id).await;
+                    let response = match result {
+                        Ok(memory_changed) => {
+                            self.notify_changed();
+                            if memory_changed {
+                                self.notify_memory_changed();
+                            }
+                            Ok(())
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let _ = respond_to.send(response);
                 }
                 ChatCommand::AutomationSnapshot { respond_to } => {
                     let _ = respond_to.send(automations::snapshot(&self.inbox.database).await);
@@ -1191,6 +1210,7 @@ impl ChatActor {
                 }
                 ChatCommand::NotifyChanged { respond_to } => {
                     self.notify_changed();
+                    self.notify_memory_changed();
                     let _ = respond_to.send(Ok(()));
                 }
                 ChatCommand::ProcessWebhook {
@@ -1203,6 +1223,9 @@ impl ChatActor {
                             handle.metrics.add_automations_failed(outcome.failed);
                             if outcome.executed {
                                 self.notify_changed();
+                            }
+                            if outcome.memory_changed {
+                                self.notify_memory_changed();
                             }
                             Ok(true)
                         }
@@ -1218,6 +1241,9 @@ impl ChatActor {
                             handle.metrics.add_automations_failed(outcome.failed);
                             if outcome.executed {
                                 self.notify_changed();
+                            }
+                            if outcome.memory_changed {
+                                self.notify_memory_changed();
                             }
                             Ok(true)
                         }
@@ -1351,6 +1377,11 @@ impl ChatActor {
         self.state_tx.send_replace(self.state.clone());
     }
 
+    fn notify_memory_changed(&mut self) {
+        self.memory_revision = self.memory_revision.wrapping_add(1);
+        self.memory_revision_tx.send_replace(self.memory_revision);
+    }
+
     fn notify_overlay_append(&mut self, message: ChatMessage, highlighted: bool) {
         self.state.revision = self.state.revision.wrapping_add(1);
         self.state.overlay_revision = self.state.overlay_revision.wrapping_add(1);
@@ -1423,6 +1454,9 @@ impl ChatActor {
             metrics.add_automations_failed(outcome.failed);
             if outcome.executed {
                 self.notify_changed();
+            }
+            if outcome.memory_changed {
+                self.notify_memory_changed();
             }
             if outcome.consumed {
                 return Ok(EnqueueOutcome::Accepted);
@@ -1737,10 +1771,12 @@ pub struct ChatHandle {
     instance_id: u64,
     sender: mpsc::Sender<ChatCommand>,
     state_rx: watch::Receiver<ChatState>,
+    memory_revision_rx: watch::Receiver<u64>,
     overlay_tx: broadcast::Sender<ChatOverlayChange>,
     metrics: Arc<Metrics>,
     telemetry: Option<Arc<crate::telemetry::Telemetry>>,
     test_message_sequence: Arc<AtomicU64>,
+    memory_queries: Arc<AtomicU64>,
     automation: automations::AutomationEngine,
 }
 
@@ -1826,11 +1862,16 @@ impl ChatHandle {
         .await
     }
     pub async fn automation_memory(&self) -> Result<Vec<automations::AutomationMemoryGroup>> {
+        self.memory_queries.fetch_add(1, Ordering::Relaxed);
         self.call(
             |respond_to| ChatCommand::AutomationMemory { respond_to },
             "Chat actor dropped automation memory response",
         )
         .await
+    }
+
+    pub fn automation_memory_queries(&self) -> u64 {
+        self.memory_queries.load(Ordering::Relaxed)
     }
     pub async fn notify_changed(&self) -> Result<()> {
         self.call(
@@ -1891,6 +1932,7 @@ impl ChatHandle {
         config_rx: watch::Receiver<Arc<crate::config::AppConfig>>,
     ) -> Result<Self> {
         let (state_tx, state_rx) = watch::channel(ChatState::default());
+        let (memory_revision_tx, memory_revision_rx) = watch::channel(0u64);
         let (overlay_tx, _) = broadcast::channel(OVERLAY_CHANGE_CHANNEL_CAPACITY);
         let (sender, receiver) = mpsc::channel(ACTOR_COMMAND_CAPACITY);
 
@@ -1904,10 +1946,12 @@ impl ChatHandle {
             instance_id: NEXT_CHAT_HANDLE_ID.fetch_add(1, Ordering::Relaxed),
             sender,
             state_rx,
+            memory_revision_rx,
             overlay_tx: overlay_tx.clone(),
             metrics,
             telemetry: None,
             test_message_sequence: Arc::new(AtomicU64::new(1)),
+            memory_queries: Arc::new(AtomicU64::new(0)),
             automation: automation.clone(),
         };
 
@@ -1956,6 +2000,8 @@ impl ChatHandle {
             poll_results_secs,
             state,
             state_tx,
+            memory_revision: 0,
+            memory_revision_tx,
             overlay_tx,
             http_client,
         };
@@ -2175,6 +2221,14 @@ impl ChatHandle {
 
     pub fn subscribe_changes(&self) -> watch::Receiver<ChatState> {
         self.state_rx.clone()
+    }
+
+    pub fn automation_memory_revision(&self) -> u64 {
+        *self.memory_revision_rx.borrow()
+    }
+
+    pub fn subscribe_automation_memory_changes(&self) -> watch::Receiver<u64> {
+        self.memory_revision_rx.clone()
     }
 
     pub fn subscribe_overlay_changes(&self) -> broadcast::Receiver<ChatOverlayChange> {
@@ -2548,6 +2602,8 @@ mod tests {
             poll_results_secs: crate::config::default_poll_results_seconds(),
             state: ChatState::default(),
             state_tx,
+            memory_revision: 0,
+            memory_revision_tx: watch::channel(0u64).0,
             overlay_tx: broadcast::channel(OVERLAY_CHANGE_CHANNEL_CAPACITY).0,
             http_client: Client::new(),
         };
