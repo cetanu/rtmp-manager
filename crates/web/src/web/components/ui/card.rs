@@ -43,7 +43,7 @@ pub async fn card_title(
     Ok(view! {
         <h3
             class=(class!(
-                "font-mono text-[11px] font-semibold tracking-[0.16em] text-foreground uppercase",
+                "hud-label font-semibold text-foreground",
                 attrs.remove("class"),
             ))
             (attrs)

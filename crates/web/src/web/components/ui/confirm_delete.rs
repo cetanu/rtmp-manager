@@ -62,7 +62,7 @@ pub async fn confirm_delete(cx: &Cx, #[default] attrs: Attributes) -> Result<imp
                 class=(class!(
                     button_variants(ButtonVariant::Destructive, ButtonSize::Md),
                     "pointer-events-none col-start-1 row-start-1 translate-x-full !transition-transform duration-200 ease-out group-data-[confirming=true]:translate-x-0 motion-reduce:!transition-none",
-                    if icon_button { "!h-8 !px-2 !text-[9px]" } else { "" },
+                    if icon_button { "!px-2" } else { "" },
                 ))
                 :aria-hidden=$(!confirming.get())
             >

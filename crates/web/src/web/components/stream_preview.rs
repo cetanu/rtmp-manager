@@ -81,7 +81,7 @@ async fn preview_status(cx: &Cx) -> Result<impl View> {
             aria-hidden="true"
         >
             <span
-                class="flex items-center gap-1.5 rounded-[3px] border border-white/10 bg-black/60 px-2 py-1 font-mono text-[10px] tracking-[0.18em] text-white/80 uppercase backdrop-blur"
+                class="flex items-center gap-1.5 rounded-[3px] border border-white/10 bg-black/60 px-2 py-1 font-mono text-xs tracking-[0.18em] text-white/80 uppercase backdrop-blur"
             >
                 <span
                     class=(if live {
@@ -97,7 +97,7 @@ async fn preview_status(cx: &Cx) -> Result<impl View> {
                 </span>
             </span>
             <span
-                class="rounded-[3px] border border-white/10 bg-black/60 px-2 py-1 font-mono text-[10px] tracking-[0.18em] text-white/80 uppercase backdrop-blur"
+                class="rounded-[3px] border border-white/10 bg-black/60 px-2 py-1 font-mono text-xs tracking-[0.18em] text-white/80 uppercase backdrop-blur"
             >
                 "// PREVIEW"
             </span>
@@ -107,12 +107,12 @@ async fn preview_status(cx: &Cx) -> Result<impl View> {
             aria-hidden="true"
         >
             <span
-                class="rounded-[3px] border border-white/10 bg-black/60 px-2 py-1 font-mono text-[10px] tracking-[0.14em] text-white/70 tabular-nums backdrop-blur"
+                class="rounded-[3px] border border-white/10 bg-black/60 px-2 py-1 font-mono text-xs tracking-[0.14em] text-white/70 tabular-nums backdrop-blur"
             >
                 (bitrate)
             </span>
             <span
-                class="rounded-[3px] border border-white/10 bg-black/60 px-2 py-1 font-mono text-[10px] tracking-[0.14em] text-white/70 tabular-nums backdrop-blur"
+                class="rounded-[3px] border border-white/10 bg-black/60 px-2 py-1 font-mono text-xs tracking-[0.14em] text-white/70 tabular-nums backdrop-blur"
             >
                 "16:9"
             </span>
@@ -121,14 +121,10 @@ async fn preview_status(cx: &Cx) -> Result<impl View> {
             hidden=(ready)
             class="absolute inset-0 flex flex-col items-center justify-center gap-2 text-center"
         >
-            <span
-                class="font-mono text-[11px] tracking-[0.24em] text-white/50 uppercase"
-            >
+            <span class="font-mono text-xs tracking-[0.24em] text-white/50 uppercase">
                 (message)
             </span>
-            <span
-                class="font-mono text-[10px] tracking-[0.18em] text-white/25 uppercase"
-            >
+            <span class="font-mono text-xs tracking-[0.18em] text-white/25 uppercase">
                 "awaiting ingest // rtmp"
             </span>
         </div>

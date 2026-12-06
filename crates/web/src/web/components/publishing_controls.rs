@@ -44,7 +44,7 @@ async fn publishing_buttons(cx: &Cx) -> Result<impl View> {
             status.state,
             StreamState::Preparing | StreamState::PreviewReady | StreamState::PreviewFailed
         );
-    let toggle_class = "inline-flex h-8 cursor-pointer items-center justify-center gap-2 rounded-sm border border-border bg-white/5 px-3 font-mono text-[11px] font-semibold tracking-[0.14em] text-muted-foreground uppercase shadow-xs transition-colors outline-none hover:border-signal/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background active:bg-white/10 disabled:pointer-events-none disabled:opacity-50 data-[live=true]:border-live/50 data-[live=true]:bg-live/10 data-[live=true]:text-live data-[live=true]:hover:bg-live/20 data-[live=true]:active:bg-live/30";
+    let toggle_class = "inline-flex h-8 cursor-pointer items-center justify-center gap-2 rounded-sm border border-border bg-white/5 px-3 font-mono text-xs font-semibold tracking-[0.14em] text-muted-foreground uppercase shadow-xs transition-colors outline-none hover:border-signal/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background active:bg-white/10 disabled:pointer-events-none disabled:opacity-50 data-[live=true]:border-live/50 data-[live=true]:bg-live/10 data-[live=true]:text-live data-[live=true]:hover:bg-live/20 data-[live=true]:active:bg-live/30";
 
     let pending = signal(cx, || false);
     let action_error = signal(cx, String::new);
@@ -83,7 +83,7 @@ async fn publishing_buttons(cx: &Cx) -> Result<impl View> {
             </button>
             <p
                 :hidden=$(action_error.get().is_empty())
-                class="font-mono text-[11px] text-live"
+                class="font-mono text-xs text-live"
             >
                 $(action_error.get())
             </p>

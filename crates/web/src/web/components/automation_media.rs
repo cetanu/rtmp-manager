@@ -34,7 +34,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                     <div class="flex flex-wrap items-center justify-between gap-3 pb-3">
                         <div class="flex items-center gap-3">
                             card_title("capacity used")
-                            <span class="font-mono text-[10px] text-muted-foreground">
+                            <span class="font-mono text-xs text-muted-foreground">
                                 (format!("{count} / 100"))
                             </span>
                         </div>
@@ -70,10 +70,10 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                     </div>
                 )
                 card_content(
-                    <p class="mb-4 text-xs text-muted-foreground">
+                    <p class="hud-description mb-4">
                         "Supported formats: PNG, GIF, JPEG, WebP, MP4, MP3, WAV or Ogg · Size limit: 10 MiB"
                     </p>
-                    <p class="mb-4 text-xs text-muted-foreground">
+                    <p class="hud-description mb-4">
                         "Set the OBS browser source to your stream canvas size. Choose Position on an image or video to drag and size it on a 16:9 canvas, then copy the generated script. Coordinates remain percentages of the canvas."
                     </p>
                     <section
@@ -137,7 +137,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                     ></p>
                                     <pre
                                         data-editor-snippet=""
-                                        class="overflow-x-auto whitespace-pre-wrap rounded-sm border border-border bg-black/30 p-2 text-[11px]"
+                                        class="overflow-x-auto whitespace-pre-wrap rounded-sm border border-border bg-black/30 p-2 text-xs"
                                     ></pre>
                                     <button
                                         type="button"
@@ -151,7 +151,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                         role="status"
                                         class="min-h-4 text-xs text-muted-foreground"
                                     ></p>
-                                    <p class="text-[11px] text-muted-foreground">
+                                    <p class="hud-description">
                                         "Drag the item to move it. Drag its lower-right handle to resize. Edges snap to the canvas."
                                     </p>
                                 </div>
@@ -161,7 +161,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                     <p
                         data-media-status=""
                         role="status"
-                        class="mb-3 hidden text-sm text-muted-foreground"
+                        class="mb-3 hidden text-xs text-muted-foreground"
                     ></p>
                     if library.is_empty() {
                         <div
@@ -227,7 +227,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                                 class="flex w-full min-w-0 flex-col items-center gap-3"
                                             >
                                                 <span
-                                                    class="font-mono text-[10px] tracking-[0.16em] text-muted-foreground uppercase"
+                                                    class="font-mono text-xs tracking-[0.16em] text-muted-foreground uppercase"
                                                 >
                                                     "Sound"
                                                 </span>
@@ -247,14 +247,12 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                     >
                                         <div class="min-w-0">
                                             <p
-                                                class="truncate font-mono text-xs"
+                                                class="truncate font-mono text-sm"
                                                 title=(media.name.clone())
                                             >
                                                 (media.name.clone())
                                             </p>
-                                            <p
-                                                class="mt-1 font-mono text-[10px] text-muted-foreground"
-                                            >
+                                            <p class="mt-1 font-mono text-xs text-muted-foreground">
                                                 (media.content_type)
                                             </p>
                                         </div>

@@ -6,8 +6,8 @@ use topcoat::{
     view::{View, component, emit, live, view},
 };
 
-const ACTIVE_LINK: &str = "rounded-[3px] bg-foreground/10 px-2.5 py-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.12em] text-foreground transition-colors";
-const INACTIVE_LINK: &str = "rounded-[3px] px-2.5 py-1.5 font-mono text-[11px] font-medium uppercase tracking-[0.12em] text-muted-foreground transition-colors hover:bg-white/5 hover:text-foreground";
+const ACTIVE_LINK: &str = "rounded-[3px] bg-foreground/10 px-2.5 py-1.5 font-mono text-xs font-semibold uppercase tracking-[0.12em] text-foreground transition-colors";
+const INACTIVE_LINK: &str = "rounded-[3px] px-2.5 py-1.5 font-mono text-xs font-medium uppercase tracking-[0.12em] text-muted-foreground transition-colors hover:bg-white/5 hover:text-foreground";
 
 const NAV_ITEMS: &[(&str, &str, &(dyn HrefTarget + Sync))] = &[
     ("Preview", "preview", &crate::web::preview_page),
@@ -42,12 +42,12 @@ pub async fn app_navigation(cx: &Cx, active_page: &'static str) -> Result<impl V
                     />
                     <span class="leading-none">
                         <span
-                            class="block font-mono text-[12px] font-bold tracking-[0.14em] text-foreground"
+                            class="block font-mono text-xs font-bold tracking-[0.14em] text-foreground"
                         >
                             "RTMP-MGR"
                         </span>
                         <span
-                            class="mt-0.5 block font-mono text-[9px] tracking-[0.18em] text-muted-foreground uppercase"
+                            class="mt-0.5 block font-mono text-xs tracking-[0.18em] text-muted-foreground uppercase"
                         >
                             (env!("CARGO_PKG_VERSION"))
                         </span>
@@ -83,7 +83,7 @@ async fn connection_status(cx: &Cx) -> Result<impl View> {
                     } else {
                         None
                     })
-                    class="flex items-center gap-1.5 font-mono text-[10px] tracking-[0.18em] text-muted-foreground uppercase"
+                    class="flex items-center gap-1.5 font-mono text-xs tracking-[0.18em] text-muted-foreground uppercase"
                     role="status"
                     aria-live="polite"
                 >

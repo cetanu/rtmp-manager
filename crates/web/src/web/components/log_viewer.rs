@@ -23,7 +23,7 @@ pub async fn log_viewer(cx: &Cx) -> Result<impl View> {
                     <div
                         role="log"
                         aria-live="polite"
-                        class="hud-scanlines flex h-[65vh] flex-col-reverse overflow-auto bg-black/80 p-4 font-mono text-[11px] leading-5 text-signal/80"
+                        class="hud-scanlines flex h-[65vh] flex-col-reverse overflow-auto bg-black/80 p-4 font-mono text-xs leading-5 text-signal/80"
                     >
                         <div>
                             if entries.is_empty() {

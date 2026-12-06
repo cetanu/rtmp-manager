@@ -46,7 +46,7 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
     let targets = app.config.get().targets.clone();
 
     Ok(view! {
-        <rtmp-metrics class="block">
+        <rtmp-metrics class="block text-xs">
             <section aria-labelledby="ingest-heading">
                 <div class="mb-2 flex items-center gap-4">
                     <h2 id="ingest-heading" class="hud-label flex items-center gap-2">
@@ -64,22 +64,14 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                             attrs: attributes! { class="!px-3" },
                             <div class="flex items-center justify-between gap-3">
                                 card_title("Streamer ingest")
-                                <span
-                                    class="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground"
-                                >
-                                    "Inbound"
-                                </span>
+                                <span class="hud-label">"Inbound"</span>
                             </div>
                         )
                         card_content(
                             attrs: attributes! { class="!px-3" },
                             <div class="mb-2">
-                                <div
-                                    class="text-xs uppercase tracking-[0.18em] text-muted-foreground font-mono"
-                                >
-                                    "Ingest bitrate"
-                                </div>
-                                <div class="hud-value text-xl" data-ingest-bitrate="true">
+                                <div class="hud-label">"Ingest bitrate"</div>
+                                <div class="hud-value" data-ingest-bitrate="true">
                                     (format_bitrate(ingest_bps))
                                 </div>
                             </div>
@@ -99,12 +91,8 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                         card_content(
                             attrs: attributes! { class="!px-3" },
                             <div class="mb-2">
-                                <div
-                                    class="text-xs uppercase tracking-[0.18em] text-muted-foreground font-mono"
-                                >
-                                    "Total received"
-                                </div>
-                                <div class="hud-value text-xl" data-transfer-value="true">
+                                <div class="hud-label">"Total received"</div>
+                                <div class="hud-value" data-transfer-value="true">
                                     (format_bytes(ingest_bytes))
                                 </div>
                             </div>
@@ -124,12 +112,8 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                         card_content(
                             attrs: attributes! { class="!px-3" },
                             <div class="mb-2">
-                                <div
-                                    class="text-xs uppercase tracking-[0.18em] text-muted-foreground font-mono"
-                                >
-                                    "Total sent"
-                                </div>
-                                <div class="hud-value text-xl" data-transfer-value="true">
+                                <div class="hud-label">"Total sent"</div>
+                                <div class="hud-value" data-transfer-value="true">
                                     (format_bytes(egress_bytes))
                                 </div>
                             </div>
@@ -149,12 +133,8 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                         card_content(
                             attrs: attributes! { class="!px-3" },
                             <div class="mb-2">
-                                <div
-                                    class="text-xs uppercase tracking-[0.18em] text-muted-foreground font-mono"
-                                >
-                                    "Received + sent"
-                                </div>
-                                <div class="hud-value text-xl" data-transfer-value="true">
+                                <div class="hud-label">"Received + sent"</div>
+                                <div class="hud-value" data-transfer-value="true">
                                     (format_bytes(total_bytes))
                                 </div>
                             </div>
@@ -190,9 +170,7 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                                 attrs: attributes! { class="!px-3" },
                                 <div class="flex items-center justify-between gap-3">
                                     card_title((target.name.clone()))
-                                    <span
-                                        class="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground"
-                                    >
+                                    <span class="hud-label">
                                         (if sample.is_some() { "Relaying" } else { "Idle" })
                                     </span>
                                 </div>
@@ -201,12 +179,8 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                                 attrs: attributes! { class="!px-3" },
                                 <div class="mb-2">
                                     <div>
-                                        <div
-                                            class="text-xs uppercase tracking-[0.18em] text-muted-foreground font-mono"
-                                        >
-                                            "Outbound bitrate"
-                                        </div>
-                                        <div class="hud-value text-xl" data-bitrate-out="true">
+                                        <div class="hud-label">"Outbound bitrate"</div>
+                                        <div class="hud-value" data-bitrate-out="true">
                                             (format_bitrate(outbound))
                                         </div>
                                     </div>
@@ -221,7 +195,9 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                     }
                 </div>
                 if targets.is_empty() {
-                    "No targets configured. Add a target to begin collecting throughput metrics."
+                    <p class="hud-description">
+                        "No targets configured. Add a target to begin collecting throughput metrics."
+                    </p>
                 }
             </section>
             <section aria-labelledby="chat-messages-heading" class="mt-6">
@@ -241,25 +217,14 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                             attrs: attributes! { class="!px-3" },
                             <div class="flex items-center justify-between gap-3">
                                 card_title("Messages received")
-                                <span
-                                    class="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground"
-                                >
-                                    "All sources"
-                                </span>
+                                <span class="hud-label">"All sources"</span>
                             </div>
                         )
                         card_content(
                             attrs: attributes! { class="!px-3" },
                             <div class="mb-2">
-                                <div
-                                    class="text-xs uppercase tracking-[0.18em] text-muted-foreground font-mono"
-                                >
-                                    "Total messages"
-                                </div>
-                                <div
-                                    class="hud-value text-xl"
-                                    data-chat-messages-received="true"
-                                >
+                                <div class="hud-label">"Total messages"</div>
+                                <div class="hud-value" data-chat-messages-received="true">
                                     (chat_messages_received.to_string())
                                 </div>
                             </div>
@@ -298,22 +263,14 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                                 attrs: attributes! { class="!px-3" },
                                 <div class="mb-2 flex gap-6">
                                     <div>
-                                        <div
-                                            class="text-xs uppercase tracking-[0.18em] text-muted-foreground font-mono"
-                                        >
-                                            (success_label)
-                                        </div>
-                                        <div class="hud-value text-xl" data-chat-success="true">
+                                        <div class="hud-label">(success_label)</div>
+                                        <div class="hud-value" data-chat-success="true">
                                             (success.to_string())
                                         </div>
                                     </div>
                                     <div>
-                                        <div
-                                            class="text-xs uppercase tracking-[0.18em] text-muted-foreground font-mono"
-                                        >
-                                            (failure_label)
-                                        </div>
-                                        <div class="hud-value text-xl" data-chat-failure="true">
+                                        <div class="hud-label">(failure_label)</div>
+                                        <div class="hud-value" data-chat-failure="true">
                                             (failure.to_string())
                                         </div>
                                     </div>

@@ -52,7 +52,8 @@ customElements.define("rtmp-metrics", class extends HTMLElement {
       context.clearRect(0, 0, width, height);
 
       const maximum = Math.max(minimum, ...values, ...additionalSeries.flatMap((series) => series.values));
-      context.font = '10px "JetBrains Mono", monospace';
+      const style = getComputedStyle(canvas);
+      context.font = `${style.fontSize} ${style.fontFamily}`;
       const tickLabels = Array.from({ length: 4 }, (_, index) =>
         formatValue(maximum * (1 - index / 3)));
       const left = Math.ceil(Math.max(...tickLabels.map((text) => context.measureText(text).width))) + 8;
@@ -71,7 +72,8 @@ customElements.define("rtmp-metrics", class extends HTMLElement {
         context.fillText(tickLabels[index], 0, y + 4);
       }
 
-      [{ values, color, label }, ...additionalSeries].forEach((series, seriesIndex) => {
+      let legendX = 8;
+      for (const series of [{ values, color, label }, ...additionalSeries]) {
         context.strokeStyle = series.color;
         context.lineWidth = 2;
         context.beginPath();
@@ -83,12 +85,12 @@ customElements.define("rtmp-metrics", class extends HTMLElement {
         });
         context.stroke();
 
-        const legendX = left + seriesIndex * 90;
         context.fillStyle = series.color;
         context.fillRect(legendX, height - 10, 10, 3);
         context.fillStyle = "rgb(148, 163, 184)";
         context.fillText(series.label, legendX + 15, height - 6);
-      });
+        legendX += Math.ceil(context.measureText(series.label).width) + 25;
+      }
     }
 
     function render() {

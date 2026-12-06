@@ -65,7 +65,7 @@ pub(crate) async fn chat_message_card(
             data-highlighted=(data_highlighted)
         >
             chat_source_icon(source: message.source)
-            <p class="min-w-0 break-words text-sm leading-snug">
+            <p class="min-w-0 font-sans break-words text-sm leading-snug">
                 <span class=(format!("mr-2 font-semibold {author_color}"))>
                     (message.author)
                 </span>

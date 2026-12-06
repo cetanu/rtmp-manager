@@ -6,9 +6,9 @@ use topcoat::{
 
 const INPUT: StaticClass = class!(
     "h-8 w-full min-w-0 rounded-sm border border-border bg-black/50 px-2.5 \
-     font-mono text-xs tabular-nums shadow-xs transition-colors outline-none \
-     placeholder:text-muted-foreground placeholder:font-sans \
-     file:mr-3 file:h-full file:border-0 file:bg-transparent file:text-xs file:font-medium \
+     font-mono text-sm tabular-nums shadow-xs transition-colors outline-none \
+     placeholder:text-muted-foreground \
+     file:mr-3 file:h-full file:border-0 file:bg-transparent file:text-xs file:font-medium file:tracking-[0.12em] file:uppercase \
      hover:border-white/15 focus-visible:border-signal/60 focus-visible:ring-1 \
      focus-visible:ring-signal/40 disabled:pointer-events-none disabled:opacity-50",
 );

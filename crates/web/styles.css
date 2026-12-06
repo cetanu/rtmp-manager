@@ -1,5 +1,4 @@
-/* Ops / control-room theme. Dark-first, terminal-chic HUD.
-   Geist + JetBrains Mono are loaded in <head>; tokens exposed as Tailwind utilities. */
+/* Dark-first control-room theme. */
 
 @import "tailwindcss";
 
@@ -12,11 +11,14 @@
    the ops palette so bare markup still renders as control-room. */
 @custom-variant dark (&:is(.dark *));
 
+@theme {
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --default-font-family: var(--font-mono);
+}
+
 /* Expose the tokens as Tailwind utilities. */
 @theme inline {
-  --font-sans: "Inter", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-
   --color-background: var(--background);
   --color-panel: var(--panel);
   --color-foreground: var(--foreground);
@@ -92,7 +94,7 @@
 
 @layer base {
   body {
-    @apply bg-background font-sans text-foreground antialiased;
+    @apply bg-background text-sm text-foreground antialiased;
     background-image:
       radial-gradient(oklch(1 0 0 / 4.5%) 1px, transparent 1px);
     background-size: 22px 22px;
@@ -114,10 +116,6 @@
   ::selection {
     background: oklch(0.86 0.22 145 / 30%);
   }
-
-  canvas {
-    @apply font-mono;
-  }
 }
 
 @layer components {
@@ -129,14 +127,19 @@
       0 12px 32px -20px oklch(0 0 0 / 70%);
   }
 
-  /* 10px uppercase mono eyebrow used for every section header. */
+  /* Tracked uppercase labels and section headings. */
   .hud-label {
-    @apply font-mono text-[10px] font-medium tracking-[0.18em] text-muted-foreground uppercase;
+    @apply font-mono text-xs font-medium tracking-[0.18em] text-muted-foreground uppercase;
+  }
+
+  /* Supporting copy for settings and instructions. */
+  .hud-description {
+    @apply font-sans text-xs leading-relaxed text-muted-foreground;
   }
 
   /* Big readout: bitrates, counts, timecodes. Always tabular. */
   .hud-value {
-    @apply font-mono font-semibold tracking-tight tabular-nums;
+    @apply font-mono text-xl font-semibold tracking-tight tabular-nums;
   }
 
   /* Segmented command-bar container for nav tabs. */

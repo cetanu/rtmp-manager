@@ -15,6 +15,7 @@ async fn alert_overlay(cx: &Cx) -> Result<impl View> {
             <head>
                 <meta charset="UTF-8" />
                 <title>"RTMP Manager Alerts Overlay"</title>
+                app_styles()
                 <script src=(SCRIPT) defer="defer"></script>
             </head>
             <body
@@ -23,7 +24,8 @@ async fn alert_overlay(cx: &Cx) -> Result<impl View> {
             >
                 <div
                     id="alert-stage"
-                    style="position:relative;width:100vw;height:100vh;color:white;font:bold 48px sans-serif;text-align:center;text-shadow:0 2px 6px black"
+                    class="font-sans text-4xl leading-tight font-bold"
+                    style="position:relative;width:100vw;height:100vh;color:white;text-align:center;text-shadow:0 2px 6px black"
                 ></div>
             </body>
         </html>

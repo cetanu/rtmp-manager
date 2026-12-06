@@ -58,7 +58,7 @@ pub enum ButtonSize {
 impl ButtonSize {
     fn classes(self) -> StaticClass {
         match self {
-            Self::Md => class!("h-8 rounded-sm px-3 text-[11px] gap-2"),
+            Self::Md => class!("h-8 rounded-sm px-3 text-xs gap-2"),
             Self::Icon => class!("size-8 rounded-sm"),
         }
     }

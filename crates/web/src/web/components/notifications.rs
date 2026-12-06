@@ -119,7 +119,7 @@ async fn notification_list(cx: &Cx, rules: Vec<NotificationRule>) -> Result<impl
             title: "Notifications",
             <div class="flex min-w-0 flex-col gap-3 md:col-span-2" data-notification-list="">
                 if rules.is_empty() {
-                    <p class="text-sm text-muted-foreground">"No notification rules configured."</p>
+                    <p class="hud-description">"No notification rules configured."</p>
                 }
                 #[key(rule.id.clone())]
                 for rule in rules {
@@ -156,7 +156,7 @@ async fn notification_row(cx: &Cx, rule: NotificationRule) -> Result<impl View> 
                         class=(if enabled { "hud-dot bg-signal text-signal" } else { "hud-dot bg-live text-live" })
                     ></span>
                     <h3 class="min-w-0 break-words font-semibold">(rule.name.clone())</h3>
-                    <span class="rounded border border-border bg-white/5 px-1.5 py-0.5 font-mono text-[10px] tracking-[0.12em] text-muted-foreground uppercase">
+                    <span class="rounded border border-border bg-white/5 px-1.5 py-0.5 font-mono text-xs tracking-[0.12em] text-muted-foreground uppercase">
                         (match rule.trigger {
                             NotificationTrigger::StreamStarted => "Stream started",
                             NotificationTrigger::StreamInactive => "Stream inactive",
@@ -188,10 +188,10 @@ async fn notification_row(cx: &Cx, rule: NotificationRule) -> Result<impl View> 
                     </div>
                 </div>
             </div>
-            <p role="status" class="text-sm text-muted-foreground" :hidden=$(result.get().is_empty())>
+            <p role="status" class="text-xs text-muted-foreground" :hidden=$(result.get().is_empty())>
                 $(result.get())
             </p>
-            <p role="alert" class="text-sm text-destructive" :hidden=$(error.get().is_empty())>
+            <p role="alert" class="text-xs text-destructive" :hidden=$(error.get().is_empty())>
                 $(error.get())
             </p>
         </article>
@@ -289,7 +289,10 @@ async fn notification_editor(cx: &Cx, rule: Option<NotificationRule>) -> Result<
                 class="fixed inset-0 m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-3xl overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-lg backdrop:bg-black/60"
             >
                 <div class="flex flex-col gap-4">
-                    <h2 id=(&title_id) class="text-lg font-semibold">
+                    <h2
+                        id=(&title_id)
+                        class="hud-label font-semibold text-foreground"
+                    >
                         (if editing { "Edit notification" } else { "Add notification" })
                     </h2>
                     form_field(
@@ -310,7 +313,7 @@ async fn notification_editor(cx: &Cx, rule: Option<NotificationRule>) -> Result<
                         <select
                             id=(trigger_id)
                             form=""
-                            class="rounded-md border border-border bg-background p-2"
+                            class="rounded-md border border-border bg-background p-2 text-sm"
                             :value=$(trigger.get())
                             @change=$(move |event: Event| trigger.set(event.target.value))
                         >
@@ -332,7 +335,7 @@ async fn notification_editor(cx: &Cx, rule: Option<NotificationRule>) -> Result<
                                 @input=$(move |event: Event| inactive_days.set(event.target.value))
                             })
                         )
-                        <label class="flex items-center gap-2 text-sm">
+                        <label class="hud-label flex items-center gap-2">
                             switch(attrs: attributes! {
                                 form=""
                                 checked=(saved_repeat)
@@ -348,7 +351,7 @@ async fn notification_editor(cx: &Cx, rule: Option<NotificationRule>) -> Result<
                         <select
                             id=(format_id)
                             form=""
-                            class="rounded-md border border-border bg-background p-2"
+                            class="rounded-md border border-border bg-background p-2 text-sm"
                             :value=$(format.get())
                             @change=$(move |event: Event| format.set(event.target.value))
                         >
@@ -371,7 +374,7 @@ async fn notification_editor(cx: &Cx, rule: Option<NotificationRule>) -> Result<
                             }
                         )
                         if configured {
-                            <label class="flex items-center gap-2 text-sm">
+                            <label class="hud-label flex items-center gap-2">
                                 switch(attrs: attributes! {
                                     form=""
                                     checked=(false)
@@ -397,7 +400,7 @@ async fn notification_editor(cx: &Cx, rule: Option<NotificationRule>) -> Result<
                             field_description("Use {days} to insert the number of days since publishing ended.")
                         </div>
                     )
-                    <label class="flex items-center gap-2 text-sm">
+                    <label class="hud-label flex items-center gap-2">
                         switch(attrs: attributes! {
                             form=""
                             checked=(saved_enabled)
@@ -437,7 +440,7 @@ async fn notification_editor(cx: &Cx, rule: Option<NotificationRule>) -> Result<
                         </button>
                         <button type="button" class=(outline) commandfor=(&dialog_id) command="close">"Cancel"</button>
                     </div>
-                    <p role="alert" class="text-sm text-destructive" :hidden=$(error.get().is_empty())>
+                    <p role="alert" class="text-xs text-destructive" :hidden=$(error.get().is_empty())>
                         $(error.get())
                     </p>
                 </div>

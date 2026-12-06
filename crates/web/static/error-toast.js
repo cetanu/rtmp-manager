@@ -117,7 +117,7 @@ class ErrorToaster extends HTMLElement {
     content.className = "min-w-0 flex-1";
 
     const title = document.createElement("p");
-    title.className = "font-mono text-[11px] font-bold tracking-[0.12em] text-live uppercase";
+    title.className = "font-mono text-xs font-bold tracking-[0.12em] text-live uppercase";
     title.textContent = "Error";
 
     const text = document.createElement("p");

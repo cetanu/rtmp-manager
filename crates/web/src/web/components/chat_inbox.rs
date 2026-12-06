@@ -52,7 +52,7 @@ async fn chat_toggle(
                 type="button"
                 role="switch"
                 aria-label=(format!("Toggle {label}"))
-                class="group inline-flex h-8 cursor-pointer items-center gap-2 rounded-sm border border-border bg-white/5 px-3 font-mono text-[11px] font-semibold tracking-[0.12em] text-muted-foreground uppercase shadow-xs transition-colors outline-none hover:border-signal/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 data-[checked=true]:border-signal/50 data-[checked=true]:bg-signal/10 data-[checked=true]:text-signal"
+                class="group inline-flex h-8 cursor-pointer items-center gap-2 rounded-sm border border-border bg-white/5 px-3 font-mono text-xs font-semibold tracking-[0.12em] text-muted-foreground uppercase shadow-xs transition-colors outline-none hover:border-signal/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 data-[checked=true]:border-signal/50 data-[checked=true]:bg-signal/10 data-[checked=true]:text-signal"
                 :aria-checked=$(if enabled.get() { "true" } else { "false" })
                 :data-checked=$(enabled.get())
                 :disabled=$(pending.get())
@@ -212,31 +212,31 @@ async fn poll_setup(cx: &Cx, signals: PollSetupSignals) -> Result<impl View> {
                 class="flex flex-1 flex-col justify-center !px-3 py-4 sm:!px-6"
             },
             <div class="mx-auto flex w-full max-w-2xl flex-col gap-4">
-                <label for="chat-poll-question" class="text-sm font-medium">
-                    "Question"
+                <label for="chat-poll-question">
+                    <span class="hud-label">"Question"</span>
                     <input
                         id="chat-poll-question"
                         type="text"
                         maxlength="280"
                         placeholder="What should we do next?"
-                        class="mt-2 h-10 w-full rounded-lg border border-border bg-background px-3 text-base sm:text-sm"
+                        class="mt-2 h-10 w-full rounded-lg border border-border bg-background px-3 text-sm"
                         @input=$(move |event: Event| question.set(event.target.value))
                     />
                 </label>
-                <label for="chat-poll-options" class="text-sm font-medium">
-                    "Options (2–6, one per line)"
+                <label for="chat-poll-options">
+                    <span class="hud-label">"Options (2–6, one per line)"</span>
                     <textarea
                         id="chat-poll-options"
                         rows="4"
                         placeholder="Option one\nOption two"
-                        class="mt-2 block w-full max-w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-base sm:text-sm"
+                        class="mt-2 block w-full max-w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm"
                         @input=$(move |event: Event| options.set(event.target.value))
                     ></textarea>
                 </label>
                 <p
                     role="alert"
                     :hidden=$(error.get().is_empty())
-                    class="text-sm text-destructive"
+                    class="text-xs text-destructive"
                 >
                     $(error.get())
                 </p>
@@ -652,12 +652,8 @@ async fn inbox_messages(cx: &Cx) -> Result<impl View> {
                     data-ends-at=(ends_at.clone())
                     class="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-2 text-center"
                 >
-                    <div
-                        class="text-xs font-semibold uppercase tracking-[0.2em] text-muted-foreground"
-                    >
-                        "Focus mode"
-                    </div>
-                    <div class="text-lg font-semibold">(message)</div>
+                    <div class="hud-label font-semibold">"Focus mode"</div>
+                    <div class="font-sans text-xl font-semibold">(message)</div>
                     <canvas
                         data-pomodoro-hourglass="true"
                         data-started-at=(started_at)
@@ -671,13 +667,13 @@ async fn inbox_messages(cx: &Cx) -> Result<impl View> {
                     <div
                         data-pomodoro-countdown="true"
                         data-ends-at=(ends_at)
-                        class="mt-1 font-mono text-lg font-semibold tabular-nums text-muted-foreground"
+                        class="hud-value mt-1 text-muted-foreground"
                     >
                         (remaining)
                     </div>
                     <div
                         id="chat-focus-waiting"
-                        class="mt-1 text-sm text-muted-foreground"
+                        class="mt-1 text-xs text-muted-foreground"
                     >
                         (if snapshot.queued == 1 {
                             "1 message waiting".to_string()
@@ -692,13 +688,11 @@ async fn inbox_messages(cx: &Cx) -> Result<impl View> {
                     id="chat-poll-status"
                     class="flex min-h-0 flex-1 flex-col justify-center gap-4 px-2"
                 >
-                    <div
-                        class="text-center text-xs font-semibold uppercase tracking-[0.2em] text-muted-foreground"
-                    >
+                    <div class="text-center hud-label font-semibold">
                         (if poll.is_active() { "Poll" } else { "Poll results" })
                     </div>
                     <div
-                        class="text-center text-xl font-semibold [overflow-wrap:anywhere]"
+                        class="text-center font-sans text-xl font-semibold [overflow-wrap:anywhere]"
                     >
                         (poll.question.clone())
                     </div>
@@ -723,8 +717,8 @@ async fn inbox_messages(cx: &Cx) -> Result<impl View> {
                                         aria-hidden="true"
                                     ></div>
                                 }
-                                <span class="relative min-w-0 break-words">
-                                    <span class="mr-2 font-bold text-primary">
+                                <span class="relative min-w-0 font-sans break-words">
+                                    <span class="mr-2 font-mono font-bold text-primary">
                                         (format!("{}.", option.number))
                                     </span>
                                     (option.label.clone())
@@ -735,7 +729,7 @@ async fn inbox_messages(cx: &Cx) -> Result<impl View> {
                             </div>
                         }
                     </div>
-                    <div class="text-center text-sm text-muted-foreground">
+                    <div class="text-center text-xs text-muted-foreground">
                         (if poll.is_active() {
                             format!("{} votes", poll_total_votes)
                         } else if poll.total_votes() == 1 {
@@ -753,7 +747,7 @@ async fn inbox_messages(cx: &Cx) -> Result<impl View> {
                 >
                     if snapshot.messages.is_empty() {
                         <div
-                            class="flex h-full min-h-32 items-center justify-center border border-border bg-black/30 px-4 text-center font-mono text-[11px] text-muted-foreground"
+                            class="flex h-full min-h-32 items-center justify-center border border-border bg-black/30 px-4 text-center font-mono text-xs text-muted-foreground"
                         >
                             "// No chat messages waiting."
                         </div>
@@ -775,7 +769,7 @@ async fn inbox_messages(cx: &Cx) -> Result<impl View> {
             }
             if show_chat {
                 <div
-                    class="mt-1 flex justify-end gap-4 border-t border-border pt-2 pb-1 font-mono text-[10px] tracking-[0.12em] uppercase"
+                    class="mt-1 flex justify-end gap-4 border-t border-border pt-2 pb-1 font-mono text-xs tracking-[0.12em] uppercase"
                 >
                     if queue_mode {
                         <span class="text-muted-foreground">

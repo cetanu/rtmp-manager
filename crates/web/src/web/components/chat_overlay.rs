@@ -38,6 +38,13 @@ body {
     min-height: calc(100vh - 1rem);
     min-height: calc(100dvh - 1rem);
 }
+#chat-overlay-pomodoro,
+#chat-overlay-poll {
+    font-size: clamp(0.875rem, 3vh, 1.25rem);
+}
+.chat-overlay-heading {
+    font-size: clamp(1.5rem, 6vh, 2.25rem);
+}
 #chat-overlay-poll {
     flex: 1;
     box-sizing: border-box;
@@ -54,7 +61,6 @@ body {
 }
 .chat-overlay-poll-question {
     margin-top: clamp(0.5rem, 2vh, 0.75rem) !important;
-    font-size: clamp(1.5rem, 6vh, 2.25rem) !important;
 }
 .chat-overlay-poll-options {
     gap: clamp(0.5rem, 1.5vh, 1rem) !important;
@@ -63,12 +69,8 @@ body {
 .chat-overlay-poll-option {
     padding: clamp(0.5rem, 1.5vh, 1rem) clamp(0.75rem, 2vw, 1.25rem) !important;
 }
-.chat-overlay-poll-option-row {
-    font-size: clamp(0.95rem, 3vh, 1.25rem) !important;
-}
 .chat-overlay-poll-footer {
     margin-top: clamp(0.75rem, 2vh, 1.5rem) !important;
-    font-size: clamp(0.9rem, 2.5vh, 1.125rem) !important;
 }
 @media (max-height: 500px) {
     #chat-overlay-poll {
@@ -76,7 +78,6 @@ body {
     }
     .chat-overlay-poll-question {
         margin-top: 0.5rem !important;
-        font-size: 1.75rem !important;
     }
     .chat-overlay-poll-options {
         gap: 0.5rem !important;
@@ -85,21 +86,14 @@ body {
     .chat-overlay-poll-option {
         padding: 0.625rem 0.75rem !important;
     }
-    .chat-overlay-poll-option-row {
-        font-size: 1.125rem !important;
-    }
     .chat-overlay-poll-footer {
         margin-top: 0.75rem !important;
-        font-size: 0.875rem !important;
     }
     .chat-overlay-poll-options[data-dense="true"] {
         gap: 0.375rem !important;
     }
     .chat-overlay-poll-options[data-dense="true"] .chat-overlay-poll-option {
         padding: 0.375rem 0.75rem !important;
-    }
-    .chat-overlay-poll-options[data-dense="true"] .chat-overlay-poll-option-row {
-        font-size: 1rem !important;
     }
     #chat-overlay-poll #chat-overlay-poll-waiting {
         display: none;
@@ -199,17 +193,13 @@ pub async fn chat_overlay_page(cx: &Cx) -> Result<impl View> {
                     name="description"
                     content="OBS browser source overlay for aggregated live stream chat."
                 />
-                <link
-                    href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap"
-                    rel="stylesheet"
-                />
-                <link rel="stylesheet" href=(crate::web::TAILWIND_STYLESHEET) />
+                crate::web::app_styles()
                 <script src=(crate::web::OVERLAY_EVENTS_SCRIPT) defer="defer"></script>
                 <script src=(crate::web::POMODORO_HOURGLASS_SCRIPT) defer="defer"></script>
                 <style>(OVERLAY_CSS)</style>
             </head>
             <body
-                class="min-h-screen bg-transparent p-2 font-sans text-foreground antialiased selection:bg-none"
+                class="min-h-screen p-2 selection:bg-none"
                 style="background: transparent !important; background-color: transparent !important;"
             >
                 chat_overlay()
@@ -264,13 +254,11 @@ pub async fn chat_overlay_messages(
                     data-ends-at=(state.ends_at_unix_ms.to_string())
                     class="flex min-h-[calc(100dvh-1rem)] w-full flex-1 flex-col items-center justify-center rounded-xl border border-white/10 bg-black/60 px-8 py-10 text-center shadow-xs backdrop-blur-xs"
                 >
-                    <div
-                        class="text-xs font-semibold uppercase tracking-[0.2em] text-zinc-400"
-                    >
+                    <div class="hud-label font-semibold text-zinc-400">
                         "Focus mode"
                     </div>
                     <div
-                        class="mt-3 w-full text-4xl font-bold leading-tight break-words text-zinc-100"
+                        class="chat-overlay-heading mt-3 w-full font-sans font-bold leading-tight break-words text-zinc-100"
                     >
                         (state.message.clone())
                     </div>
@@ -287,11 +275,11 @@ pub async fn chat_overlay_messages(
                     <div
                         data-pomodoro-countdown="true"
                         data-ends-at=(state.ends_at_unix_ms.to_string())
-                        class="mt-3 font-mono text-2xl font-semibold tabular-nums text-zinc-300"
+                        class="mt-3 font-mono font-semibold tabular-nums text-zinc-300"
                     >
                         (state.remaining_mm_ss(now))
                     </div>
-                    <div id="chat-overlay-waiting" class="mt-3 text-xl text-zinc-400">
+                    <div id="chat-overlay-waiting" class="mt-3 text-zinc-400">
                         (if queued == 1 {
                             "1 message waiting".to_string()
                         } else {
@@ -305,13 +293,11 @@ pub async fn chat_overlay_messages(
                     id="chat-overlay-poll"
                     class="chat-overlay-poll flex min-h-[calc(100dvh-1rem)] w-full flex-1 flex-col justify-center rounded-xl border border-white/10 bg-black/60 px-8 py-10 shadow-xs backdrop-blur-xs"
                 >
-                    <div
-                        class="text-center text-xs font-semibold uppercase tracking-[0.2em] text-zinc-400"
-                    >
+                    <div class="hud-label text-center font-semibold text-zinc-400">
                         (if poll.is_active() { "Poll" } else { "Poll results" })
                     </div>
                     <div
-                        class="chat-overlay-poll-question mt-3 text-center text-4xl font-bold leading-tight break-words text-zinc-100"
+                        class="chat-overlay-heading chat-overlay-poll-question mt-3 text-center font-sans font-bold leading-tight break-words text-zinc-100"
                     >
                         (poll.question.clone())
                     </div>
@@ -343,10 +329,10 @@ pub async fn chat_overlay_messages(
                                     ></div>
                                 }
                                 <div
-                                    class="chat-overlay-poll-option-row relative flex items-center justify-between gap-4 text-xl text-zinc-100"
+                                    class="relative flex items-center justify-between gap-4 text-zinc-100"
                                 >
-                                    <span class="min-w-0 break-words">
-                                        <span class="mr-3 font-bold text-primary">
+                                    <span class="min-w-0 font-sans break-words">
+                                        <span class="mr-3 font-mono font-bold text-primary">
                                             (format!("{}.", option.number))
                                         </span>
                                         (option.label.clone())
@@ -361,7 +347,7 @@ pub async fn chat_overlay_messages(
                         }
                     </div>
                     <div
-                        class="chat-overlay-poll-footer mt-6 text-center text-lg text-zinc-400"
+                        class="chat-overlay-poll-footer mt-6 text-center text-zinc-400"
                     >
                         (if poll.is_active() {
                             format!(
@@ -376,7 +362,7 @@ pub async fn chat_overlay_messages(
                     </div>
                     <div
                         id="chat-overlay-poll-waiting"
-                        class="mt-3 text-center text-xl text-zinc-400"
+                        class="mt-3 text-center text-zinc-400"
                     >
                         (if queued == 1 {
                             "1 message waiting".to_string()

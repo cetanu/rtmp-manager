@@ -43,7 +43,7 @@ use components::{
     webhook_audit::webhook_audit,
 };
 
-pub(crate) const TAILWIND_STYLESHEET: Asset = stylesheet!();
+const TAILWIND_STYLESHEET: Asset = stylesheet!();
 pub(crate) const FAVICON: Asset = asset!("rtmp.png");
 pub(crate) const OVERLAY_EVENTS_SCRIPT: Asset = asset!("static/overlay-events.js");
 pub(crate) const POMODORO_HOURGLASS_SCRIPT: Asset = asset!("static/pomodoro-hourglass.js");
@@ -124,6 +124,23 @@ fn metrics_sample_interval(status: StreamStatus) -> Duration {
 }
 
 #[component]
+async fn app_styles(cx: &Cx) -> Result<impl View> {
+    Ok(view! {
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link
+            rel="preconnect"
+            href="https://fonts.gstatic.com"
+            crossorigin="crossorigin"
+        />
+        <link
+            href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+            rel="stylesheet"
+        />
+        <link rel="stylesheet" href=(TAILWIND_STYLESHEET) />
+    })
+}
+
+#[component]
 async fn app_page(cx: &Cx, active_page: &'static str) -> Result<impl View> {
     Ok(view! {
         <!DOCTYPE html>
@@ -133,17 +150,7 @@ async fn app_page(cx: &Cx, active_page: &'static str) -> Result<impl View> {
                 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
                 topcoat::metadata::tags()
                 <link rel="icon" type="image/png" href=(FAVICON) />
-                <link rel="preconnect" href="https://fonts.googleapis.com" />
-                <link
-                    rel="preconnect"
-                    href="https://fonts.gstatic.com"
-                    crossorigin="crossorigin"
-                />
-                <link
-                    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
-                    rel="stylesheet"
-                />
-                <link rel="stylesheet" href=(TAILWIND_STYLESHEET) />
+                app_styles()
                 topcoat::dev::script()
                 topcoat::runtime::script()
                 <script src=(HLS_PLAYER_SCRIPT) defer="defer"></script>
@@ -156,10 +163,7 @@ async fn app_page(cx: &Cx, active_page: &'static str) -> Result<impl View> {
                 <script src=(POMODORO_HOURGLASS_SCRIPT) defer="defer"></script>
                 <script src=(alerts::SCRIPT) defer="defer"></script>
             </head>
-            <body
-                data-page=(active_page)
-                class="min-h-screen bg-background font-sans text-foreground antialiased selection:bg-signal/30"
-            >
+            <body data-page=(active_page) class="min-h-screen selection:bg-signal/30">
                 <error-toaster
                     class="fixed top-4 right-4 z-50 flex max-w-sm w-full flex-col gap-2 pointer-events-none px-3"
                     style="position: fixed !important; top: 1rem !important; right: 1rem !important; z-index: 9999 !important; display: flex !important; flex-direction: column !important; gap: 0.5rem !important; pointer-events: none !important; max-width: 24rem !important; width: calc(100% - 2rem) !important;"

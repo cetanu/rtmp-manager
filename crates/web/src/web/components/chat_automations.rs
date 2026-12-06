@@ -194,11 +194,11 @@ async fn automation_editor(
                 class="fixed inset-0 m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-3xl overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-lg backdrop:bg-black/60"
             >
                 <div class="flex flex-col gap-4">
-                    <h2 id=(&title_id) class="text-lg font-semibold">
+                    <h2 id=(&title_id) class="hud-label font-semibold text-foreground">
                         (if editing { "Edit automation" } else { "New automation" })
                     </h2>
                     <label class="flex flex-col gap-1 text-sm">
-                        "Name"
+                        <span class="hud-label">"Name"</span>
                         <input
                             aria-label="Automation name"
                             class="rounded-md border border-border bg-background p-2"
@@ -210,7 +210,7 @@ async fn automation_editor(
                         />
                     </label>
                     <label class="flex flex-col gap-1 text-sm">
-                        "Trigger"
+                        <span class="hud-label">"Trigger"</span>
                         <select
                             aria-label="Automation trigger"
                             class="rounded-md border border-border bg-background p-2"
@@ -246,7 +246,7 @@ async fn automation_editor(
                         </select>
                     </label>
                     <label class="flex flex-col gap-1 text-sm">
-                        <span>
+                        <span class="hud-label">
                             $(if trigger.get() == "webhook" {
                                 "Expression (JMESPath)"
                             } else {
@@ -269,7 +269,7 @@ async fn automation_editor(
                         />
                     </label>
                     <label class="flex flex-col gap-1 text-sm">
-                        "Script (Rhai)"
+                        <span class="hud-label">"Script (Rhai)"</span>
                         <textarea
                             aria-label="Rhai script"
                             class="min-h-64 w-full rounded-md border border-border bg-background p-3 font-mono text-sm"
@@ -301,7 +301,7 @@ async fn automation_editor(
                                     ))
                             />
                         </label>
-                        <p class="text-xs text-muted-foreground">
+                        <p class="hud-description">
                             "Works offline. Test alerts appear on every connected overlay, including live scenes. Test state is not saved."
                         </p>
                         <button
@@ -342,7 +342,7 @@ async fn automation_editor(
                     </div>
                     <div class="flex flex-wrap gap-5 text-sm">
                         if !editing {
-                            <label class="flex items-center gap-2">
+                            <label class="hud-label flex items-center gap-2">
                                 <input
                                     type="checkbox"
                                     aria-label="Automation enabled"
@@ -356,7 +356,7 @@ async fn automation_editor(
                             </label>
                         }
                         <label
-                            class="flex items-center gap-2"
+                            class="hud-label flex items-center gap-2"
                             :hidden=$(trigger.get() == "webhook")
                         >
                             <input
@@ -418,7 +418,7 @@ async fn automation_editor(
                     </div>
                     <p
                         role="alert"
-                        class="text-sm text-destructive"
+                        class="text-xs text-destructive"
                         :hidden=$(error.get().is_empty())
                     >
                         $(error.get())
@@ -470,7 +470,7 @@ async fn automation_row(
                         (automation.definition.name.clone())
                     </h3>
                     <span
-                        class="rounded border border-border bg-white/5 px-1.5 py-0.5 font-mono text-[10px] tracking-[0.12em] text-muted-foreground uppercase"
+                        class="rounded border border-border bg-white/5 px-1.5 py-0.5 font-mono text-xs tracking-[0.12em] text-muted-foreground uppercase"
                     >
                         (automation.definition.trigger.as_str())
                     </span>
@@ -507,7 +507,7 @@ async fn automation_row(
             </div>
             <p
                 role="alert"
-                class="text-sm text-destructive"
+                class="text-xs text-destructive"
                 :hidden=$(error.get().is_empty())
             >
                 $(error.get())
@@ -578,11 +578,11 @@ async fn automations_panel(cx: &Cx) -> Result<impl View> {
                             class="min-w-0 border-t border-border pt-4 md:border-t-0 md:border-l md:pt-0 md:pl-5"
                             data-automation-log=""
                         >
-                            <h3 class="mb-3 font-semibold">"Execution log"</h3>
+                            <h3 class="hud-label mb-3 text-foreground">
+                                "Execution log"
+                            </h3>
                             if snapshot.recent.is_empty() {
-                                <p class="text-sm text-muted-foreground">
-                                    "No executions yet"
-                                </p>
+                                <p class="hud-description">"No executions yet"</p>
                             }
                             <div class="flex max-h-80 flex-col gap-2 overflow-y-auto">
                                 for run in snapshot.recent {

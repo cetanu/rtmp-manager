@@ -45,9 +45,7 @@ pub async fn targets(cx: &Cx) -> Result<impl View> {
                         }
                     </div>
                 } else {
-                    <p class="text-sm text-muted-foreground">
-                        "No targets configured."
-                    </p>
+                    <p class="hud-description">"No targets configured."</p>
                 }
             )
             card_footer(
@@ -166,7 +164,7 @@ pub async fn target_item(cx: &Cx, index: usize, target: TargetConfig) -> Result<
                         type="button"
                         role="switch"
                         aria-label=(format!("Toggle Enabled for {}", target.name))
-                        class="group inline-flex h-8 cursor-pointer items-center gap-2 rounded-sm border border-border bg-white/5 px-3 font-mono text-[11px] font-semibold tracking-[0.12em] text-muted-foreground uppercase shadow-xs transition-colors outline-none hover:border-signal/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 data-[checked=true]:border-signal/50 data-[checked=true]:bg-signal/10 data-[checked=true]:text-signal"
+                        class="group inline-flex h-8 cursor-pointer items-center gap-2 rounded-sm border border-border bg-white/5 px-3 font-mono text-xs font-semibold tracking-[0.12em] text-muted-foreground uppercase shadow-xs transition-colors outline-none hover:border-signal/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 data-[checked=true]:border-signal/50 data-[checked=true]:bg-signal/10 data-[checked=true]:text-signal"
                         :aria-checked=$(if enabled.get() { "true" } else { "false" })
                         :data-checked=$(enabled.get())
                         :disabled=$(pending.get())

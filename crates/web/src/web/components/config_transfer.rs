@@ -80,7 +80,7 @@ pub async fn config_transfer(cx: &Cx) -> Result<impl View> {
                                     }
                                 )
                             )
-                            <p class="text-sm text-muted-foreground">
+                            <p class="hud-description">
                                 "Downloads an encrypted .json.age file containing all credentials. Keep your passphrase to decrypt it. Use HTTPS for remote access."
                             </p>
                             button(
@@ -123,12 +123,7 @@ pub async fn exported_config(cx: &Cx, open: bool) -> Result<impl View> {
                     control_id: "exported_config_json",
                     label_text: "Saved configuration",
                     textarea(
-                        attrs: attributes! {
-                            id="exported_config_json"
-                            readonly="readonly"
-                            rows="18"
-                            class="font-mono text-xs"
-                        },
+                        attrs: attributes! { id="exported_config_json" readonly="readonly" rows="18" },
                         (config_json)
                     )
                     field_description(
@@ -162,7 +157,7 @@ pub async fn config_import_form(cx: &Cx) -> Result<impl View> {
                     }
                 )
             )
-            <p class="text-sm text-destructive">
+            <p class="hud-description text-destructive">
                 "Importing replaces the saved configuration, automation rules, and uploaded media immediately."
             </p>
             button(

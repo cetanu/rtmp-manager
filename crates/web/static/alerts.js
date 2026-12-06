@@ -49,6 +49,7 @@
         video.play().catch(() => {
           if (stopped || generation !== currentGeneration) return;
           const status = document.createElement("small");
+          status.className = "text-xl";
           status.textContent = "Video unavailable. Check the media file and browser playback permissions.";
           content.append(status);
         });
@@ -65,6 +66,7 @@
         audio.play().catch(() => {
           if (stopped || generation !== currentGeneration) return;
           const status = document.createElement("small");
+          status.className = "text-xl";
           status.textContent = "Audio unavailable. Check the media file and browser audio permissions.";
           content.append(status);
         });

@@ -66,7 +66,7 @@ pub async fn actions_panel(cx: &Cx) -> Result<impl View> {
                 )
                 <p
                     :hidden=$(test_error.get().is_empty())
-                    class="font-mono text-[11px] text-live"
+                    class="font-mono text-xs text-live"
                 >
                     $(test_error.get())
                 </p>

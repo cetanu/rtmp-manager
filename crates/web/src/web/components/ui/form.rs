@@ -36,12 +36,7 @@ pub async fn field_description(
     #[default] child: Child<'_>,
 ) -> Result<impl View> {
     Ok(view! {
-        <p
-            class=(class!("text-xs text-muted-foreground", attrs.remove("class")))
-            (attrs)
-        >
-            (child)
-        </p>
+        <p class=(class!("hud-description", attrs.remove("class"))) (attrs)>(child)</p>
     })
 }
 

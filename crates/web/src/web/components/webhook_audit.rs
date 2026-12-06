@@ -18,10 +18,10 @@ pub async fn webhook_audit(cx: &Cx) -> Result<impl View> {
         >
             <div class="mb-2 flex items-center justify-between gap-4">
                 <div>
-                    <h2 id="webhook-audit-heading" class="text-base font-semibold">
+                    <h2 id="webhook-audit-heading" class="hud-label text-foreground">
                         "Webhook audit"
                     </h2>
-                    <p class="text-xs text-muted-foreground">
+                    <p class="hud-description">
                         "Latest 25 requests to /api/webhook, including rejected and ignored hits. Payloads are concealed by default."
                     </p>
                 </div>
@@ -48,16 +48,16 @@ async fn webhook_audit_table(cx: &Cx) -> Result<impl View> {
 fn outcome_badge_class(outcome: WebhookOutcome) -> &'static str {
     match outcome {
         WebhookOutcome::Accepted => {
-            "inline-flex items-center rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-300"
+            "inline-flex items-center rounded border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-xs font-medium text-emerald-300"
         }
         WebhookOutcome::Duplicate => {
-            "inline-flex items-center rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-200"
+            "inline-flex items-center rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-xs font-medium text-amber-200"
         }
         WebhookOutcome::Rejected => {
-            "inline-flex items-center rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-300"
+            "inline-flex items-center rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-xs font-medium text-amber-300"
         }
         WebhookOutcome::Error => {
-            "inline-flex items-center rounded border border-red-500/40 bg-red-500/15 px-2 py-0.5 font-mono text-[11px] font-medium text-red-300"
+            "inline-flex items-center rounded border border-red-500/40 bg-red-500/15 px-2 py-0.5 font-mono text-xs font-medium text-red-300"
         }
     }
 }
@@ -84,8 +84,8 @@ async fn audit_entries(cx: &Cx) -> Result<impl View> {
 
     Ok(view! {
         <div class="hud-panel overflow-x-auto !gap-0">
-            <table class="w-full text-left text-sm">
-                <thead class="border-b border-border text-xs text-muted-foreground">
+            <table class="w-full text-left text-xs">
+                <thead class="hud-label border-b border-border">
                     <tr>
                         <th class="px-4 py-3 font-medium">"Received"</th>
                         <th class="px-4 py-3 font-medium">"Method"</th>
@@ -101,7 +101,7 @@ async fn audit_entries(cx: &Cx) -> Result<impl View> {
                         <tr>
                             <td
                                 colspan="7"
-                                class="px-4 py-6 text-center text-muted-foreground"
+                                class="hud-description px-4 py-6 text-center"
                             >
                                 "No webhooks received since startup."
                             </td>
@@ -255,13 +255,13 @@ async fn audit_entries(cx: &Cx) -> Result<impl View> {
                                                     <div class="flex flex-col gap-2">
                                                         <div class="flex items-center justify-between gap-2">
                                                             <span class="hud-label">"Headers"</span>
-                                                            <span class="font-mono text-[11px] text-muted-foreground">
+                                                            <span class="font-mono text-xs text-muted-foreground">
                                                                 (format!("{} headers", entry.headers.len()))
                                                             </span>
                                                         </div>
                                                         <div class="hud-well max-h-56 overflow-y-auto">
                                                             <dl
-                                                                class="divide-y divide-border font-mono text-[13px] leading-relaxed"
+                                                                class="divide-y divide-border font-mono text-sm leading-relaxed"
                                                             >
                                                                 for (name, value) in &entry.headers {
                                                                     <div
@@ -279,13 +279,13 @@ async fn audit_entries(cx: &Cx) -> Result<impl View> {
                                                 <div class="flex flex-col gap-2">
                                                     <div class="flex items-center justify-between gap-2">
                                                         <span class="hud-label">"Payload"</span>
-                                                        <span class="font-mono text-[11px] text-muted-foreground">
+                                                        <span class="font-mono text-xs text-muted-foreground">
                                                             (payload_meta)
                                                         </span>
                                                     </div>
                                                     <div class="hud-well">
                                                         <pre
-                                                            class="max-h-[52dvh] overflow-auto p-4 font-mono text-[13px] leading-6 whitespace-pre-wrap break-words text-foreground selection:bg-signal/30"
+                                                            class="max-h-[52dvh] overflow-auto p-4 font-mono text-sm leading-6 whitespace-pre-wrap break-words text-foreground selection:bg-signal/30"
                                                         >
                                                             (payload_text)
                                                         </pre>
