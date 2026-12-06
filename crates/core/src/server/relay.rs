@@ -1,5 +1,5 @@
 use crate::config::{MAX_TARGET_COUNT, MAX_TEST_STREAM_DURATION_SECS, TargetConfig};
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, TargetBitrate};
 use crate::telemetry::Telemetry;
 use crate::util::redact_secrets;
 use std::process::Stdio;
@@ -8,10 +8,11 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 
 const MAX_CONCURRENT_FFMPEG_PROCESSES: usize = MAX_TARGET_COUNT;
+const RELAY_CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 // Deployment-level CPU and memory cgroup limits remain a follow-up under GOAL-302.
 pub(crate) static FFMPEG_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_FFMPEG_PROCESSES)));
@@ -35,18 +36,71 @@ pub fn spawn_relay(
 }
 
 pub async fn cancel_relays(relays: Vec<RelayProcess>) {
-    for relay in relays {
-        let _ = relay.cancel.send(true);
-        // Never hold up the actor loop on a hung ffmpeg: give it 5s then abort.
-        match tokio::time::timeout(Duration::from_secs(5), relay.task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(join_error)) => {
-                tracing::warn!(%join_error, "Relay task ended with join error during cancel");
+    cancel_relays_with_timeout(relays, RELAY_CANCEL_TIMEOUT).await;
+}
+
+pub(crate) async fn cancel_relays_with_timeout(relays: Vec<RelayProcess>, timeout: Duration) {
+    if relays.is_empty() {
+        return;
+    }
+
+    // Signal every supervisor before awaiting any of them so cleanup runs concurrently.
+    let mut tasks: Vec<Option<JoinHandle<()>>> = relays
+        .into_iter()
+        .map(|relay| {
+            let _ = relay.cancel.send(true);
+            Some(relay.task)
+        })
+        .collect();
+
+    let join_all_pending = std::future::poll_fn(|cx| {
+        let mut any_pending = false;
+        for slot in &mut tasks {
+            if let Some(handle) = slot.as_mut() {
+                match std::pin::Pin::new(handle).poll(cx) {
+                    std::task::Poll::Ready(result) => {
+                        *slot = None;
+                        if let Err(join_error) = result {
+                            tracing::warn!(
+                                %join_error,
+                                "Relay task ended with join error during cancel"
+                            );
+                        }
+                    }
+                    std::task::Poll::Pending => {
+                        any_pending = true;
+                    }
+                }
             }
-            Err(_) => {
-                tracing::warn!(
-                    "Relay task did not stop within 5s of cancel; leaving it to abort on drop"
-                );
+        }
+        if any_pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    });
+
+    if tokio::time::timeout(timeout, join_all_pending)
+        .await
+        .is_err()
+    {
+        let mut timed_out = Vec::new();
+        for handle in tasks.into_iter().flatten() {
+            handle.abort();
+            timed_out.push(handle);
+        }
+        tracing::warn!(
+            count = timed_out.len(),
+            timeout_ms = timeout.as_millis() as u64,
+            "Relay task(s) did not stop within shared cancel deadline; aborting"
+        );
+        for handle in timed_out {
+            match handle.await {
+                Ok(()) => {}
+                Err(join_error) if join_error.is_cancelled() => {}
+                Err(join_error) => {
+                    tracing::warn!(%join_error, "Aborted relay task ended with join error");
+                }
             }
         }
     }
@@ -371,14 +425,142 @@ fn direct_test_timeout(duration_secs: u64) -> Duration {
     Duration::from_secs(duration_secs.saturating_add(15))
 }
 
+struct AbortOnDrop(JoinHandle<()>);
+
+impl AbortOnDrop {
+    async fn abort_and_join(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
+
+    async fn join(mut self) -> Result<(), tokio::task::JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct TargetRegistrationGuard {
+    metrics: Arc<Metrics>,
+    target_name: String,
+    bitrate: Arc<TargetBitrate>,
+}
+
+impl TargetRegistrationGuard {
+    fn new(metrics: Arc<Metrics>, target_name: String) -> Self {
+        let bitrate = metrics.register_target(target_name.clone());
+        Self {
+            metrics,
+            target_name,
+            bitrate,
+        }
+    }
+
+    fn bitrate(&self) -> &Arc<TargetBitrate> {
+        &self.bitrate
+    }
+}
+
+impl Drop for TargetRegistrationGuard {
+    fn drop(&mut self) {
+        self.bitrate.update_from_ffmpeg(0);
+        self.metrics.unregister_target(&self.target_name);
+    }
+}
+
+async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
+    let _ = cancel.wait_for(|&cancelled| cancelled).await;
+}
+
+async fn acquire_ffmpeg_slot(
+    slots: &Arc<Semaphore>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Option<OwnedSemaphorePermit> {
+    if *cancel.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel) => None,
+        permit = Arc::clone(slots).acquire_owned() => match permit {
+            Ok(slot) => {
+                if *cancel.borrow() {
+                    drop(slot);
+                    None
+                } else {
+                    Some(slot)
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "FFmpeg process limiter closed");
+                None
+            }
+        }
+    }
+}
+
+fn spawn_ffmpeg_relay(
+    source_url: &str,
+    destination: &str,
+) -> std::io::Result<tokio::process::Child> {
+    tokio::process::Command::new("ffmpeg")
+        .args([
+            "-loglevel",
+            "warning",
+            "-stats_period",
+            "1",
+            "-progress",
+            "pipe:1",
+            "-i",
+            source_url,
+            "-c",
+            "copy",
+            "-f",
+            "flv",
+            destination,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+}
+
 async fn supervise_relay(
     metrics: Arc<Metrics>,
     telemetry: Arc<Telemetry>,
     source_url: String,
     target: TargetConfig,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
 ) {
-    let bitrate = metrics.register_target(target.name.clone());
+    supervise_relay_with(
+        metrics,
+        telemetry,
+        source_url,
+        target,
+        cancel,
+        Arc::clone(&FFMPEG_SLOTS),
+        spawn_ffmpeg_relay,
+    )
+    .await;
+}
+
+async fn supervise_relay_with<F>(
+    metrics: Arc<Metrics>,
+    telemetry: Arc<Telemetry>,
+    source_url: String,
+    target: TargetConfig,
+    mut cancel: watch::Receiver<bool>,
+    slots: Arc<Semaphore>,
+    mut spawn_child: F,
+) where
+    F: FnMut(&str, &str) -> std::io::Result<tokio::process::Child>,
+{
+    let target_guard = TargetRegistrationGuard::new(Arc::clone(&metrics), target.name.clone());
+    let bitrate = Arc::clone(target_guard.bitrate());
     let destination = target_destination(&target);
     let secrets = [
         source_url.clone(),
@@ -393,38 +575,16 @@ async fn supervise_relay(
             break;
         }
         attempt = attempt.saturating_add(1);
-        let ffmpeg_slot = match FFMPEG_SLOTS.clone().acquire_owned().await {
-            Ok(slot) => slot,
-            Err(error) => {
-                tracing::error!(%error, "FFmpeg process limiter closed");
-                break;
-            }
+        let Some(ffmpeg_slot) = acquire_ffmpeg_slot(&slots, &mut cancel).await else {
+            break;
         };
         let started_at = tokio::time::Instant::now();
-        let child = tokio::process::Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "warning",
-                "-stats_period",
-                "1",
-                "-progress",
-                "pipe:1",
-                "-i",
-                &source_url,
-                "-c",
-                "copy",
-                "-f",
-                "flv",
-                &destination,
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn();
+        let child = spawn_child(&source_url, &destination);
 
         let mut child = match child {
             Ok(child) => child,
             Err(error) => {
+                drop(ffmpeg_slot);
                 telemetry.record_relay_failure();
                 tracing::error!(name = %target.name, attempt, %error, "Failed to start target relay FFmpeg");
                 if wait_for_retry(&mut cancel, retry_seconds).await {
@@ -439,7 +599,7 @@ async fn supervise_relay(
         let stdout_task = child.stdout.take().map(|stdout| {
             let bitrate = Arc::clone(&bitrate);
             let metrics = Arc::clone(&metrics);
-            tokio::spawn(async move {
+            AbortOnDrop(tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 loop {
                     match lines.next_line().await {
@@ -464,12 +624,12 @@ async fn supervise_relay(
                         }
                     }
                 }
-            })
+            }))
         });
         let stderr_task = child.stderr.take().map(|stderr| {
             let target_name = target.name.clone();
             let secrets = secrets.clone();
-            tokio::spawn(async move {
+            AbortOnDrop(tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 loop {
                     match lines.next_line().await {
@@ -486,27 +646,37 @@ async fn supervise_relay(
                         }
                     }
                 }
-            })
+            }))
         });
 
         let exit = tokio::select! {
-            changed = cancel.changed() => {
-                let _ = changed;
-                let _ = child.kill().await;
+            biased;
+            _ = wait_for_cancel(&mut cancel) => {
+                let _ = child.start_kill();
                 // Bound the wait so a hung ffmpeg can't hold the slot forever.
-                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                let _ = tokio::time::timeout(RELAY_CANCEL_TIMEOUT, child.wait()).await;
                 None
             }
             result = child.wait() => Some(result),
         };
         bitrate.update_from_ffmpeg(0);
+        if exit.is_none() {
+            if let Some(task) = stdout_task {
+                task.abort_and_join().await;
+            }
+            if let Some(task) = stderr_task {
+                task.abort_and_join().await;
+            }
+            drop(ffmpeg_slot);
+            break;
+        }
         if let Some(task) = stdout_task
-            && let Err(join_error) = task.await
+            && let Err(join_error) = task.join().await
         {
             tracing::warn!(name = %target.name, %join_error, "Relay stdout drain task failed");
         }
         if let Some(task) = stderr_task
-            && let Err(join_error) = task.await
+            && let Err(join_error) = task.join().await
         {
             tracing::warn!(name = %target.name, %join_error, "Relay stderr drain task failed");
         }
@@ -538,20 +708,21 @@ async fn supervise_relay(
         retry_seconds = (retry_seconds * 2).min(30);
     }
 
-    metrics.unregister_target(&target.name);
+    drop(target_guard);
     tracing::info!(name = %target.name, "Stream target relay supervisor stopped");
 }
 
 async fn wait_for_retry(cancel: &mut watch::Receiver<bool>, seconds: u64) -> bool {
-    // Mark any pending cancel as seen so `changed()` doesn't return stale readiness,
-    // then wait for either the backoff or a fresh cancel.
-    let _ = cancel.borrow_and_update();
+    if *cancel.borrow() {
+        return true;
+    }
     // Add small jitter so multiple targets don't retry in lockstep.
     let jitter = (tokio::time::Instant::now().elapsed().as_nanos() % 500) as u64;
     let backoff = Duration::from_secs(seconds).saturating_add(Duration::from_millis(jitter));
     tokio::select! {
+        biased;
+        _ = wait_for_cancel(cancel) => true,
         _ = tokio::time::sleep(backoff) => *cancel.borrow(),
-        result = cancel.changed() => result.is_err() || *cancel.borrow(),
     }
 }
 
@@ -730,6 +901,304 @@ mod tests {
     fn direct_test_timeout_allows_for_connection_and_shutdown() {
         assert_eq!(direct_test_timeout(15), Duration::from_secs(30));
         assert_eq!(direct_test_timeout(u64::MAX), Duration::from_secs(u64::MAX));
+    }
+
+    struct ActiveCounterGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl ActiveCounterGuard {
+        fn new(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(counter))
+        }
+    }
+
+    impl Drop for ActiveCounterGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_relays_signals_all_supervisors_concurrently() {
+        use std::sync::atomic::AtomicUsize;
+
+        let target_count = 10;
+        let exit_delay = Duration::from_millis(50);
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let signalled_workers = Arc::new(AtomicUsize::new(0));
+        let signal_times = Arc::new(parking_lot::Mutex::new(Vec::with_capacity(target_count)));
+
+        let relays: Vec<RelayProcess> = (0..target_count)
+            .map(|_| {
+                let (cancel, mut cancel_rx) = watch::channel(false);
+                let active_workers = Arc::clone(&active_workers);
+                let signalled_workers = Arc::clone(&signalled_workers);
+                let signal_times = Arc::clone(&signal_times);
+                let task = tokio::spawn(async move {
+                    let _guard = ActiveCounterGuard::new(&active_workers);
+                    wait_for_cancel(&mut cancel_rx).await;
+                    signalled_workers.fetch_add(1, Ordering::SeqCst);
+                    signal_times.lock().push(tokio::time::Instant::now());
+                    tokio::time::sleep(exit_delay).await;
+                });
+                RelayProcess { cancel, task }
+            })
+            .collect();
+
+        tokio::task::yield_now().await;
+
+        let started = tokio::time::Instant::now();
+        cancel_relays_with_timeout(relays, Duration::from_secs(2)).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(signalled_workers.load(Ordering::SeqCst), target_count);
+        assert_eq!(active_workers.load(Ordering::SeqCst), 0);
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "expected concurrent cancellation (~50ms), took {elapsed:?}"
+        );
+
+        let times = signal_times.lock();
+        assert_eq!(times.len(), target_count);
+        let first = times.iter().min().copied().unwrap();
+        let last = times.iter().max().copied().unwrap();
+        assert!(
+            last.saturating_duration_since(first) < Duration::from_millis(40),
+            "expected all supervisors to be signalled concurrently, spread was {:?}",
+            last.saturating_duration_since(first)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_relays_enforces_shared_deadline_and_cleans_up_unresponsive_supervisors() {
+        use std::sync::atomic::AtomicUsize;
+
+        let responsive_count = 5;
+        let unresponsive_count = 5;
+        let shared_deadline = Duration::from_millis(60);
+
+        let metrics = Arc::new(Metrics::default());
+        let slots = Arc::new(Semaphore::new(unresponsive_count));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let active_children = Arc::new(AtomicUsize::new(0));
+
+        let mut relays = Vec::with_capacity(responsive_count + unresponsive_count);
+
+        for _ in 0..responsive_count {
+            let (cancel, mut cancel_rx) = watch::channel(false);
+            let active_workers = Arc::clone(&active_workers);
+            let task = tokio::spawn(async move {
+                let _guard = ActiveCounterGuard::new(&active_workers);
+                wait_for_cancel(&mut cancel_rx).await;
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            });
+            relays.push(RelayProcess { cancel, task });
+        }
+
+        for index in 0..unresponsive_count {
+            let (cancel, _cancel_rx) = watch::channel(false);
+            let metrics = Arc::clone(&metrics);
+            let slots = Arc::clone(&slots);
+            let active_workers = Arc::clone(&active_workers);
+            let active_children = Arc::clone(&active_children);
+            let target_name = format!("unresponsive-{index}");
+            let task = tokio::spawn(async move {
+                let _worker_guard = ActiveCounterGuard::new(&active_workers);
+                let _target_guard = TargetRegistrationGuard::new(metrics, target_name);
+                let _slot = slots.acquire_owned().await.expect("acquire test slot");
+                let _child_task = AbortOnDrop(tokio::spawn(async move {
+                    let _child_guard = ActiveCounterGuard::new(&active_children);
+                    std::future::pending::<()>().await;
+                }));
+                std::future::pending::<()>().await;
+            });
+            relays.push(RelayProcess { cancel, task });
+        }
+
+        // Wait until all unresponsive supervisors have acquired slots, registered targets, and spawned children.
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < ready_deadline {
+            if slots.available_permits() == 0
+                && metrics.current_target_bitrates().len() == unresponsive_count
+                && active_children.load(Ordering::SeqCst) == unresponsive_count
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(metrics.current_target_bitrates().len(), unresponsive_count);
+        assert_eq!(active_children.load(Ordering::SeqCst), unresponsive_count);
+
+        let started = tokio::time::Instant::now();
+        cancel_relays_with_timeout(relays, shared_deadline).await;
+        let elapsed = started.elapsed();
+
+        // Allow aborted nested tasks to run their Drop guards on the executor.
+        for _ in 0..10 {
+            if active_children.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "expected one shared deadline (~60ms), took {elapsed:?}"
+        );
+        assert_eq!(active_workers.load(Ordering::SeqCst), 0);
+        assert_eq!(active_children.load(Ordering::SeqCst), 0);
+        assert_eq!(slots.available_permits(), unresponsive_count);
+        assert!(metrics.current_target_bitrates().is_empty());
+    }
+
+    #[tokio::test]
+    async fn supervise_relay_interrupts_saturated_semaphore_wait_without_spawning() {
+        use std::sync::atomic::AtomicUsize;
+
+        let metrics = Arc::new(Metrics::default());
+        let telemetry = Arc::new(Telemetry::with_installation_id("test-relay".to_owned()));
+        let slots = Arc::new(Semaphore::new(1));
+        let held_permit = Arc::clone(&slots)
+            .acquire_owned()
+            .await
+            .expect("saturate semaphore");
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let active_workers = Arc::new(AtomicUsize::new(0));
+
+        let target = TargetConfig {
+            name: "SaturatedTarget".to_owned(),
+            url: "rtmp://192.0.2.10/live".to_owned(),
+            stream_key: "secret".to_owned(),
+            public_url: None,
+            enabled: true,
+        };
+
+        let (cancel, cancel_rx) = watch::channel(false);
+        let spawn_count_clone = Arc::clone(&spawn_count);
+        let active_workers_clone = Arc::clone(&active_workers);
+        let metrics_clone = Arc::clone(&metrics);
+        let slots_clone = Arc::clone(&slots);
+        let task = tokio::spawn(async move {
+            let _guard = ActiveCounterGuard::new(&active_workers_clone);
+            supervise_relay_with(
+                metrics_clone,
+                telemetry,
+                "rtmp://127.0.0.1:1935/live/test".to_owned(),
+                target,
+                cancel_rx,
+                slots_clone,
+                move |_, _| {
+                    spawn_count_clone.fetch_add(1, Ordering::SeqCst);
+                    Err(std::io::Error::other(
+                        "cancelled waiter must not spawn ffmpeg",
+                    ))
+                },
+            )
+            .await;
+        });
+
+        // Wait until the supervisor has registered its target and is blocked on the saturated semaphore.
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while tokio::time::Instant::now() < ready_deadline {
+            if metrics.current_target_bitrates().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(metrics.current_target_bitrates().len(), 1);
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+
+        // Cancel and release the permit immediately after to verify a cancelled waiter never spawns.
+        let _ = cancel.send(true);
+        drop(held_permit);
+
+        let started = tokio::time::Instant::now();
+        cancel_relays_with_timeout(
+            vec![RelayProcess { cancel, task }],
+            Duration::from_millis(500),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "cancelled permit waiter should exit immediately, took {elapsed:?}"
+        );
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+        assert_eq!(active_workers.load(Ordering::SeqCst), 0);
+        assert_eq!(slots.available_permits(), 1);
+        assert!(metrics.current_target_bitrates().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervise_relay_terminates_child_releases_slot_and_unregisters_metrics_on_cancel() {
+        use std::sync::atomic::AtomicUsize;
+
+        let metrics = Arc::new(Metrics::default());
+        let telemetry = Arc::new(Telemetry::with_installation_id(
+            "test-relay-child".to_owned(),
+        ));
+        let slots = Arc::new(Semaphore::new(1));
+        let spawned = Arc::new(AtomicUsize::new(0));
+
+        let target = TargetConfig {
+            name: "ChildTarget".to_owned(),
+            url: "rtmp://192.0.2.10/live".to_owned(),
+            stream_key: "secret".to_owned(),
+            public_url: None,
+            enabled: true,
+        };
+
+        let (cancel, cancel_rx) = watch::channel(false);
+        let spawned_clone = Arc::clone(&spawned);
+        let metrics_clone = Arc::clone(&metrics);
+        let slots_clone = Arc::clone(&slots);
+        let task = tokio::spawn(async move {
+            supervise_relay_with(
+                metrics_clone,
+                telemetry,
+                "rtmp://127.0.0.1:1935/live/test".to_owned(),
+                target,
+                cancel_rx,
+                slots_clone,
+                move |_, _| {
+                    spawned_clone.fetch_add(1, Ordering::SeqCst);
+                    tokio::process::Command::new("sleep")
+                        .arg("60")
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .kill_on_drop(true)
+                        .spawn()
+                },
+            )
+            .await;
+        });
+
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < ready_deadline {
+            if spawned.load(Ordering::SeqCst) == 1 && slots.available_permits() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(spawned.load(Ordering::SeqCst), 1);
+        assert_eq!(slots.available_permits(), 0);
+        assert_eq!(metrics.current_target_bitrates().len(), 1);
+
+        let started = tokio::time::Instant::now();
+        cancel_relays_with_timeout(vec![RelayProcess { cancel, task }], Duration::from_secs(2))
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected prompt child termination on cancel, took {elapsed:?}"
+        );
+        assert_eq!(slots.available_permits(), 1);
+        assert!(metrics.current_target_bitrates().is_empty());
     }
 
     #[tokio::test]

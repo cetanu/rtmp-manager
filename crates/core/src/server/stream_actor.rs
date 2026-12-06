@@ -510,7 +510,7 @@ impl StreamActor {
                     serde_json::json!({ "ended_at": ended_at }),
                 ));
             }
-            let _ = stream.preview_process.kill().await;
+            let _ = stream.preview_process.start_kill();
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;
             if let Some(relays) = self.active_relays.remove(&stream.stream_key) {
@@ -536,11 +536,16 @@ impl StreamActor {
                     serde_json::json!({ "ended_at": ended_at }),
                 ));
             }
-            let _ = stream.preview_process.kill().await;
+            let _ = stream.preview_process.start_kill();
             let _ =
                 tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;
         }
-        for (_, relays) in self.active_relays.drain() {
+        let relays: Vec<RelayProcess> = self
+            .active_relays
+            .drain()
+            .flat_map(|(_, relays)| relays)
+            .collect();
+        if !relays.is_empty() {
             cancel_relays(relays).await;
         }
         let _ = tokio::fs::remove_dir_all(&self.preview_dir).await;
@@ -781,5 +786,258 @@ impl StreamHandle {
     /// Returns an allowlisted preview file path for HTTP serving.
     pub fn preview_file(&self, name: &str) -> Option<PathBuf> {
         valid_preview_file_name(name).then(|| self.preview_dir.join(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(prefix: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock before UNIX_EPOCH")
+                .as_nanos();
+            let seq = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rtmp-stream-actor-test-{prefix}-{}-{unique}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("create test temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ActiveCounterGuard(Arc<AtomicUsize>);
+
+    impl ActiveCounterGuard {
+        fn new(counter: &Arc<AtomicUsize>) -> Self {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(counter))
+        }
+    }
+
+    impl Drop for ActiveCounterGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn spawn_simulated_relays(
+        count: usize,
+        exit_delay: Duration,
+        active_workers: &Arc<AtomicUsize>,
+    ) -> Vec<RelayProcess> {
+        (0..count)
+            .map(|_| {
+                let (cancel, mut cancel_rx) = watch::channel(false);
+                let active_workers = Arc::clone(active_workers);
+                let task = tokio::spawn(async move {
+                    let _guard = ActiveCounterGuard::new(&active_workers);
+                    let _ = cancel_rx.wait_for(|&cancelled| cancelled).await;
+                    tokio::time::sleep(exit_delay).await;
+                });
+                RelayProcess { cancel, task }
+            })
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn spawn_dummy_preview_process() -> Child {
+        tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn dummy preview process")
+    }
+
+    async fn spawn_test_actor(
+        dir: &Path,
+        staged: Option<StagedStream>,
+        active_relays: HashMap<String, Vec<RelayProcess>>,
+    ) -> (StreamHandle, tokio::task::JoinHandle<()>) {
+        let db_path = dir.join("test.sqlite3");
+        let database = crate::db::connect(&db_path)
+            .await
+            .expect("connect test sqlite db");
+        crate::db::run_migrations(&database)
+            .await
+            .expect("run test db migrations");
+
+        let history = BroadcastHistoryTracker::load(database.clone())
+            .await
+            .expect("load broadcast history");
+        let metrics = Arc::new(Metrics::default());
+        let telemetry = Arc::new(Telemetry::with_installation_id("test-actor".to_owned()));
+        let (_, config_rx) = watch::channel(Arc::new(AppConfig::default()));
+        let (status_tx, status_rx) = watch::channel(StreamStatus {
+            state: StreamState::Live,
+        });
+        let chat = ChatHandle::spawn_with_database(
+            database,
+            1,
+            15,
+            reqwest::Client::new(),
+            Arc::clone(&metrics),
+            status_rx.clone(),
+            config_rx.clone(),
+        )
+        .await
+        .expect("spawn test chat handle");
+
+        let preview_dir = dir.join("preview");
+        create_preview_dir(&preview_dir)
+            .await
+            .expect("create preview dir");
+
+        let (sender, receiver) = mpsc::channel(64);
+        let handle = StreamHandle {
+            sender,
+            status_rx,
+            preview_dir: preview_dir.clone(),
+            metrics: Arc::clone(&metrics),
+            test_stream_running: Arc::new(AtomicBool::new(false)),
+        };
+
+        let actor = StreamActor {
+            preview_dir,
+            staged,
+            active_relays,
+            listen_port: 1935,
+            metrics,
+            telemetry,
+            history,
+            chat,
+            config_rx,
+            status_tx,
+            preview_playlist_ready: true,
+        };
+
+        let actor_task = tokio::spawn(actor.run(receiver));
+        (handle, actor_task)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_publishing_cancels_all_relays_concurrently() {
+        let dir = TestDir::new("stop");
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let relays = spawn_simulated_relays(10, Duration::from_millis(40), &active_workers);
+        tokio::task::yield_now().await;
+
+        let mut active_relays = HashMap::new();
+        active_relays.insert("live-key".to_owned(), relays);
+        let staged = Some(StagedStream {
+            stream_key: "live-key".to_owned(),
+            preview_process: spawn_dummy_preview_process(),
+            preview_failed: false,
+            published: true,
+            consecutive_restart_failures: 0,
+        });
+
+        let (handle, actor_task) = spawn_test_actor(&dir.0, staged, active_relays).await;
+
+        let started = tokio::time::Instant::now();
+        handle
+            .stop_publishing()
+            .await
+            .expect("stop_publishing should succeed");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "expected concurrent stop_publishing (~40ms), took {elapsed:?}"
+        );
+        assert_eq!(active_workers.load(Ordering::SeqCst), 0);
+        assert_eq!(handle.status().state, StreamState::PreviewReady);
+
+        drop(handle);
+        actor_task.await.expect("actor exited cleanly");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn end_stream_cancels_all_relays_concurrently() {
+        let dir = TestDir::new("disconnect");
+        let active_workers = Arc::new(AtomicUsize::new(0));
+        let relays = spawn_simulated_relays(10, Duration::from_millis(40), &active_workers);
+        tokio::task::yield_now().await;
+
+        let mut active_relays = HashMap::new();
+        active_relays.insert("disconnect-key".to_owned(), relays);
+        let staged = Some(StagedStream {
+            stream_key: "disconnect-key".to_owned(),
+            preview_process: spawn_dummy_preview_process(),
+            preview_failed: false,
+            published: true,
+            consecutive_restart_failures: 0,
+        });
+
+        let (handle, actor_task) = spawn_test_actor(&dir.0, staged, active_relays).await;
+        let mut status_rx = handle.subscribe_status();
+
+        let started = tokio::time::Instant::now();
+        handle.end_stream("disconnect-key").await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            status_rx.wait_for(|status| status.state == StreamState::Offline),
+        )
+        .await
+        .expect("status transitioned to Offline")
+        .expect("status channel stayed open");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "expected concurrent end_stream (~40ms), took {elapsed:?}"
+        );
+        assert_eq!(active_workers.load(Ordering::SeqCst), 0);
+
+        drop(handle);
+        actor_task.await.expect("actor exited cleanly");
+    }
+
+    #[tokio::test]
+    async fn actor_shutdown_cleanup_cancels_all_active_relays_concurrently() {
+        let dir = TestDir::new("shutdown");
+        let active_workers = Arc::new(AtomicUsize::new(0));
+
+        let mut active_relays = HashMap::new();
+        active_relays.insert(
+            "stream-a".to_owned(),
+            spawn_simulated_relays(5, Duration::from_millis(40), &active_workers),
+        );
+        active_relays.insert(
+            "stream-b".to_owned(),
+            spawn_simulated_relays(5, Duration::from_millis(40), &active_workers),
+        );
+        tokio::task::yield_now().await;
+
+        let (handle, actor_task) = spawn_test_actor(&dir.0, None, active_relays).await;
+
+        let started = tokio::time::Instant::now();
+        drop(handle);
+        actor_task.await.expect("actor cleanup exited cleanly");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "expected concurrent shutdown cleanup across all stream keys (~40ms), took {elapsed:?}"
+        );
+        assert_eq!(active_workers.load(Ordering::SeqCst), 0);
     }
 }

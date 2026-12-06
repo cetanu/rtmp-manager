@@ -5,6 +5,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 // Run with `cargo bench -p rtmp-core --bench core`.
 fn benchmark_core(criterion: &mut Criterion) {
     benchmarks::chat_seen::register(criterion);
+    benchmarks::relay_shutdown::register(criterion);
 }
 
 criterion_group!(benches, benchmark_core);
