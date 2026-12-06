@@ -100,18 +100,16 @@
     const form = event.target.closest("[data-media-form]");
     if (!form) return;
     const deleteButton = event.submitter?.closest("[data-delete-media]");
-    if (deleteButton && deleteButton.dataset.confirmed !== "true") {
+    if (deleteButton && deleteButton.dataset.confirming !== "true") {
       event.preventDefault();
-      deleteButton.dataset.confirmed = "true";
+      deleteButton.dataset.confirming = "true";
       deleteButton.title = "Click again to confirm deletion";
       deleteButton.setAttribute("aria-label", `Confirm ${deleteButton.dataset.deleteLabel}`);
-      deleteButton.classList.add("border-destructive", "bg-destructive/20", "text-red-300");
       setTimeout(() => {
         if (!deleteButton.isConnected) return;
-        deleteButton.dataset.confirmed = "false";
+        deleteButton.dataset.confirming = "false";
         deleteButton.title = "Delete media";
         deleteButton.setAttribute("aria-label", deleteButton.dataset.deleteLabel);
-        deleteButton.classList.remove("border-destructive", "bg-destructive/20", "text-red-300");
       }, 2500);
       return;
     }

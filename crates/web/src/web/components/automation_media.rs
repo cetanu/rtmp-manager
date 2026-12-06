@@ -1,12 +1,13 @@
 use super::ui::{
     button::{ButtonSize, ButtonVariant, button_variants},
     card::{card, card_content, card_header},
+    confirm_delete::confirm_delete,
 };
 use rtmp_core::{chat::automations::alerts, server::state::AppHandle};
 use topcoat::{
     Result,
     context::{Cx, context},
-    view::{View, component, view},
+    view::{View, attributes, component, view},
 };
 
 #[component]
@@ -133,11 +134,7 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                         data-editor-snippet=""
                                         class="overflow-x-auto whitespace-pre-wrap rounded-sm border border-border bg-black/30 p-2 text-xs"
                                     ></pre>
-                                    <button
-                                        type="button"
-                                        data-editor-copy=""
-                                        class=(primary)
-                                    >
+                                    <button type="button" data-editor-copy="" class=(primary)>
                                         "Copy script"
                                     </button>
                                     <p
@@ -378,30 +375,15 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                                 data-media-form=""
                                                 class="flex"
                                             >
-                                                <button
-                                                    type="submit"
-                                                    data-delete-media=""
-                                                    data-delete-label=(format!("Delete {}", media.name))
-                                                    class="inline-flex size-8 items-center justify-center rounded-sm border border-border text-muted-foreground transition-colors hover:border-destructive hover:text-red-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                                    aria-label=(format!("Delete {}", media.name))
-                                                    title="Delete media"
-                                                >
-                                                    <svg
-                                                        aria-hidden="true"
-                                                        width="16"
-                                                        height="16"
-                                                        viewBox="0 0 24 24"
-                                                        fill="none"
-                                                        stroke="currentColor"
-                                                        stroke-width="2"
-                                                        stroke-linecap="round"
-                                                        stroke-linejoin="round"
-                                                    >
-                                                        <path
-                                                            d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M10 11v6M14 11v6"
-                                                        />
-                                                    </svg>
-                                                </button>
+                                                confirm_delete(
+                                                    label: format!("Delete {}", media.name),
+                                                    title: "Delete media",
+                                                    attrs: attributes! {
+                                                        type="submit"
+                                                        data-delete-media=""
+                                                        data-delete-label=(format!("Delete {}", media.name))
+                                                    }
+                                                )
                                             </form>
                                         </div>
                                     </div>

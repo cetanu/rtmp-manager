@@ -44,7 +44,7 @@ pub async fn telemetry_settings(cx: &Cx) -> Result<impl View> {
                             checked: config.server.telemetry_usage
                         )
                         field_description(
-                            "Streams started, enabled targets, automations, media library count, and OBS overlay connections."
+                            "Streams started, enabled targets, handlers, media library count, and OBS overlay connections."
                         )
                     </div>
                     <div class="flex flex-col gap-1">
@@ -55,7 +55,7 @@ pub async fn telemetry_settings(cx: &Cx) -> Result<impl View> {
                             checked: config.server.telemetry_errors
                         )
                         field_description(
-                            "Aggregate failure counts for relays, HLS preview, automations, and chat sources."
+                            "Aggregate failure counts for relays, HLS preview, handlers, and chat sources."
                         )
                     </div>
                 </div>

@@ -246,7 +246,7 @@ pub async fn metrics_page(cx: &Cx) -> Result<impl View> {
                         ),
                         (
                             "automations",
-                            "Automations",
+                            "Handlers",
                             "Executed",
                             "Failed",
                             app.metrics.current_automations_executed(),

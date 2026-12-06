@@ -1,8 +1,8 @@
 use crate::web::components::event_variables::variables_button;
 use crate::web::components::ui::{
     button::{ButtonSize, ButtonVariant, button_variants},
-    card::{card, card_content, card_header, card_title},
     confirm_delete::confirm_delete,
+    toggle_button::toggle_button,
 };
 use rtmp_core::chat::automations::{AutomationDefinition, AutomationTrigger};
 use rtmp_core::server::{preview::StreamState, state::AppHandle};
@@ -94,8 +94,8 @@ async fn test_automation(
             let outbound_status = if draft.outbound_preview.is_empty() {
                 String::new()
             } else {
-                let preview_json = serde_json::to_string_pretty(&draft.outbound_preview)
-                    .unwrap_or_default();
+                let preview_json =
+                    serde_json::to_string_pretty(&draft.outbound_preview).unwrap_or_default();
                 let delivery = match draft.outbound_delivery {
                     None => "\n(Dry run — check 'Send outbound webhooks' to actually deliver.)"
                         .to_owned(),
@@ -203,7 +203,7 @@ async fn automation_editor(
                 command="show-modal"
                 aria-haspopup="dialog"
             >
-                (if id.is_some() { "Edit" } else { "New automation" })
+                (if id.is_some() { "Edit" } else { "New handler" })
             </button>
             <dialog
                 id=(&dialog_id)
@@ -222,12 +222,12 @@ async fn automation_editor(
             >
                 <div class="flex flex-col gap-4">
                     <h2 id=(&title_id) class="hud-label font-semibold text-foreground">
-                        (if editing { "Edit automation" } else { "New automation" })
+                        (if editing { "Edit handler" } else { "New handler" })
                     </h2>
                     <label class="flex flex-col gap-1 text-sm">
                         <span class="hud-label">"Name"</span>
                         <input
-                            aria-label="Automation name"
+                            aria-label="Handler name"
                             class="rounded-md border border-border bg-background p-2"
                             maxlength="80"
                             autofocus=(true)
@@ -239,7 +239,7 @@ async fn automation_editor(
                     <label class="flex flex-col gap-1 text-sm">
                         <span class="hud-label">"Trigger"</span>
                         <select
-                            aria-label="Automation trigger"
+                            aria-label="Handler trigger"
                             class="rounded-md border border-border bg-background p-2"
                             :value=$(trigger.get())
                             @change=$(move |event: Event| {
@@ -406,7 +406,7 @@ async fn automation_editor(
                             <label class="hud-label flex items-center gap-2">
                                 <input
                                     type="checkbox"
-                                    aria-label="Automation enabled"
+                                    aria-label="Handler enabled"
                                     checked=(definition.enabled)
                                     :checked=$(enabled.get())
                                     @change=$(move |event: Event| enabled.set(
@@ -510,14 +510,16 @@ async fn automation_row(
     };
     let pending = signal(cx, || false);
     let error = signal(cx, String::new);
-    let outline = button_variants(ButtonVariant::Outline, ButtonSize::Md);
+    let handler_name = automation.definition.name.clone();
+    let pattern_text = if automation.definition.pattern.is_empty() {
+        "—".to_owned()
+    } else {
+        automation.definition.pattern.clone()
+    };
     Ok(view! {
-        <article
-            class="flex flex-col gap-3 rounded-md border border-border p-4"
-            data-automation-id=(id.to_string())
-        >
-            <div class="flex flex-wrap items-center justify-between gap-3">
-                <div class="flex min-w-0 items-center gap-2">
+        <tr data-automation-id=(id.to_string())>
+            <td class="w-px whitespace-nowrap py-3 pr-8 pl-4">
+                <div class="inline-flex items-center gap-2.5">
                     <span
                         role="img"
                         aria-label=(status)
@@ -530,29 +532,47 @@ async fn automation_row(
                             "hud-dot bg-warn text-warn"
                         })
                     ></span>
-                    <h3 class="min-w-0 break-words font-semibold">
+                    <span class="font-medium text-foreground">
                         (automation.definition.name.clone())
-                    </h3>
-                    <span
-                        class="rounded border border-border bg-white/5 px-1.5 py-0.5 font-mono text-xs tracking-[0.12em] text-muted-foreground uppercase"
-                    >
-                        (automation.definition.trigger.as_str())
                     </span>
                 </div>
-                <div class="flex flex-wrap gap-2">
+                <p
+                    role="alert"
+                    class="mt-1 text-xs text-destructive"
+                    :hidden=$(error.get().is_empty())
+                >
+                    $(error.get())
+                </p>
+            </td>
+            <td class="w-px whitespace-nowrap py-3 pr-8 pl-4">
+                <span
+                    class="rounded border border-border bg-white/5 px-1.5 py-0.5 font-mono text-xs tracking-[0.12em] text-muted-foreground uppercase"
+                >
+                    (automation.definition.trigger.as_str())
+                </span>
+            </td>
+            <td
+                class="max-w-0 truncate px-4 py-3 font-mono text-xs text-muted-foreground"
+                title=(&pattern_text)
+            >
+                (&pattern_text)
+            </td>
+            <td class="w-px whitespace-nowrap px-4 py-3">
+                <div class="flex flex-nowrap items-center justify-end gap-2">
                     automation_editor(id: Some(id), definition: automation.definition)
-                    <button
-                        type="button"
-                        class=(outline.clone())
-                        :disabled=$(pending.get())
-                        @click=$(async move |_event| {
-                            pending.set(true);
-                            error.set(toggle_automation(id, !enabled).await);
-                            pending.set(false);
-                        })
-                    >
-                        (if enabled { "Disable" } else { "Enable" })
-                    </button>
+                    toggle_button(
+                        checked: Some(enabled),
+                        attrs: attributes! {
+                            aria-label=(format!("Toggle Enabled for {}", handler_name))
+                            :disabled=$(pending.get())
+                            @click=$(async move |_event: Event| {
+                                pending.set(true);
+                                error.set(toggle_automation(id, !enabled).await);
+                                pending.set(false);
+                            })
+                        },
+                        "Enabled"
+                    )
                     <div
                         @click=$(async move |_event: Event| {
                             pending.set(true);
@@ -568,15 +588,8 @@ async fn automation_row(
                         )
                     </div>
                 </div>
-            </div>
-            <p
-                role="alert"
-                class="text-xs text-destructive"
-                :hidden=$(error.get().is_empty())
-            >
-                $(error.get())
-            </p>
-        </article>
+            </td>
+        </tr>
     })
 }
 
@@ -611,75 +624,131 @@ async fn automations_panel(cx: &Cx) -> Result<impl View> {
         .map_err(topcoat::Error::from_anyhow)?;
     let is_live = app.stream.status().state == StreamState::Live;
     Ok(view! {
-        <section id="chat-automations" class="pb-4" aria-label="Automations">
-            card(
-                card_header(card_title("Automations"))
-                card_content(
-                    <div class="grid grid-cols-1 gap-5 md:grid-cols-2">
-                        <div
-                            class="flex min-w-0 flex-col gap-5"
-                            data-automation-list=""
-                        >
+        <section id="chat-automations" class="pb-4" aria-label="Handlers">
+            <div class="hud-panel overflow-x-auto !gap-0" data-automation-list="">
+                <table class="w-full text-left text-xs">
+                    <thead class="hud-label border-b border-border">
+                        <tr>
+                            <th
+                                class="w-px whitespace-nowrap py-3 pr-8 pl-4 font-medium"
+                            >
+                                "Name"
+                            </th>
+                            <th
+                                class="w-px whitespace-nowrap py-3 pr-8 pl-4 font-medium"
+                            >
+                                "Event type"
+                            </th>
+                            <th class="w-full px-4 py-3 font-medium">"Pattern"</th>
+                            <th
+                                class="w-px whitespace-nowrap px-4 py-3 text-right font-medium"
+                            >
+                                "Actions"
+                            </th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-border">
+                        if snapshot.automations.is_empty() {
+                            <tr>
+                                <td
+                                    colspan="4"
+                                    class="hud-description px-4 py-6 text-center"
+                                >
+                                    "No handlers configured."
+                                </td>
+                            </tr>
+                        } else {
                             #[key(automation.id)]
                             for automation in snapshot.automations {
                                 automation_row(automation: automation, is_live: is_live)
                             }
-                            <div class="flex flex-wrap items-start gap-2">
-                                automation_editor(
-                                    id: None,
-                                    definition: AutomationDefinition {
-                                        name: String::new(),
-                                        trigger: AutomationTrigger::Chat,
-                                        pattern: String::new(),
-                                        script: rtmp_core::chat::automations::runtime::EXAMPLE_SCRIPT.to_owned(
+                        }
+                    </tbody>
+                </table>
+                <div
+                    class="flex flex-wrap items-center gap-2 border-t border-border px-4 py-3"
+                >
+                    automation_editor(
+                        id: None,
+                        definition: AutomationDefinition {
+                            name: String::new(),
+                            trigger: AutomationTrigger::Chat,
+                            pattern: String::new(),
+                            script: rtmp_core::chat::automations::runtime::EXAMPLE_SCRIPT.to_owned(
 
-                                        ),
-                                        enabled: false,
-                                        consume: false,
-                                    }
-                                )
-                                variables_button()
-                            </div>
-                        </div>
-                        <div
-                            class="min-w-0 border-t border-border pt-4 md:border-t-0 md:border-l md:pt-0 md:pl-5"
-                            data-automation-log=""
-                        >
-                            <h3 class="hud-label mb-3 text-foreground">
-                                "Execution log"
-                            </h3>
-                            if snapshot.recent.is_empty() {
-                                <p class="hud-description">"No executions yet"</p>
-                            }
-                            <div class="flex max-h-80 flex-col gap-2 overflow-y-auto">
-                                for run in snapshot.recent {
-                                    <div class="rounded-md border border-border p-3 text-sm">
-                                        <p class="font-medium">
-                                            (format!(
-                                                "{} · {} · {}",
-                                                run.automation_name,
-                                                run.author,
-                                                run.source,
-                                            ))
-                                        </p>
-                                        if !run.error.is_empty() {
-                                            <p class="break-words text-destructive">(run.error)</p>
-                                        } else {
-                                            <p class="break-words whitespace-pre-wrap">
-                                                (if run.output.is_empty() {
-                                                    "Completed".to_owned()
-                                                } else {
-                                                    run.output
-                                                })
-                                            </p>
-                                        }
-                                    </div>
-                                }
-                            </div>
-                        </div>
-                    </div>
-                )
-            )
+                            ),
+                            enabled: false,
+                            consume: false,
+                        }
+                    )
+                    variables_button()
+                </div>
+            </div>
         </section>
+    })
+}
+
+#[shard]
+pub async fn automation_log(cx: &Cx) -> Result<impl View> {
+    Ok(live! {
+        let app: &AppHandle = context(cx);
+        let mut changes = app.chat.subscribe_changes();
+        loop {
+            changes.borrow_and_update();
+            let token = emit! { automation_log_entries() }?;
+            if !connected(cx) || changes.changed().await.is_err() {
+                break Ok(token);
+            }
+        }
+    })
+}
+
+#[component]
+async fn automation_log_entries(cx: &Cx) -> Result<impl View> {
+    let app: &AppHandle = context(cx);
+    let snapshot = app
+        .chat
+        .automations()
+        .await
+        .map_err(topcoat::Error::from_anyhow)?;
+    Ok(view! {
+        <div
+            data-automation-log=""
+            role="log"
+            aria-live="polite"
+            class="min-h-0 flex-1 overflow-auto bg-black/80 p-4"
+        >
+            if snapshot.recent.is_empty() {
+                <p class="hud-description">"No executions yet"</p>
+            } else {
+                <div class="flex flex-col gap-2">
+                    for run in snapshot.recent {
+                        <div
+                            class="rounded-md border border-border bg-panel/60 p-3 text-sm"
+                        >
+                            <p class="font-medium">
+                                (format!(
+                                    "{} · {} · {}",
+                                    run.automation_name,
+                                    run.author,
+                                    run.source,
+                                ))
+                            </p>
+                            if !run.error.is_empty() {
+                                <p class="break-words text-destructive">(run.error)</p>
+                            } else {
+                                <p class="break-words whitespace-pre-wrap">
+                                    (if run.output.is_empty() {
+                                        "Completed".to_owned()
+                                    } else {
+                                        run.output
+                                    })
+                                </p>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+        </div>
     })
 }

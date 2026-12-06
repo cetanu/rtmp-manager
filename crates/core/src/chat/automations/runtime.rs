@@ -132,7 +132,9 @@ fn push_outbound(
     }
     let mut requests = queue.lock();
     if requests.len() >= MAX_OUTBOUND_REQUESTS {
-        return Err(format!("At most {MAX_OUTBOUND_REQUESTS} outbound requests per execution").into());
+        return Err(
+            format!("At most {MAX_OUTBOUND_REQUESTS} outbound requests per execution").into(),
+        );
     }
     requests.push(OutboundRequest {
         kind,

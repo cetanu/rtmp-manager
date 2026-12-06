@@ -52,7 +52,11 @@ pub struct InternalEvent {
 }
 
 impl InternalEvent {
-    pub fn new(event_type: impl Into<String>, external_id: impl Into<String>, payload: Value) -> Self {
+    pub fn new(
+        event_type: impl Into<String>,
+        external_id: impl Into<String>,
+        payload: Value,
+    ) -> Self {
         Self {
             event_type: event_type.into(),
             external_id: external_id.into(),
@@ -419,11 +423,10 @@ async fn deliver_pending_outbound(
         if !errors.is_empty() {
             let combined: String = errors.join("; ").chars().take(4096).collect();
             let mut db = db.clone();
-            if let Ok(Some(mut row)) =
-                StoredRun::filter(StoredRun::fields().id().eq(batch.run_id))
-                    .first()
-                    .exec(&mut db)
-                    .await
+            if let Ok(Some(mut row)) = StoredRun::filter(StoredRun::fields().id().eq(batch.run_id))
+                .first()
+                .exec(&mut db)
+                .await
             {
                 let next_error = if row.error.is_empty() {
                     combined
@@ -787,10 +790,7 @@ pub async fn was_webhook_processed(db: &toasty::Db, webhook: &IncomingWebhook) -
     .is_some())
 }
 
-pub async fn was_internal_event_processed(
-    db: &toasty::Db,
-    event: &InternalEvent,
-) -> Result<bool> {
+pub async fn was_internal_event_processed(db: &toasty::Db, event: &InternalEvent) -> Result<bool> {
     Ok(StoredRun::filter(
         StoredRun::fields()
             .source()

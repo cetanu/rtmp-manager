@@ -1437,10 +1437,7 @@ impl ChatHandle {
         .await
     }
 
-    pub async fn process_internal_event(
-        &self,
-        event: automations::InternalEvent,
-    ) -> Result<bool> {
+    pub async fn process_internal_event(&self, event: automations::InternalEvent) -> Result<bool> {
         self.call(
             |respond_to| ChatCommand::ProcessInternalEvent { event, respond_to },
             "Chat actor dropped internal event automation response",

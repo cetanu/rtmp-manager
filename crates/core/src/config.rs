@@ -2167,7 +2167,11 @@ mod tests {
         assert_eq!(restored.event_variables, original.event_variables);
         let imported_elsewhere = restore_redacted_secrets(&AppConfig::default(), exported);
         assert_eq!(imported_elsewhere.event_variables.len(), 1);
-        assert!(imported_elsewhere.event_variables.contains_key("channel_name"));
+        assert!(
+            imported_elsewhere
+                .event_variables
+                .contains_key("channel_name")
+        );
         imported_elsewhere.validate().unwrap();
     }
 

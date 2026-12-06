@@ -44,11 +44,11 @@ pub async fn configuration_form(cx: &Cx, active_page: &'static str) -> Result<im
                 value=(if active_page == "targets" { "/targets" } else { "/settings" })
             />
             if is_settings {
-                <rtmp-settings-panels class="block">
+                <rtmp-settings-panels class="hud-panel !gap-0 overflow-hidden">
                     <div
                         role="tablist"
                         aria-label="Settings panels"
-                        class="flex overflow-x-auto border-b border-border"
+                        class="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border px-2 py-1.5"
                     >
                         for (index, (id, label)) in SETTINGS_SECTIONS.iter().enumerate() {
                             <button
@@ -58,7 +58,7 @@ pub async fn configuration_form(cx: &Cx, active_page: &'static str) -> Result<im
                                 aria-controls=(format!("settings-panel-{id}"))
                                 aria-selected=(if index == 0 { "true" } else { "false" })
                                 tabindex=(if index == 0 { "0" } else { "-1" })
-                                class="hud-label shrink-0 border-b-2 border-transparent px-3 py-2.5 whitespace-nowrap hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-selected:border-signal aria-selected:bg-panel aria-selected:text-foreground"
+                                class="hud-label shrink-0 cursor-pointer rounded-[3px] px-2.5 py-0.5 whitespace-nowrap transition-colors hover:bg-white/5 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring aria-selected:bg-foreground/10 aria-selected:text-foreground"
                             >
                                 (*label)
                             </button>
@@ -71,34 +71,32 @@ pub async fn configuration_form(cx: &Cx, active_page: &'static str) -> Result<im
                             role="tabpanel"
                             aria-labelledby=(format!("settings-tab-{id}"))
                             hidden=(index != 0)
-                            class="mt-3"
+                            class="divide-y divide-border"
                         >
-                            <div class="hud-panel gap-0 divide-y divide-border">
-                                match *id {
-                                    "ingest" => {
-                                        server_settings()
-                                    }
-                                    "access" => {
-                                        web_auth()
-                                    }
-                                    "platforms" => {
-                                        twitch_settings()
-                                        youtube_settings()
-                                        kick_settings()
-                                        x_settings()
-                                    }
-                                    "chat-tools" => {
-                                        chat_ingest_settings()
-                                        focus_poll_settings()
-                                    }
-                                    "telemetry" => {
-                                        telemetry_settings()
-                                    }
-                                    _ => {
-
-                                    }
+                            match *id {
+                                "ingest" => {
+                                    server_settings()
                                 }
-                            </div>
+                                "access" => {
+                                    web_auth()
+                                }
+                                "platforms" => {
+                                    twitch_settings()
+                                    youtube_settings()
+                                    kick_settings()
+                                    x_settings()
+                                }
+                                "chat-tools" => {
+                                    chat_ingest_settings()
+                                    focus_poll_settings()
+                                }
+                                "telemetry" => {
+                                    telemetry_settings()
+                                }
+                                _ => {
+
+                                }
+                            }
                         </div>
                     }
                 </rtmp-settings-panels>

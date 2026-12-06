@@ -3,12 +3,13 @@ use crate::web::components::ui::card::{card, card_content, card_footer};
 use crate::web::components::ui::confirm_delete::confirm_delete;
 use crate::web::components::ui::form::{form_field, secret_input};
 use crate::web::components::ui::input::input;
+use crate::web::components::ui::toggle_button::toggle_button;
 use rtmp_core::config::TargetConfig;
 use rtmp_core::server::state::AppHandle;
 use topcoat::{
     Result,
     context::{Cx, context},
-    runtime::{procedure, signal},
+    runtime::{Event, procedure, signal},
     view::{View, attributes, component, element_id, view},
 };
 
@@ -160,36 +161,32 @@ pub async fn target_item(cx: &Cx, index: usize, target: TargetConfig) -> Result<
                         checked=(target.enabled)
                         :checked=$(enabled.get())
                     />
-                    <button
-                        type="button"
-                        role="switch"
-                        aria-label=(format!("Toggle Enabled for {}", target.name))
-                        class="group inline-flex h-8 cursor-pointer items-center gap-2 rounded-sm border border-border bg-white/5 px-3 font-mono text-xs font-semibold tracking-[0.12em] text-muted-foreground uppercase shadow-xs transition-colors outline-none hover:border-signal/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 data-[checked=true]:border-signal/50 data-[checked=true]:bg-signal/10 data-[checked=true]:text-signal"
-                        :aria-checked=$(if enabled.get() { "true" } else { "false" })
-                        :data-checked=$(enabled.get())
-                        :disabled=$(pending.get())
-                        @click=$(async move |_event| {
-                            let next_enabled = !enabled.get();
-                            enabled.set(next_enabled);
-                            pending.set(true);
-                            let next_error = set_target_enabled(
-                                index,
-                                target_name.clone(),
-                                next_enabled,
-                            ).await;
-                            if !next_error.is_empty() {
-                                enabled.set(!next_enabled);
-                            }
-                            pending.set(false);
-                        })
-                    >
-                        <span
-                            class="hud-dot bg-white/30 text-white/30 group-data-[checked=true]:bg-signal group-data-[checked=true]:text-signal"
-                        ></span>
-                        <span>"Enabled"</span>
-                    </button>
+                    toggle_button(
+                        attrs: attributes! {
+                            aria-label=(format!("Toggle Enabled for {}", target.name))
+                            :aria-checked=$(if enabled.get() { "true" } else { "false" })
+                            :data-checked=$(enabled.get())
+                            :disabled=$(pending.get())
+                            @click=$(async move |_event: Event| {
+                                let next_enabled = !enabled.get();
+                                enabled.set(next_enabled);
+                                pending.set(true);
+                                let next_error = set_target_enabled(
+                                    index,
+                                    target_name.clone(),
+                                    next_enabled,
+                                ).await;
+                                if !next_error.is_empty() {
+                                    enabled.set(!next_enabled);
+                                }
+                                pending.set(false);
+                            })
+                        },
+                        "Enabled"
+                    )
                 </div>
                 confirm_delete(
+                    label: format!("Delete {}", target.name),
                     attrs: attributes! {
                         type="submit"
                         name="action"

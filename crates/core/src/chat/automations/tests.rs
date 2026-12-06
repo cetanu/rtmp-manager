@@ -924,7 +924,10 @@ fn outbound_apis_validate_urls_headers_and_caps() {
     assert_eq!(ok.outbound[0].kind, runtime::OutboundKind::Discord);
     assert_eq!(ok.outbound[0].body["content"], "Alert: Stream ended!");
     assert_eq!(ok.outbound[1].kind, runtime::OutboundKind::Webhook);
-    assert_eq!(ok.outbound[1].headers.get("X-Event").map(String::as_str), Some("ended"));
+    assert_eq!(
+        ok.outbound[1].headers.get("X-Event").map(String::as_str),
+        Some("ended")
+    );
 
     for invalid in [
         r#"discord.send("ftp://192.0.2.1/hook", "hi");"#,

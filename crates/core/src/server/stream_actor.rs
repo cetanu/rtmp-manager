@@ -52,10 +52,11 @@ struct BroadcastHistoryTracker {
 
 impl BroadcastHistoryTracker {
     async fn load(mut database: toasty::Db) -> Result<Self> {
-        let record = StoredBroadcastHistory::filter(StoredBroadcastHistory::fields().id().eq(1_i64))
-            .first()
-            .exec(&mut database)
-            .await?;
+        let record =
+            StoredBroadcastHistory::filter(StoredBroadcastHistory::fields().id().eq(1_i64))
+                .first()
+                .exec(&mut database)
+                .await?;
         let mut history = match record {
             Some(record) => serde_json::from_str(&record.data).unwrap_or_default(),
             None => BroadcastHistory::default(),

@@ -158,7 +158,7 @@ pub async fn config_import_form(cx: &Cx) -> Result<impl View> {
                 )
             )
             <p class="hud-description text-destructive">
-                "Importing replaces the saved configuration, automation rules, and uploaded media immediately."
+                "Importing replaces the saved configuration, event handlers, and uploaded media immediately."
             </p>
             button(
                 variant: ButtonVariant::Primary,

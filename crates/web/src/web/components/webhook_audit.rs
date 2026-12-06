@@ -13,16 +13,9 @@ pub async fn webhook_audit(cx: &Cx) -> Result<impl View> {
     Ok(view! {
         <section
             id="webhook-audit"
-            class="mt-8 pb-4"
-            aria-labelledby="webhook-audit-heading"
+            class="flex min-h-0 flex-1 flex-col bg-black/80"
+            aria-label="Webhooks received (last 25)"
         >
-            <div class="mb-2 flex items-center justify-between gap-4">
-                <div>
-                    <h2 id="webhook-audit-heading" class="hud-label text-foreground">
-                        "Webhooks received (last 25)"
-                    </h2>
-                </div>
-            </div>
             webhook_audit_table()
         </section>
     })
@@ -80,9 +73,11 @@ async fn audit_entries(cx: &Cx) -> Result<impl View> {
     let close_btn = button_variants(ButtonVariant::Outline, ButtonSize::Md);
 
     Ok(view! {
-        <div class="hud-panel overflow-x-auto !gap-0">
+        <div class="min-h-0 flex-1 overflow-auto">
             <table class="w-full text-left text-xs">
-                <thead class="hud-label border-b border-border">
+                <thead
+                    class="hud-label sticky top-0 border-b border-border bg-panel/95 backdrop-blur"
+                >
                     <tr>
                         <th class="px-4 py-3 font-medium">"Received"</th>
                         <th class="px-4 py-3 font-medium">"Method"</th>

@@ -9,3 +9,4 @@ pub mod label;
 pub mod popover;
 pub mod switch;
 pub mod textarea;
+pub mod toggle_button;

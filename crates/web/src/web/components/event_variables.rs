@@ -78,7 +78,10 @@ pub async fn variables_button(cx: &Cx) -> Result<impl View> {
             >
                 <div class="flex flex-col gap-4">
                     <div class="flex flex-wrap items-center justify-between gap-2">
-                        <h2 id=(&title_id) class="hud-label font-semibold text-foreground">
+                        <h2
+                            id=(&title_id)
+                            class="hud-label font-semibold text-foreground"
+                        >
                             "Variables"
                         </h2>
                         <button
@@ -114,15 +117,17 @@ async fn variables_modal_content(cx: &Cx) -> Result<impl View> {
             let rows: Vec<(String, String, bool)> = current
                 .event_variables
                 .iter()
-                .map(|(name, var)| {
-                    // Never send secret values to the browser DOM.
-                    let visible_value = if var.secret {
-                        String::new()
-                    } else {
-                        var.value.clone()
-                    };
-                    (name.clone(), visible_value, var.secret)
-                })
+                .map(
+                    |(name, var)| {
+                        // Never send secret values to the browser DOM.
+                        let visible_value = if var.secret {
+                            String::new()
+                        } else {
+                            var.value.clone()
+                        };
+                        (name.clone(), visible_value, var.secret)
+                    },
+                )
                 .collect();
             let token = emit! { variables_list(rows: rows) }?;
             if !connected(cx) {
@@ -131,8 +136,7 @@ async fn variables_modal_content(cx: &Cx) -> Result<impl View> {
             if config_rx
                 .wait_for(|next| next.event_variables != current.event_variables)
                 .await
-                .is_err()
-            {
+                .is_err() {
                 break Ok(token);
             }
         }
@@ -164,7 +168,9 @@ async fn variable_row(
             class="flex flex-col gap-2 rounded-md border border-border p-3"
             data-variable-row=(original_name.clone())
         >
-            <div class="grid grid-cols-1 items-center gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto_auto]">
+            <div
+                class="grid grid-cols-1 items-center gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto_auto]"
+            >
                 <input
                     aria-label="Variable key"
                     class="min-w-0 rounded-md border border-border bg-background p-2 font-mono text-sm"
@@ -284,7 +290,7 @@ async fn variables_list(cx: &Cx, rows: Vec<(String, String, bool)>) -> Result<im
                         variable_row(
                             original_name: name,
                             initial_value: visible_value,
-                            was_secret: was_secret,
+                            was_secret: was_secret
                         )
                     }
                 </div>
@@ -293,7 +299,9 @@ async fn variables_list(cx: &Cx, rows: Vec<(String, String, bool)>) -> Result<im
                 <h3 class="hud-label text-foreground">
                     (format!("Add variable ({count}/{MAX_EVENT_VARIABLES})"))
                 </h3>
-                <div class="grid grid-cols-1 items-center gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto_auto]">
+                <div
+                    class="grid grid-cols-1 items-center gap-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)_auto_auto]"
+                >
                     <input
                         aria-label="New variable key"
                         class="min-w-0 rounded-md border border-border bg-background p-2 font-mono text-sm"
@@ -318,7 +326,9 @@ async fn variables_list(cx: &Cx, rows: Vec<(String, String, bool)>) -> Result<im
                             type="checkbox"
                             aria-label="New variable is secret"
                             :checked=$(new_secret.get())
-                            @change=$(move |event: Event| new_secret.set(event.target.checked))
+                            @change=$(move |event: Event| new_secret.set(
+                                    event.target.checked,
+                                ))
                         />
                         "Secret"
                     </label>

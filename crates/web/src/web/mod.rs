@@ -40,7 +40,6 @@ use components::{
     log_viewer::log_viewer,
     metrics::metrics_page,
     stream_preview::stream_preview,
-    webhook_audit::webhook_audit,
 };
 
 const TAILWIND_STYLESHEET: Asset = stylesheet!();
@@ -208,9 +207,7 @@ async fn metrics_page_route(cx: &Cx) -> Result<impl View> {
 
 #[component]
 async fn comms_content(cx: &Cx) -> Result<impl View> {
-    Ok(view! {
-        chat_inbox()
-    })
+    Ok(view! { chat_inbox() })
 }
 
 #[page("/comms", with(topcoat::metadata::Metadata::new().title("Comms · RTMP Manager")))]
@@ -235,13 +232,13 @@ async fn media_page(cx: &Cx) -> Result<impl View> {
 
 #[component]
 async fn events_content(cx: &Cx) -> Result<impl View> {
-    Ok(view! {
-        crate::web::components::chat_automations::chat_automations()
-        webhook_audit()
-    })
+    Ok(view! { crate::web::components::chat_automations::chat_automations() })
 }
 
-#[page("/events", with(topcoat::metadata::Metadata::new().title("Events · RTMP Manager")))]
+#[page(
+    "/events",
+    with(topcoat::metadata::Metadata::new().title("Events · RTMP Manager"))
+)]
 async fn events_page(cx: &Cx) -> Result<impl View> {
     Ok(view! { app_page(active_page: "events", events_content()) })
 }
@@ -1248,6 +1245,7 @@ mod tests {
     static ASSET_BUNDLE: OnceLock<AssetBundle> = OnceLock::new();
 
     fn test_asset_bundle() -> AssetBundle {
+        let _ = rtmp_core::log_buffer::init();
         ASSET_BUNDLE
             .get_or_init(|| {
                 let test_exe =
@@ -1753,17 +1751,14 @@ mod tests {
             .await
             .unwrap();
         assert!(events_html.contains("<title>Events · RTMP Manager</title>"));
-        let automations_pos = events_html
-            .find("id=\"chat-automations\"")
-            .expect("events page should contain automations");
-        let audit_pos = events_html
-            .find("id=\"webhook-audit\"")
-            .expect("events page should contain webhook audit");
-        assert!(
-            audit_pos > automations_pos,
-            "webhook audit must appear underneath automations"
-        );
+        assert!(events_html.contains("id=\"chat-automations\""));
         assert!(events_html.contains("data-variables-button"));
+        assert!(events_html.contains("Name"));
+        assert!(events_html.contains("Event type"));
+        assert!(events_html.contains("Pattern"));
+        assert!(!events_html.contains("data-automation-log"));
+        assert!(!events_html.contains("id=\"webhook-audit\""));
+
         let logs_html = client
             .get(format!("http://{local_addr}/logs"))
             .send()
@@ -1772,7 +1767,15 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(!logs_html.contains("id=\"webhook-audit\""));
+        assert!(logs_html.contains("id=\"logs-tab-system\""));
+        assert!(logs_html.contains("id=\"logs-tab-handlers\""));
+        assert!(logs_html.contains("id=\"logs-tab-webhooks\""));
+        assert!(logs_html.contains("SYSTEM LOG"));
+        assert!(logs_html.contains("HANDLERS LOG"));
+        assert!(logs_html.contains("WEBHOOK LOGS"));
+        assert!(!logs_html.contains("SYSTEM LOG //"));
+        assert!(logs_html.contains("data-automation-log"));
+        assert!(logs_html.contains("id=\"webhook-audit\""));
         let resp = client
             .post(format!("http://{local_addr}/api/chat/test"))
             .send()
@@ -2399,20 +2402,20 @@ mod tests {
             Some("Webhook body exceeds 128 KiB")
         );
 
-        // 8. Events page renders the audit entries with status badges and details.
-        let events_html = client
-            .get(format!("http://{local_addr}/events"))
+        // 8. Logs page renders the audit entries with status badges and details.
+        let logs_html = client
+            .get(format!("http://{local_addr}/logs"))
             .send()
             .await
             .unwrap()
             .text()
             .await
             .unwrap();
-        assert!(events_html.contains("400 Rejected"));
-        assert!(events_html.contains("200 Duplicate"));
-        assert!(events_html.contains("200 Accepted"));
-        assert!(events_html.contains("Webhook signature is missing"));
-        assert!(events_html.contains("CRC challenge verified"));
+        assert!(logs_html.contains("400 Rejected"));
+        assert!(logs_html.contains("200 Duplicate"));
+        assert!(logs_html.contains("200 Accepted"));
+        assert!(logs_html.contains("Webhook signature is missing"));
+        assert!(logs_html.contains("CRC challenge verified"));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);
