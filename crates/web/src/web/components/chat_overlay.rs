@@ -380,7 +380,11 @@ pub async fn chat_overlay_messages(
             }
             if show_messages {
                 if messages.is_empty() {
-                    <div class="hidden" aria-hidden="true" data-chat-overlay-empty="true"></div>
+                    <div
+                        class="hidden"
+                        aria-hidden="true"
+                        data-chat-overlay-empty="true"
+                    ></div>
                 } else {
                     for (index, message) in messages.into_iter().enumerate() {
                         chat_overlay_message(message: message, highlighted: index == 0)
@@ -418,12 +422,7 @@ pub async fn render_chat_overlay_message(
 ) -> Result<String> {
     let cx = Cx::default();
     let cx = &cx;
-    let view = view! {
-        chat_overlay_message(
-            message: message,
-            highlighted: highlighted
-        )
-    };
+    let view = view! { chat_overlay_message(message: message, highlighted: highlighted) };
     Ok(view.single().await?.render(cx))
 }
 

@@ -1,3 +1,0 @@
-# Performance review tasks
-
-Static review of revision `3740c29`. Priority reflects the affected path and how the work scales. Production frequency and timing have not been measured. Each linked file is a standalone assignment with a suggested benchmark. Use local synthetic fixtures and compare before and after on the same workload.
