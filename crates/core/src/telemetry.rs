@@ -132,6 +132,10 @@ impl Telemetry {
         self.preview_failures.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn preview_failures(&self) -> u64 {
+        self.preview_failures.load(Ordering::Relaxed)
+    }
+
     pub fn record_chat_error(&self) {
         self.chat_errors.fetch_add(1, Ordering::Relaxed);
     }

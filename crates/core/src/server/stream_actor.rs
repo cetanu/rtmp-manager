@@ -23,6 +23,7 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot, watch};
 
 const DAY_SECONDS: u64 = 86_400;
+const MAX_CONSECUTIVE_PREVIEW_RESTART_FAILURES: u8 = 5;
 
 #[derive(Debug, toasty::Model)]
 #[table = "notification_state"]
@@ -164,8 +165,9 @@ impl BroadcastHistoryTracker {
 
 struct StagedStream {
     stream_key: String,
-    preview_process: Child,
+    preview_process: Option<Child>,
     preview_failed: bool,
+    preview_restart_exhausted: bool,
     published: bool,
     consecutive_restart_failures: u8,
 }
@@ -187,6 +189,8 @@ pub enum StreamCommand {
     },
 }
 
+pub type PreviewSpawner = Arc<dyn Fn(u16, &str, &Path) -> Result<Child> + Send + Sync>;
+
 /// Actor exclusively managing HLS preview FFmpeg processes, RTMP target relays, and lifecycle state.
 pub struct StreamActor {
     preview_dir: PathBuf,
@@ -200,6 +204,7 @@ pub struct StreamActor {
     config_rx: watch::Receiver<Arc<AppConfig>>,
     status_tx: watch::Sender<StreamStatus>,
     preview_playlist_ready: bool,
+    preview_spawner: PreviewSpawner,
 }
 
 impl StreamActor {
@@ -260,71 +265,100 @@ impl StreamActor {
             let Some(stream) = self.staged.as_mut() else {
                 return;
             };
-            match stream.preview_process.try_wait() {
-                Ok(Some(status)) => {
-                    tracing::error!(%status, "HLS preview process stopped; restarting it");
+            if stream.preview_restart_exhausted {
+                return;
+            }
+            let will_retry =
+                stream.consecutive_restart_failures < MAX_CONSECUTIVE_PREVIEW_RESTART_FAILURES;
+            match stream.preview_process.as_mut().map(Child::try_wait) {
+                Some(Ok(Some(status))) => {
+                    if will_retry {
+                        tracing::error!(%status, "HLS preview process stopped; restarting it");
+                    } else {
+                        tracing::error!(%status, "HLS preview process stopped");
+                    }
                     true
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     tracing::error!(%error, "Failed to inspect HLS preview process");
                     true
                 }
-                Ok(None) => false,
+                Some(Ok(None)) => false,
+                None => true,
             }
         };
 
         if process_exited {
             self.telemetry.record_preview_failure();
-            let Some(stream_key) = self.staged.as_ref().map(|stream| stream.stream_key.clone())
-            else {
+            let Some((stream_key, failures)) = self.staged.as_ref().map(|stream| {
+                (
+                    stream.stream_key.clone(),
+                    stream.consecutive_restart_failures,
+                )
+            }) else {
                 return;
             };
-            let failures = self
+
+            // Reap any exited child before giving up or spawning a replacement.
+            if let Some(mut exited_process) = self
                 .staged
-                .as_ref()
-                .map(|s| s.consecutive_restart_failures)
-                .unwrap_or(0);
-            // Circuit-breaker: don't spawn-bomb ffmpeg forever on permanent errors.
-            if failures >= 5 {
-                if let Some(stream) = self.staged.as_mut() {
-                    stream.preview_failed = true;
-                }
-                tracing::error!("HLS preview restart failed 5 times; giving up until next stage");
-                self.update_status();
-                return;
+                .as_mut()
+                .and_then(|stream| stream.preview_process.take())
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(2), exited_process.wait()).await;
             }
+
             if let Some(stream) = self.staged.as_mut() {
                 stream.preview_failed = true;
             }
             self.clear_preview_files().await;
             self.preview_playlist_ready = false;
-            // Reap the exited child before spawning a replacement.
-            if let Some(stream) = self.staged.as_mut() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), stream.preview_process.wait())
-                    .await;
+
+            // Circuit-breaker: don't spawn-bomb ffmpeg forever on permanent errors or early exits.
+            if failures >= MAX_CONSECUTIVE_PREVIEW_RESTART_FAILURES {
+                if let Some(stream) = self.staged.as_mut() {
+                    stream.preview_restart_exhausted = true;
+                }
+                tracing::error!(
+                    "HLS preview restart failed {MAX_CONSECUTIVE_PREVIEW_RESTART_FAILURES} times; giving up until next stage"
+                );
+                self.update_status();
+                return;
             }
-            match spawn_preview_process(self.listen_port, &stream_key, &self.preview_dir) {
+
+            let next_failures = failures.saturating_add(1);
+            match (self.preview_spawner)(self.listen_port, &stream_key, &self.preview_dir) {
                 Ok(preview_process) => {
                     if let Some(stream) = self.staged.as_mut() {
-                        stream.preview_process = preview_process;
+                        stream.preview_process = Some(preview_process);
                         stream.preview_failed = false;
-                        stream.consecutive_restart_failures = 0;
+                        // Retain the failure count until the replacement observably recovers.
+                        stream.consecutive_restart_failures = next_failures;
                     }
                     tracing::info!("Restarted HLS preview process");
                 }
                 Err(error) => {
-                    if let Some(stream) = self.staged.as_mut() {
-                        stream.consecutive_restart_failures = failures.saturating_add(1);
-                    }
                     tracing::error!(%error, "Failed to restart HLS preview process");
+                    if let Some(stream) = self.staged.as_mut() {
+                        stream.consecutive_restart_failures = next_failures;
+                        if next_failures >= MAX_CONSECUTIVE_PREVIEW_RESTART_FAILURES {
+                            stream.preview_restart_exhausted = true;
+                            tracing::error!(
+                                "HLS preview restart failed {MAX_CONSECUTIVE_PREVIEW_RESTART_FAILURES} times; giving up until next stage"
+                            );
+                        }
+                    }
                 }
             }
         } else if self.staged.is_some() {
             // Refresh cached playlist existence without blocking `compute_status`.
-            self.preview_playlist_ready =
-                tokio::fs::try_exists(self.preview_dir.join("index.m3u8"))
-                    .await
-                    .unwrap_or(false);
+            let playlist_ready = tokio::fs::try_exists(self.preview_dir.join("index.m3u8"))
+                .await
+                .unwrap_or(false);
+            self.preview_playlist_ready = playlist_ready;
+            if playlist_ready && let Some(stream) = self.staged.as_mut() {
+                stream.consecutive_restart_failures = 0;
+            }
         }
         self.update_status();
     }
@@ -344,7 +378,11 @@ impl StreamActor {
     }
 
     fn preview_health_check_interval(&self) -> Duration {
-        if self.staged.is_some() {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|stream| !stream.preview_restart_exhausted)
+        {
             Duration::from_millis(500)
         } else {
             Duration::from_secs(5)
@@ -376,7 +414,7 @@ impl StreamActor {
         create_preview_dir(&self.preview_dir).await?;
 
         let preview_process =
-            match spawn_preview_process(self.listen_port, &stream_key, &self.preview_dir) {
+            match (self.preview_spawner)(self.listen_port, &stream_key, &self.preview_dir) {
                 Ok(process) => process,
                 Err(error) => {
                     self.telemetry.record_preview_failure();
@@ -386,8 +424,9 @@ impl StreamActor {
 
         self.staged = Some(StagedStream {
             stream_key,
-            preview_process,
+            preview_process: Some(preview_process),
             preview_failed: false,
+            preview_restart_exhausted: false,
             published: false,
             consecutive_restart_failures: 0,
         });
@@ -510,9 +549,10 @@ impl StreamActor {
                     serde_json::json!({ "ended_at": ended_at }),
                 ));
             }
-            let _ = stream.preview_process.start_kill();
-            let _ =
-                tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;
+            if let Some(mut preview_process) = stream.preview_process.take() {
+                let _ = preview_process.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(5), preview_process.wait()).await;
+            }
             if let Some(relays) = self.active_relays.remove(&stream.stream_key) {
                 cancel_relays(relays).await;
             }
@@ -536,9 +576,10 @@ impl StreamActor {
                     serde_json::json!({ "ended_at": ended_at }),
                 ));
             }
-            let _ = stream.preview_process.start_kill();
-            let _ =
-                tokio::time::timeout(Duration::from_secs(5), stream.preview_process.wait()).await;
+            if let Some(mut preview_process) = stream.preview_process.take() {
+                let _ = preview_process.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(5), preview_process.wait()).await;
+            }
         }
         let relays: Vec<RelayProcess> = self
             .active_relays
@@ -549,6 +590,62 @@ impl StreamActor {
             cancel_relays(relays).await;
         }
         let _ = tokio::fs::remove_dir_all(&self.preview_dir).await;
+    }
+
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_for_preview_bench(
+        preview_dir: PathBuf,
+        database: toasty::Db,
+        metrics: Arc<Metrics>,
+        telemetry: Arc<Telemetry>,
+        chat: ChatHandle,
+        config_rx: watch::Receiver<Arc<AppConfig>>,
+        status_tx: watch::Sender<StreamStatus>,
+        preview_spawner: PreviewSpawner,
+    ) -> Result<Self> {
+        let history = BroadcastHistoryTracker::load(database).await?;
+        Ok(Self {
+            preview_dir,
+            staged: None,
+            active_relays: HashMap::new(),
+            listen_port: 1935,
+            metrics,
+            telemetry,
+            history,
+            chat,
+            config_rx,
+            status_tx,
+            preview_playlist_ready: false,
+            preview_spawner,
+        })
+    }
+
+    #[doc(hidden)]
+    pub async fn stage_for_preview_bench(&mut self, stream_key: String) -> Result<()> {
+        self.handle_stage_stream(stream_key).await
+    }
+
+    #[doc(hidden)]
+    pub async fn tick_preview_health(&mut self) {
+        self.check_preview_process_health().await;
+    }
+
+    #[doc(hidden)]
+    pub async fn end_for_preview_bench(&mut self, stream_key: &str) {
+        self.handle_end_stream(stream_key).await;
+    }
+
+    #[doc(hidden)]
+    pub async fn kill_staged_preview_for_bench(&mut self) {
+        if let Some(preview_process) = self
+            .staged
+            .as_mut()
+            .and_then(|stream| stream.preview_process.as_mut())
+        {
+            let _ = preview_process.start_kill();
+            let _ = preview_process.wait().await;
+        }
     }
 }
 
@@ -685,6 +782,7 @@ impl StreamHandle {
             config_rx: config.subscribe(),
             status_tx,
             preview_playlist_ready: false,
+            preview_spawner: Arc::new(spawn_preview_process),
         };
 
         tokio::spawn(async move {
@@ -925,6 +1023,7 @@ mod tests {
             config_rx,
             status_tx,
             preview_playlist_ready: true,
+            preview_spawner: Arc::new(spawn_preview_process),
         };
 
         let actor_task = tokio::spawn(actor.run(receiver));
@@ -943,8 +1042,9 @@ mod tests {
         active_relays.insert("live-key".to_owned(), relays);
         let staged = Some(StagedStream {
             stream_key: "live-key".to_owned(),
-            preview_process: spawn_dummy_preview_process(),
+            preview_process: Some(spawn_dummy_preview_process()),
             preview_failed: false,
+            preview_restart_exhausted: false,
             published: true,
             consecutive_restart_failures: 0,
         });
@@ -981,8 +1081,9 @@ mod tests {
         active_relays.insert("disconnect-key".to_owned(), relays);
         let staged = Some(StagedStream {
             stream_key: "disconnect-key".to_owned(),
-            preview_process: spawn_dummy_preview_process(),
+            preview_process: Some(spawn_dummy_preview_process()),
             preview_failed: false,
+            preview_restart_exhausted: false,
             published: true,
             consecutive_restart_failures: 0,
         });
@@ -1039,5 +1140,310 @@ mod tests {
             "expected concurrent shutdown cleanup across all stream keys (~40ms), took {elapsed:?}"
         );
         assert_eq!(active_workers.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    fn spawn_immediate_exit_process() -> Result<Child> {
+        let mut child = tokio::process::Command::new("true")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("spawn immediate-exit test process")?;
+        while child.try_wait()?.is_none() {
+            std::thread::yield_now();
+        }
+        Ok(child)
+    }
+
+    async fn build_direct_test_actor(
+        dir: &Path,
+        preview_spawner: PreviewSpawner,
+    ) -> (StreamActor, Arc<Telemetry>, watch::Receiver<StreamStatus>) {
+        let db_path = dir.join("direct.sqlite3");
+        let database = crate::db::connect(&db_path)
+            .await
+            .expect("connect direct test sqlite db");
+        crate::db::run_migrations(&database)
+            .await
+            .expect("run direct test db migrations");
+
+        let metrics = Arc::new(Metrics::default());
+        let telemetry = Arc::new(Telemetry::with_installation_id("direct-test".to_owned()));
+        let (_, config_rx) = watch::channel(Arc::new(AppConfig::default()));
+        let (status_tx, status_rx) = watch::channel(StreamStatus {
+            state: StreamState::Offline,
+        });
+        let chat = ChatHandle::spawn_with_database(
+            database.clone(),
+            1,
+            15,
+            reqwest::Client::new(),
+            Arc::clone(&metrics),
+            status_rx.clone(),
+            config_rx.clone(),
+        )
+        .await
+        .expect("spawn direct test chat handle");
+
+        let preview_dir = dir.join("preview");
+        let actor = StreamActor::new_for_preview_bench(
+            preview_dir,
+            database,
+            metrics,
+            Arc::clone(&telemetry),
+            chat,
+            config_rx,
+            status_tx,
+            preview_spawner,
+        )
+        .await
+        .expect("construct direct test actor");
+        (actor, telemetry, status_rx)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_early_exit_churn_stops_after_retry_budget() {
+        let dir = TestDir::new("preview-churn");
+        let spawn_attempts = Arc::new(AtomicUsize::new(0));
+        let spawner_attempts = Arc::clone(&spawn_attempts);
+        let spawner: PreviewSpawner = Arc::new(move |_port, _key, preview_dir| {
+            spawner_attempts.fetch_add(1, Ordering::SeqCst);
+            // Leave a stale segment file to verify cleanup runs during retries and stops after exhaustion.
+            let _ = std::fs::write(preview_dir.join("segment_000001.ts"), b"stale");
+            spawn_immediate_exit_process()
+        });
+
+        let (mut actor, telemetry, status_rx) = build_direct_test_actor(&dir.0, spawner).await;
+        actor
+            .handle_stage_stream("churn-key".to_owned())
+            .await
+            .expect("initial stage succeeds");
+        assert_eq!(spawn_attempts.load(Ordering::SeqCst), 1);
+
+        for _ in 0..120 {
+            actor.check_preview_process_health().await;
+        }
+
+        let expected_budget = usize::from(MAX_CONSECUTIVE_PREVIEW_RESTART_FAILURES);
+        // 1 initial spawn + 5 restart attempts.
+        assert_eq!(spawn_attempts.load(Ordering::SeqCst), 1 + expected_budget);
+        // 5 restart failures + 1 terminal exit detection.
+        assert_eq!(telemetry.preview_failures(), (1 + expected_budget) as u64);
+        assert_eq!(status_rx.borrow().state, StreamState::PreviewFailed);
+        assert_eq!(
+            actor.preview_health_check_interval(),
+            Duration::from_secs(5)
+        );
+        assert!(!actor.preview_dir.join("segment_000001.ts").exists());
+
+        // Plant a sentinel preview file after exhaustion: subsequent ticks must not run cleanup,
+        // spawn replacements, or record additional failures.
+        std::fs::write(actor.preview_dir.join("segment_000002.ts"), b"sentinel")
+            .expect("write sentinel file");
+        for _ in 0..50 {
+            actor.check_preview_process_health().await;
+        }
+        assert_eq!(spawn_attempts.load(Ordering::SeqCst), 1 + expected_budget);
+        assert_eq!(telemetry.preview_failures(), (1 + expected_budget) as u64);
+        assert!(actor.preview_dir.join("segment_000002.ts").exists());
+        assert_eq!(status_rx.borrow().state, StreamState::PreviewFailed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_spawn_errors_stop_after_retry_budget() {
+        let dir = TestDir::new("preview-spawn-err");
+        let spawn_attempts = Arc::new(AtomicUsize::new(0));
+        let spawner_attempts = Arc::clone(&spawn_attempts);
+        let spawner: PreviewSpawner = Arc::new(move |_port, _key, _preview_dir| {
+            let attempt = spawner_attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                spawn_immediate_exit_process()
+            } else {
+                bail!("simulated ffmpeg spawn failure")
+            }
+        });
+
+        let (mut actor, telemetry, status_rx) = build_direct_test_actor(&dir.0, spawner).await;
+        actor
+            .handle_stage_stream("spawn-err-key".to_owned())
+            .await
+            .expect("initial stage succeeds");
+
+        for _ in 0..120 {
+            actor.check_preview_process_health().await;
+        }
+
+        let expected_budget = usize::from(MAX_CONSECUTIVE_PREVIEW_RESTART_FAILURES);
+        assert_eq!(spawn_attempts.load(Ordering::SeqCst), 1 + expected_budget);
+        assert_eq!(telemetry.preview_failures(), expected_budget as u64);
+        assert_eq!(status_rx.borrow().state, StreamState::PreviewFailed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_observable_recovery_resets_failure_count_for_later_transient_failures() {
+        let dir = TestDir::new("preview-recovery-reset");
+        let spawn_attempts = Arc::new(AtomicUsize::new(0));
+        let spawner_attempts = Arc::clone(&spawn_attempts);
+        let spawner: PreviewSpawner = Arc::new(move |_port, _key, preview_dir| {
+            let attempt = spawner_attempts.fetch_add(1, Ordering::SeqCst);
+            // Attempts 0..4 exit immediately (4 consecutive restart failures),
+            // attempt 4 stays alive and writes a playlist (observable recovery),
+            // attempts 5..8 exit immediately again, and attempt 9 recovers again.
+            if attempt == 4 || attempt == 9 {
+                std::fs::write(preview_dir.join("index.m3u8"), "#EXTM3U\n")
+                    .context("write playlist")?;
+                Ok(spawn_dummy_preview_process())
+            } else {
+                spawn_immediate_exit_process()
+            }
+        });
+
+        let (mut actor, _telemetry, status_rx) = build_direct_test_actor(&dir.0, spawner).await;
+        actor
+            .handle_stage_stream("recover-key".to_owned())
+            .await
+            .expect("initial stage succeeds");
+
+        // 4 early exits -> 4 restarts -> attempt 4 spawns a healthy process.
+        for _ in 0..4 {
+            actor.check_preview_process_health().await;
+        }
+        assert_eq!(spawn_attempts.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            actor
+                .staged
+                .as_ref()
+                .expect("staged")
+                .consecutive_restart_failures,
+            4
+        );
+
+        // Next health tick observes the live process and index.m3u8 -> resets failure count.
+        actor.check_preview_process_health().await;
+        assert_eq!(status_rx.borrow().state, StreamState::PreviewReady);
+        assert_eq!(
+            actor
+                .staged
+                .as_ref()
+                .expect("staged")
+                .consecutive_restart_failures,
+            0
+        );
+
+        // Simulate a later transient failure followed by 4 more early exits before recovering.
+        // Without the reset on observable recovery, this would have exhausted the retry budget.
+        actor.kill_staged_preview_for_bench().await;
+        for _ in 0..5 {
+            actor.check_preview_process_health().await;
+        }
+        // Next tick observes the newly recovered process and playlist.
+        actor.check_preview_process_health().await;
+
+        assert_eq!(spawn_attempts.load(Ordering::SeqCst), 10);
+        assert_eq!(status_rx.borrow().state, StreamState::PreviewReady);
+        assert_eq!(
+            actor
+                .staged
+                .as_ref()
+                .expect("staged")
+                .consecutive_restart_failures,
+            0
+        );
+
+        actor.handle_end_stream("recover-key").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn new_staging_session_recovers_after_terminal_preview_failure() {
+        let dir = TestDir::new("preview-restage");
+        let allow_healthy = Arc::new(AtomicBool::new(false));
+        let spawner_healthy = Arc::clone(&allow_healthy);
+        let spawner: PreviewSpawner = Arc::new(move |_port, _key, preview_dir| {
+            if spawner_healthy.load(Ordering::SeqCst) {
+                std::fs::write(preview_dir.join("index.m3u8"), "#EXTM3U\n")
+                    .context("write playlist")?;
+                Ok(spawn_dummy_preview_process())
+            } else {
+                spawn_immediate_exit_process()
+            }
+        });
+
+        let (mut actor, _telemetry, status_rx) = build_direct_test_actor(&dir.0, spawner).await;
+        actor
+            .handle_stage_stream("session-1".to_owned())
+            .await
+            .expect("stage session 1");
+        for _ in 0..10 {
+            actor.check_preview_process_health().await;
+        }
+        assert_eq!(status_rx.borrow().state, StreamState::PreviewFailed);
+
+        // End failed session and start a new staging session.
+        actor.handle_end_stream("session-1").await;
+        assert_eq!(status_rx.borrow().state, StreamState::Offline);
+
+        allow_healthy.store(true, Ordering::SeqCst);
+        actor
+            .handle_stage_stream("session-2".to_owned())
+            .await
+            .expect("stage session 2");
+        actor.check_preview_process_health().await;
+
+        assert_eq!(status_rx.borrow().state, StreamState::PreviewReady);
+        let staged = actor.staged.as_ref().expect("session 2 staged");
+        assert!(!staged.preview_failed);
+        assert!(!staged.preview_restart_exhausted);
+        assert_eq!(staged.consecutive_restart_failures, 0);
+
+        actor.handle_end_stream("session-2").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn healthy_stream_status_transitions_are_preserved() {
+        let dir = TestDir::new("preview-healthy-transitions");
+        let spawner: PreviewSpawner =
+            Arc::new(|_port, _key, _preview_dir| Ok(spawn_dummy_preview_process()));
+
+        let (mut actor, _telemetry, status_rx) = build_direct_test_actor(&dir.0, spawner).await;
+        assert_eq!(status_rx.borrow().state, StreamState::Offline);
+
+        actor
+            .handle_stage_stream("healthy-key".to_owned())
+            .await
+            .expect("stage healthy stream");
+        assert_eq!(status_rx.borrow().state, StreamState::Preparing);
+
+        // Still preparing while running without a playlist.
+        actor.check_preview_process_health().await;
+        assert_eq!(status_rx.borrow().state, StreamState::Preparing);
+
+        // Playlist appears -> PreviewReady.
+        std::fs::write(actor.preview_dir.join("index.m3u8"), "#EXTM3U\n").expect("write playlist");
+        actor.check_preview_process_health().await;
+        assert_eq!(status_rx.borrow().state, StreamState::PreviewReady);
+
+        // Publish -> Live.
+        actor
+            .handle_publish_staged()
+            .await
+            .expect("publish staged stream");
+        assert_eq!(status_rx.borrow().state, StreamState::Live);
+
+        // Stop publishing -> PreviewReady.
+        actor
+            .handle_stop_publishing()
+            .await
+            .expect("stop publishing");
+        assert_eq!(status_rx.borrow().state, StreamState::PreviewReady);
+
+        // End stream -> Offline.
+        actor.handle_end_stream("healthy-key").await;
+        assert_eq!(status_rx.borrow().state, StreamState::Offline);
     }
 }
