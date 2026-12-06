@@ -35,3 +35,8 @@ uuid = "1"
 
 [dev-dependencies]
 bytes = "1.0"
+criterion = { version = "0.8", default-features = false }
+
+[[bench]]
+name = "core"
+harness = false
