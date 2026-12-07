@@ -49,7 +49,10 @@ customElements.define("rtmp-preview", class extends HTMLElement {
 
       const current = new shaka.Player();
       player = current;
-      current.configure({ manifest: { hls: { liveSegmentsDelay: 8 } } });
+      current.configure({
+        manifest: { hls: { liveSegmentsDelay: 8 } },
+        streaming: { rebufferingGoal: 6 },
+      });
       const recover = error => {
         if (player !== current) return;
         console.error("Shaka preview playback failed.", error);
