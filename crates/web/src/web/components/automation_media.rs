@@ -45,7 +45,13 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                 required="required"
                                 accept=".png,.gif,.jpg,.jpeg,.webp,.mp4,.mp3,.wav,.ogg"
                             />
-                            <label class=(class!(outline.clone(), "peer/upload peer-focus-visible/upload-input:ring-2 peer-focus-visible/upload-input:ring-ring")) for="alert-media-upload">
+                            <label
+                                class=(class!(
+                                    outline.clone(),
+                                    "peer/upload peer-focus-visible/upload-input:ring-2 peer-focus-visible/upload-input:ring-ring",
+                                ))
+                                for="alert-media-upload"
+                            >
                                 "Upload"
                             </label>
                             <span
@@ -78,7 +84,13 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                             for media in library {
                                 let image = media.content_type.starts_with("image/");
                                 let video = media.content_type.starts_with("video/");
-                                let kind = if image { "image" } else if video { "video" } else { "sound" };
+                                let kind = if image {
+                                    "image"
+                                } else if video {
+                                    "video"
+                                } else {
+                                    "sound"
+                                };
                                 let url = format!("/api/alerts/media?name={}", media.name);
                                 <article
                                     class="flex min-w-0 flex-col overflow-hidden rounded-sm border border-border bg-background/40"
@@ -146,7 +158,9 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                         >
                                             "Select"
                                         </button>
-                                        <div class="flex items-center gap-1.5 group-data-[mode=insert]:hidden">
+                                        <div
+                                            class="flex items-center gap-1.5 group-data-[mode=insert]:hidden"
+                                        >
                                             <form
                                                 method="post"
                                                 action=(format!(
@@ -238,15 +252,23 @@ pub async fn media_dialog(cx: &Cx) -> Result<impl View> {
             class="group m-auto max-h-[90dvh] w-[min(56rem,calc(100%_-_2rem))] overflow-y-auto rounded-lg border border-border bg-panel p-4 text-foreground backdrop:bg-black/60 sm:p-6"
         >
             <div class="mb-3 flex items-center justify-between gap-2">
-                <h2 id="event-media-title" tabindex="-1" class="hud-label font-semibold text-foreground">"Media library"</h2>
-                <button type="button" data-media-close="" class=(outline.clone())>"Close"</button>
+                <h2
+                    id="event-media-title"
+                    tabindex="-1"
+                    class="hud-label font-semibold text-foreground"
+                >
+                    "Media library"
+                </h2>
+                <button type="button" data-media-close="" class=(outline.clone())>
+                    "Close"
+                </button>
             </div>
-            <div data-media-grid="">
-                automation_media()
-            </div>
+            <div data-media-grid="">automation_media()</div>
             <div data-editor-selection="" hidden="hidden">
                 <div class="mb-3 flex items-center gap-2">
-                    <button type="button" data-media-back="" class=(outline)>"Back to media"</button>
+                    <button type="button" data-media-back="" class=(outline)>
+                        "Back to media"
+                    </button>
                     <p data-editor-name="" class="min-w-0 truncate text-sm font-medium"></p>
                 </div>
                 <div data-editor-preview="" hidden="hidden">
@@ -282,11 +304,27 @@ pub async fn media_dialog(cx: &Cx) -> Result<impl View> {
                         "Drag to move. Drag the lower-right handle to resize."
                     </p>
                 </div>
-                <audio data-editor-audio="" class="w-full" controls="controls" preload="none" hidden="hidden" aria-label="Preview audio"></audio>
-                <button type="button" data-editor-insert="" class=(class!(primary, "mt-4 w-full"))>
+                <audio
+                    data-editor-audio=""
+                    class="w-full"
+                    controls="controls"
+                    preload="none"
+                    hidden="hidden"
+                    aria-label="Preview audio"
+                ></audio>
+                <button
+                    type="button"
+                    data-editor-insert=""
+                    class=(class!(primary, "mt-4 w-full"))
+                >
                     "Insert into script"
                 </button>
-                <p data-editor-status="" role="status" class="mt-2 text-xs text-destructive" hidden="hidden"></p>
+                <p
+                    data-editor-status=""
+                    role="status"
+                    class="mt-2 text-xs text-destructive"
+                    hidden="hidden"
+                ></p>
             </div>
         </dialog>
     })

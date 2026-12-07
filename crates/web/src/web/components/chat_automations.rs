@@ -674,7 +674,12 @@ pub async fn chat_automations(cx: &Cx) -> Result<impl View> {
                 >
                     "Media library"
                 </button>
-                <a href=(overlay_url) target="_blank" rel="noopener" class=(outline.clone())>
+                <a
+                    href=(overlay_url)
+                    target="_blank"
+                    rel="noopener"
+                    class=(outline.clone())
+                >
                     "OBS Overlay ↗"
                 </a>
             </div>
