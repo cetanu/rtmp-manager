@@ -374,22 +374,13 @@ async fn chat_page(cx: &Cx) -> Result<impl View> {
     Ok(view! { app_page(active_page: "comms", comms_content()) })
 }
 
-#[page("/media", with(topcoat::metadata::Metadata::new().title("Media · RTMP Manager")))]
-async fn media_page(cx: &Cx) -> Result<impl View> {
-    Ok(view! {
-        app_page(
-            active_page: "media",
-            crate::web::components::automation_media::automation_media()
-        )
-    })
-}
-
 #[component]
 async fn events_content(cx: &Cx) -> Result<impl View> {
     Ok(view! {
         <div class="group/events grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
             <div class="min-w-0">
                 crate::web::components::chat_automations::chat_automations()
+                crate::web::components::automation_media::media_dialog()
             </div>
             <div
                 class="min-w-0 lg:sticky lg:top-4 lg:max-h-[calc(100dvh-2rem)] lg:overflow-y-auto"
@@ -1408,7 +1399,7 @@ mod tests {
     use super::*;
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use topcoat::asset::{Bundler, BundlerConfig};
+    use topcoat_asset::{Bundler, BundlerConfig};
 
     static TEST_PORT_COUNTER: AtomicU64 = AtomicU64::new(45000);
     static ASSET_BUNDLE: OnceLock<AssetBundle> = OnceLock::new();
@@ -1770,7 +1761,7 @@ mod tests {
             .unwrap();
         assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
         let library = client
-            .get(format!("http://{local_addr}/media"))
+            .get(format!("http://{local_addr}/events"))
             .basic_auth("admin", Some("secretpassword123"))
             .send()
             .await
@@ -1780,10 +1771,10 @@ mod tests {
         assert!(!library_html.contains("capacity used"));
         assert!(!library_html.contains("/ 100"));
         let upload_pos = library_html.find("alert-media-upload").unwrap();
-        let overlay_pos = library_html.find("OBS overlay").unwrap();
-        assert!(upload_pos < overlay_pos);
+        let overlay_pos = library_html.find("OBS Overlay").unwrap();
+        assert!(overlay_pos < upload_pos);
         assert!(library_html.contains("role=\"tooltip\""));
-        assert!(library_html.contains("group-hover:block"));
+        assert!(library_html.contains("peer-hover/upload:block"));
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);

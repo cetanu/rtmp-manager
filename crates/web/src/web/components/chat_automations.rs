@@ -1,4 +1,3 @@
-use super::automation_media::handler_media_picker;
 use crate::web::components::event_memory::memory_panel;
 use crate::web::components::event_variables::variables_panel;
 use crate::web::components::ui::{
@@ -6,7 +5,7 @@ use crate::web::components::ui::{
     confirm_delete::confirm_delete,
     toggle_button::toggle_button,
 };
-use rtmp_core::chat::automations::{AutomationDefinition, AutomationTrigger, alerts};
+use rtmp_core::chat::automations::{AutomationDefinition, AutomationTrigger};
 use rtmp_core::server::{preview::StreamState, state::AppHandle};
 use topcoat::{
     Result,
@@ -173,14 +172,12 @@ async fn automation_editor(
     cx: &Cx,
     id: Option<u64>,
     definition: AutomationDefinition,
-    library: &[alerts::Media],
     panel: Signal<String>,
     selection: String,
 ) -> Result<impl View> {
     let saved_enabled = definition.enabled;
     let editing = id.is_some();
     let title_id = element_id(cx);
-    let media_panel_id = format!("{title_id}-media");
     let name = signal(cx, || definition.name.clone());
     let trigger = signal(cx, || definition.trigger.as_str().to_owned());
     let pattern = signal(cx, || definition.pattern.clone());
@@ -306,8 +303,8 @@ async fn automation_editor(
                         <button
                             type="button"
                             data-media-toggle=""
-                            aria-expanded="false"
-                            aria-controls=(&media_panel_id)
+                            aria-haspopup="dialog"
+                            aria-controls="event-media-dialog"
                             class=(outline.clone())
                         >
                             "Insert media"
@@ -499,7 +496,6 @@ async fn automation_editor(
                     $(error.get())
                 </p>
             </div>
-            handler_media_picker(library: library, panel_id: &media_panel_id)
         </section>
     })
 }
@@ -632,6 +628,11 @@ async fn automation_row(
 pub async fn chat_automations(cx: &Cx) -> Result<impl View> {
     let panel = signal(cx, String::new);
     let outline = button_variants(ButtonVariant::Outline, ButtonSize::Md);
+    let app: &AppHandle = context(cx);
+    let overlay_url = format!(
+        "/overlay/alerts?key={}",
+        app.config.get().web_auth.overlay_token
+    );
     Ok(view! {
         <section
             id="chat-automations"
@@ -664,6 +665,18 @@ pub async fn chat_automations(cx: &Cx) -> Result<impl View> {
                         (label)
                     </button>
                 }
+                <button
+                    type="button"
+                    data-media-toggle=""
+                    aria-haspopup="dialog"
+                    aria-controls="event-media-dialog"
+                    class=(outline.clone())
+                >
+                    "Media library"
+                </button>
+                <a href=(overlay_url) target="_blank" rel="noopener" class=(outline.clone())>
+                    "OBS Overlay ↗"
+                </a>
             </div>
             <div id="events-workspace" class="scroll-mt-4 empty:hidden">
                 workspace(selection: $(panel.get()), panel: panel.clone())
@@ -708,15 +721,10 @@ async fn workspace(cx: &Cx, selection: String, panel: Signal<String>) -> Result<
                         consume: false,
                     }
                 };
-                let mut library = alerts::list(app.config.database()).await.map_err(
-                    topcoat::Error::from_anyhow,
-                )?;
-                library.sort_by(|a, b| a.name.cmp(&b.name));
                 emit! {
                     automation_editor(
                         id: id,
                         definition: definition,
-                        library: &library,
                         panel: panel.clone(),
                         selection: selection.clone()
                     )

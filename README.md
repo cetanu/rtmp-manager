@@ -65,7 +65,7 @@ Accept commands, store & retrieve persistent data, and trigger media (image, vid
 
 #### Media
 
-Add an OBS overlay, upload your media, and display it using automation rules.
+Open **Events → Media library** to upload files. Use **OBS Overlay** beside it to open the overlay. In a handler, use **Insert media** to select or upload a file and add it to your script.
 
 ![Media](./screenshots/media.png)
 

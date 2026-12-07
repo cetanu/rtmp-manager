@@ -13,7 +13,6 @@ const NAV_ITEMS: &[(&str, &str, &(dyn HrefTarget + Sync))] = &[
     ("Preview", "preview", &crate::web::preview_page),
     ("Metrics", "metrics", &crate::web::metrics_page_route),
     ("Comms", "comms", &crate::web::comms_page),
-    ("Media", "media", &crate::web::media_page),
     ("Events", "events", &crate::web::events_page),
     ("Logs", "logs", &crate::web::logs_page),
     ("Settings", "settings", &crate::web::settings_page),

@@ -90,6 +90,19 @@
     window.addEventListener("pagehide", () => { events.close(); playback.stop(); }, { once: true });
   }
 
+  const dialog = document.getElementById("event-media-dialog");
+  if (!dialog) return;
+  let opener;
+  let script;
+  let session = 0;
+
+  const loadMediaPreviews = () => {
+    for (const video of dialog.querySelectorAll("[data-media-preview-src]")) {
+      video.src = video.dataset.mediaPreviewSrc;
+      delete video.dataset.mediaPreviewSrc;
+    }
+  };
+
   document.addEventListener("change", (event) => {
     if (event.target.matches("[data-media-form] input[type=file]") && event.target.files.length) {
       event.target.form.requestSubmit();
@@ -118,6 +131,9 @@
     if (library.hasAttribute("aria-busy")) return;
     const status = library.querySelector("[data-media-status]");
     const body = new FormData(form);
+    const file = body.get("media");
+    const uploadSession = session;
+    const activeControl = document.activeElement;
     library.setAttribute("aria-busy", "true");
     status.classList.remove("hidden", "text-destructive");
     status.textContent = form.querySelector("input[type=file]") ? "Uploading media…" : "Updating media…";
@@ -130,6 +146,19 @@
       const replacement = template.content.firstElementChild;
       if (!replacement?.matches("[data-media-library]")) throw new Error("Could not refresh the media library.");
       library.replaceWith(replacement);
+      if (dialog.open) loadMediaPreviews();
+      if (dialog.open && session === uploadSession) {
+        const uploaded = script && file && Array.from(replacement.querySelectorAll("[data-media-choice]"))
+          .find(tile => tile.dataset.name === file.name);
+        if (uploaded) {
+          uploaded.click();
+        } else {
+          const status = replacement.querySelector("[data-media-status]");
+          status.classList.remove("hidden");
+          status.textContent = file ? `Uploaded ${file.name}.` : "Media library updated.";
+          replacement.querySelector("input[type=file]").focus();
+        }
+      }
     } catch (error) {
       status.textContent = error.message;
       status.classList.add("text-destructive");
@@ -137,12 +166,13 @@
       library.removeAttribute("aria-busy");
       library.querySelectorAll("button, input").forEach(control => { control.disabled = false; });
       form.reset();
+      if (library.isConnected && dialog.open && session === uploadSession) {
+        activeControl?.focus();
+      }
     }
   });
 
-  const mediaPickers = new WeakMap();
-
-  const bindPositionEditor = (editor, script, finish) => {
+  const bindPositionEditor = (editor) => {
     const canvas = editor.querySelector("[data-editor-canvas]");
     const media = editor.querySelector("[data-editor-media]");
     const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -217,6 +247,8 @@
         audio.removeAttribute("src");
         audio.load();
       }
+      nameLabel.textContent = "";
+      nameLabel.removeAttribute("title");
       selection.hidden = true;
       grid.hidden = false;
       choice = undefined;
@@ -224,7 +256,8 @@
 
     grid.addEventListener("click", (event) => {
       const tile = event.target.closest("[data-media-choice]");
-      if (!tile) return;
+      if (!tile || !script?.isConnected) return;
+      grid.querySelectorAll("audio, video").forEach(preview => preview.pause());
       choice = tile;
       const { kind, name } = tile.dataset;
       const src = mediaUrl(name);
@@ -251,7 +284,7 @@
     });
 
     insert.addEventListener("click", () => {
-      if (!choice) return;
+      if (!choice || !script?.isConnected) return;
       const { kind, name } = choice.dataset;
       const { x, y, width, height } = position;
       const placement = kind === "sound" ? "" : `, position: #{x: ${x}, y: ${y}, width: ${width}, height: ${height}}`;
@@ -268,53 +301,34 @@
       }
       script.setRangeText(insertion, start, end, "end");
       script.dispatchEvent(new Event("input", { bubbles: true }));
-      finish();
+      dialog.close("inserted");
     });
     return clearSelection;
   };
 
-  const bindMediaPicker = (editor, toggle) => {
-    const panel = editor.querySelector("[data-position-editor]");
-    const script = editor.querySelector("[data-handler-script]");
-    const heading = panel.querySelector("[data-media-heading]");
-    const close = () => {
-      panel.hidden = true;
-      toggle.setAttribute("aria-expanded", "false");
-      clearSelection?.();
-    };
-    const clearSelection = panel.querySelector("[data-media-grid]")
-      ? bindPositionEditor(panel, script, () => {
-          close();
-          script.focus();
-        })
-      : undefined;
-
-    panel.querySelector("[data-media-close]").addEventListener("click", () => {
-      close();
-      toggle.focus();
-    });
-
-    return () => {
-      if (!panel.hidden) {
-        close();
-        return;
-      }
-      panel.hidden = false;
-      toggle.setAttribute("aria-expanded", "true");
-      for (const video of panel.querySelectorAll("[data-thumbnail-src]")) {
-        video.src = video.dataset.thumbnailSrc;
-        video.removeAttribute("data-thumbnail-src");
-      }
-      heading.focus({ preventScroll: true });
-      heading.scrollIntoView({ block: "nearest" });
-    };
-  };
+  const clearSelection = bindPositionEditor(dialog);
+  const heading = dialog.querySelector("#event-media-title");
+  dialog.querySelector("[data-media-close]").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    clearSelection();
+    dialog.querySelectorAll("audio, video").forEach(preview => preview.pause());
+    const focusTarget = dialog.returnValue === "inserted" ? script : opener;
+    focusTarget?.focus();
+    script = undefined;
+    opener = undefined;
+  });
 
   document.addEventListener("click", (event) => {
     const toggle = event.target.closest("[data-media-toggle]");
-    if (!toggle) return;
-    const editor = toggle.closest("[data-handler-editor]");
-    if (!mediaPickers.has(editor)) mediaPickers.set(editor, bindMediaPicker(editor, toggle));
-    mediaPickers.get(editor)();
+    if (!toggle || dialog.open) return;
+    opener = toggle;
+    script = toggle.closest("[data-handler-editor]")?.querySelector("[data-handler-script]");
+    session += 1;
+    dialog.dataset.mode = script ? "insert" : "manage";
+    heading.textContent = script ? "Insert media" : "Media library";
+    dialog.returnValue = "";
+    dialog.showModal();
+    loadMediaPreviews();
+    heading.focus();
   });
 })();

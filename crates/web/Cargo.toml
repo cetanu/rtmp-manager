@@ -15,6 +15,7 @@ reqwest = { version = "0.13.4", features = ["form", "json", "query"] }
 serde_json = "1.0.151"
 time = { version = "0.3.54", features = ["parsing"] }
 topcoat = { version = "0.12.0", features = ["anyhow", "ui", "tailwind", "asset", "multipart", "runtime", "sse", "l10n-datetime", "l10n-number"] }
+topcoat-asset = "0.12.0"
 serde_qs = "1.1.2"
 base64 = "0.22.1"
 bytes = "1"
@@ -28,6 +29,7 @@ topcoat = { version = "0.12.0", default-features = false, features = ["tailwind"
 [dev-dependencies]
 criterion = { version = "0.8", default-features = false }
 rquickjs = "0.15"
+topcoat-asset = { version = "0.12.0", features = ["bundler"] }
 toasty = { version = "0.11", features = ["sqlite", "migration"] }
 
 [[bench]]

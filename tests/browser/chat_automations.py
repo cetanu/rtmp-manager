@@ -1,8 +1,11 @@
 """Exercise generic Rhai automations below chat, including real stream live gating."""
 
 import argparse
+from base64 import b64decode
 import re
 import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import time
 
 from chat_layout import dashboard
@@ -17,6 +20,77 @@ def wait_status(context, base_url, allowed):
             return state
         time.sleep(0.1)
     raise AssertionError(f"Stream status was {state}, expected {allowed}")
+
+
+def check_media_picker(page, panel, editor):
+    overlay = panel.get_by_role("link", name="OBS Overlay")
+    expect(overlay).to_have_attribute("href", "/overlay/alerts?key=browser-test-overlay-token")
+    draft = editor.get_by_label("Rhai script", exact=True)
+    editor.get_by_label("Handler name", exact=True).fill("Media draft")
+    draft.fill("let before = 1;\nlet after = 2;")
+    draft.evaluate("(script) => script.setSelectionRange(16, 16)")
+    editor.get_by_role("button", name="Insert media", exact=True).click()
+    picker = page.get_by_role("dialog", name="Insert media", exact=True)
+    expect(picker.get_by_text("No files yet", exact=True)).to_be_visible()
+    expect(picker.get_by_role("link", name="OBS Overlay")).to_be_hidden()
+    picker.get_by_label("Upload alert media", exact=True).set_input_files({
+        "name": "cheer.gif",
+        "mimeType": "image/gif",
+        "buffer": b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"),
+    })
+    expect(picker.get_by_role("button", name="Insert into script")).to_be_visible()
+    picker.get_by_role("button", name="Insert into script").click()
+    expect(draft).to_be_focused()
+    expect(draft).to_have_value(
+        'let before = 1;\noverlay.show(#{ image: "cheer.gif", '
+        'position: #{x: 0, y: 0, width: 26, height: 30}, duration_ms: 8000 });\n'
+        'let after = 2;'
+    )
+    expect(editor.get_by_label("Handler name", exact=True)).to_have_value("Media draft")
+    panel.get_by_role("button", name="Media library", exact=True).click()
+    library = page.get_by_role("dialog", name="Media library", exact=True)
+    expect(library.get_by_role("region", name="Media", exact=True)).to_contain_text(
+        "cheer.gif"
+    )
+    expect(library.get_by_role("link", name="OBS Overlay")).to_have_count(0)
+    expect(library.get_by_role("button", name="Delete cheer.gif")).to_be_visible()
+    expect(library.get_by_role("button", name="Select cheer.gif")).to_be_hidden()
+    upload = library.get_by_text("Upload", exact=True)
+    upload_input = library.get_by_label("Upload alert media", exact=True)
+    hint = library.get_by_role("tooltip", include_hidden=True)
+    expect(hint).to_be_hidden()
+    upload.hover()
+    expect(hint).to_be_in_viewport(ratio=1)
+    library.get_by_role("heading", name="Media library", exact=True).hover()
+    expect(hint).to_be_hidden()
+    page.keyboard.press("Tab")
+    page.keyboard.press("Tab")
+    expect(upload_input).to_be_focused()
+    expect(hint).to_be_visible()
+
+    with TemporaryDirectory() as directory:
+        clip = Path(directory) / "thumbnail.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=32x32:d=1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        upload_input.set_input_files({
+            "name": clip.name,
+            "mimeType": "video/mp4",
+            "buffer": clip.read_bytes(),
+        })
+
+    video = library.locator('video[aria-label="Preview thumbnail.mp4"]')
+    expect(video).to_have_js_property("videoWidth", 32)
+    page.wait_for_function("""() => {
+        const video = document.querySelector('video[aria-label="Preview thumbnail.mp4"]');
+        return video?.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.paused;
+    }""")
+    library.get_by_role("button", name="Close", exact=True).click()
 
 
 def check_automations(browser, base_url, viewport):
@@ -95,6 +169,7 @@ def check_automations(browser, base_url, viewport):
             expect(reference.get_by_role("heading", name="Scripting reference")).to_be_in_viewport()
             reference.get_by_role("link", name="Back to editor").click()
             expect(editor.get_by_label("Handler name", exact=True)).to_be_in_viewport()
+        check_media_picker(page, panel, editor)
         editor.get_by_role("button", name="Cancel", exact=True).click()
         expect(editor).not_to_be_visible()
         panel.get_by_role("button", name="New handler", exact=True).click()

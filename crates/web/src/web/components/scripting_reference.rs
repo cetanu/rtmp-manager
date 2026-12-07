@@ -227,7 +227,7 @@ pub async fn scripting_reference(cx: &Cx) -> Result<impl View> {
                                 <code>"overlay.show(#{ ... })"</code>
                             </p>
                             <p class="hud-description">
-                                "Queues an alert on /overlay/alerts (up to 8 per run). Supply duration_ms (250–60000) and at least one of text (<= 4 KiB), image, video, or sound matching a file on Media. Optional position: #{ x, y, width, height } in integer % of canvas (x/y offset from center)."
+                                "Queues an alert on /overlay/alerts (up to 8 per run). Supply duration_ms (250–60000) and at least one of text (<= 4 KiB), image, video, or sound matching a file in the media library. Optional position: #{ x, y, width, height } in integer % of canvas (x/y offset from center)."
                             </p>
                             code_block(
                                 code: "overlay.show(#{\n    text: message.author + \" rolled \" + roll.to_string(),\n    image: \"jackpot.gif\",\n    sound: \"jackpot.mp3\",\n    position: #{ x: 0, y: 0, width: 50, height: 60 },\n    duration_ms: 8000\n});"

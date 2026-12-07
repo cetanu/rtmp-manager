@@ -3326,6 +3326,7 @@ dependencies = [
  "toasty",
  "tokio",
  "topcoat",
+ "topcoat-asset",
  "tracing",
 ]
 
