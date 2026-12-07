@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.17](https://github.com/cetanu/rtmp-manager/compare/v0.12.16...v0.12.17) - 2026-12-07
+
+### Added
+
+- *(web)* integrate the media library into Events
+- *(web)* edit event handlers alongside the scripting reference
+- *(web)* add visual media picker to handler editor
+
+### Other
+
+- formatting
+
 ## [0.12.16](https://github.com/cetanu/rtmp-manager/compare/v0.12.15...v0.12.16) - 2026-12-06
 
 ### Fixed
