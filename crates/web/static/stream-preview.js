@@ -49,8 +49,9 @@ customElements.define("rtmp-preview", class extends HTMLElement {
         previewAttached = true;
       } else if (window.Hls && window.Hls.isSupported()) {
         player = new window.Hls({
-          liveSyncDurationCount: 2,
-          liveMaxLatencyDurationCount: 5,
+          lowLatencyMode: false,
+          liveSyncDurationCount: 8,
+          liveMaxLatencyDurationCount: 13,
         });
         player.attachMedia(video);
         player.loadSource(source);

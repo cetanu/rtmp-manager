@@ -650,9 +650,13 @@ impl StreamActor {
 }
 
 fn spawn_preview_process(listen_port: u16, stream_key: &str, preview_dir: &Path) -> Result<Child> {
+    const SEGMENT_SECONDS: &str = "2";
+
     let source_url = format!("rtmp://127.0.0.1:{listen_port}/live/{stream_key}");
     let playlist = preview_dir.join("index.m3u8");
     let segments = preview_dir.join("segment_%06d.ts");
+    // The HLS muxer cuts on keyframes. Schedule them by time because the input frame rate varies.
+    let keyframes = format!("expr:gte(t,n_forced*{SEGMENT_SECONDS})");
     let mut preview_process = tokio::process::Command::new("ffmpeg")
         .args([
             "-loglevel",
@@ -665,10 +669,8 @@ fn spawn_preview_process(listen_port: u16, stream_key: &str, preview_dir: &Path)
             "veryfast",
             "-tune",
             "zerolatency",
-            "-g",
-            "60",
-            "-keyint_min",
-            "60",
+            "-force_key_frames",
+            &keyframes,
             "-sc_threshold",
             "0",
             "-c:a",
@@ -678,9 +680,9 @@ fn spawn_preview_process(listen_port: u16, stream_key: &str, preview_dir: &Path)
             "-f",
             "hls",
             "-hls_time",
-            "2",
+            SEGMENT_SECONDS,
             "-hls_list_size",
-            "6",
+            "16",
             "-hls_flags",
             "delete_segments+append_list+omit_endlist+independent_segments",
             "-hls_segment_filename",
