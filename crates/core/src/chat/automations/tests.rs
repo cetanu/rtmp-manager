@@ -847,7 +847,7 @@ async fn internal_events_run_offline_with_variables_secrets_and_redacted_preview
             AutomationTrigger::Internal,
             "type == 'stream.started'".into(),
             runtime::EXAMPLE_INTERNAL_SCRIPT.into(),
-            r#"{"type":"stream.started","targets":[{"name":"Twitch","public_url":"https://192.0.2.2/watch"}]}"#.into(),
+            String::new(),
             false,
         )
         .await
@@ -859,7 +859,7 @@ async fn internal_events_run_offline_with_variables_secrets_and_redacted_preview
     assert_eq!(draft.outbound_preview[0].body["content"], "Stream is live!");
     assert_eq!(
         draft.outbound_preview[0].body["embeds"][0]["description"],
-        "[Twitch](https://192.0.2.2/watch)"
+        "[Twitch](https://twitch.tv/channel)"
     );
     assert!(draft.outbound_delivery.is_none());
 

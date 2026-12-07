@@ -60,6 +60,8 @@ pub struct InternalEvent {
 }
 
 impl InternalEvent {
+    pub const DEFAULT_TEST_PAYLOAD: &str = r#"{"type":"stream.started","targets":[{"name":"Twitch","public_url":"https://twitch.tv/channel"}]}"#;
+
     pub fn new(
         event_type: impl Into<String>,
         external_id: impl Into<String>,
@@ -74,11 +76,13 @@ impl InternalEvent {
 
     pub fn from_test_payload(body: String) -> Result<Self> {
         let trimmed = body.trim();
-        let value: Value = if trimmed.is_empty() {
-            serde_json::json!({ "type": "stream.started", "targets": [] })
+        let payload = if trimmed.is_empty() {
+            Self::DEFAULT_TEST_PAYLOAD
         } else {
-            serde_json::from_str(trimmed).context("Test internal event must be valid JSON")?
+            trimmed
         };
+        let value: Value =
+            serde_json::from_str(payload).context("Test internal event must be valid JSON")?;
         let obj = value
             .as_object()
             .context("Test internal event must be a JSON object")?;
