@@ -217,7 +217,6 @@ async fn automation_editor(
                         aria-label="Handler name"
                         class="rounded-md border border-border bg-background p-2"
                         maxlength="80"
-                        autofocus=(true)
                         value=(definition.name.clone())
                         :value=$(name.get())
                         @input=$(move |event: Event| name.set(event.target.value))
@@ -582,13 +581,7 @@ async fn automation_row(
                         } else {
                             "false"
                         })
-                        @click=$(move |_event: Event| {
-                            panel.set(selection.clone());
-                            raw!(
-                                "document.getElementById('chat-automations').scrollIntoView({ block: 'start' })",
-                                (),
-                            );
-                        })
+                        @click=$(move |_event: Event| panel.set(selection.clone()))
                     >
                         "Edit"
                     </button>
@@ -685,7 +678,7 @@ pub async fn chat_automations(cx: &Cx) -> Result<impl View> {
                     "OBS Overlay ↗"
                 </a>
             </div>
-            <div id="events-workspace" class="scroll-mt-4 empty:hidden">
+            <div id="events-workspace" class="empty:hidden">
                 workspace(
                     selection: $(panel.get()),
                     panel: panel.clone(),
@@ -710,7 +703,10 @@ async fn workspace(
         match selection.as_str() {
             "" => emit! {},
             "variables" => emit! {
-                variables_panel(panel: panel.clone(), revision: variables_revision.clone())
+                variables_panel(
+                    panel: panel.clone(),
+                    revision: variables_revision.clone()
+                )
             },
             "memory" => emit! { memory_panel(panel: panel.clone()) },
             _ => {

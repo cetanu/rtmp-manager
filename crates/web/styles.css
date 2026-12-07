@@ -93,6 +93,11 @@
 }
 
 @layer base {
+  /* Opening a handler editor inserts content above the list. Keep the viewport at its current offset. */
+  html:has(#chat-automations) {
+    overflow-anchor: none;
+  }
+
   body {
     @apply bg-background text-sm text-foreground antialiased;
     background-image:

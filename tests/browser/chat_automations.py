@@ -102,8 +102,22 @@ def check_automations(browser, base_url, viewport):
     page.on("pageerror", lambda error: errors.append(str(error)))
     stream = None
     try:
-        page.goto(base_url + "/events")
+        page.goto(base_url + "/preview")
+        page.evaluate("window.testNavigationMarker = true")
+        nav = page.get_by_role("navigation", name="Primary navigation")
         panel = page.locator("#chat-automations")
+        library = page.get_by_role("dialog", name="Media library", exact=True)
+        # The library must bind on first navigation to Events and after returning.
+        for _ in range(2):
+            nav.get_by_role("link", name="Events", exact=True).click()
+            panel.get_by_role("button", name="Media library", exact=True).click()
+            expect(library).to_be_visible()
+            assert page.evaluate("window.testNavigationMarker")
+            page.keyboard.press("Escape")
+            expect(library).to_be_hidden()
+            nav.get_by_role("link", name="Preview", exact=True).click()
+            expect(panel).to_have_count(0)
+        nav.get_by_role("link", name="Events", exact=True).click()
         reference = page.locator("#scripting-reference")
         reference_body = page.locator("#scripting-reference-body")
         # Automations sit on Events with the Variables and Memory buttons inside;
@@ -278,8 +292,24 @@ def check_automations(browser, base_url, viewport):
         send()
         expect(automation_log).to_contain_text("test_viewer has 2 points")
         # Execution updates must preserve an open editor and its draft.
-        row.get_by_role("button", name="Edit", exact=True).click()
+        edit = row.get_by_role("button", name="Edit", exact=True)
+        # Put the row below the fold so inserting the editor can trigger scroll anchoring.
+        scroll_spacing = page.add_style_tag(content="""
+            #chat-automations table { margin-top: 200vh; }
+            body { padding-bottom: 100vh; }
+        """)
+        scroll_y = edit.evaluate("""button => {
+            button.scrollIntoView({ block: 'center' });
+            return window.scrollY;
+        }""")
+        edit.click()
         editor = page.get_by_role("region", name="Edit handler", exact=True)
+        expect(editor).to_be_visible()
+        page.evaluate("""() => new Promise(resolve => {
+            requestAnimationFrame(() => requestAnimationFrame(resolve));
+        })""")
+        assert page.evaluate("scrollY") == scroll_y
+        scroll_spacing.evaluate("(style) => style.remove()")
         editor.get_by_label("Handler name", exact=True).fill("Unsaved draft")
         send()
         expect(automation_log).to_contain_text("test_viewer has 3 points")
