@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.19](https://github.com/cetanu/rtmp-manager/compare/v0.12.18...v0.12.19) - 2026-12-07
+
+### Fixed
+
+- *(events)* preserve handler scroll and reconnect media library
+- *(web)* refresh the open Variables panel after changes
+- *(web)* build a startup buffer for the live preview
+- *(web)* use Shaka Player for the HLS preview
+
+### Other
+
+- patch serde_json
+- update default payload for testing webhook
+
 ## [0.12.18](https://github.com/cetanu/rtmp-manager/compare/v0.12.17...v0.12.18) - 2026-12-07
 
 ### Fixed
