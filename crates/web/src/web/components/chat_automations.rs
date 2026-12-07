@@ -5,7 +5,7 @@ use crate::web::components::ui::{
     confirm_delete::confirm_delete,
     toggle_button::toggle_button,
 };
-use rtmp_core::chat::automations::{AutomationDefinition, AutomationTrigger};
+use rtmp_core::chat::automations::{AutomationDefinition, AutomationTrigger, InternalEvent};
 use rtmp_core::server::{preview::StreamState, state::AppHandle};
 use topcoat::{
     Result,
@@ -187,6 +187,7 @@ async fn automation_editor(
     let pending = signal(cx, || false);
     let error = signal(cx, String::new);
     let test_text = signal(cx, String::new);
+    let internal_test_placeholder = InternalEvent::DEFAULT_TEST_PAYLOAD;
     let send_outbound = signal(cx, || false);
     let test_result = signal(cx, String::new);
     let testing = signal(cx, || false);
@@ -330,7 +331,7 @@ async fn automation_editor(
                             :placeholder=$(if trigger.get() == "webhook" {
                                 "Paste a sample webhook payload (JSON or text)"
                             } else if trigger.get() == "internal" {
-                                "{\"type\":\"stream.started\",\"targets\":[{\"name\":\"Twitch\",\"public_url\":\"https://twitch.tv/channel\"}]}"
+                                internal_test_placeholder
                             } else {
                                 "Type a sample chat message"
                             })
@@ -627,6 +628,7 @@ async fn automation_row(
 #[component]
 pub async fn chat_automations(cx: &Cx) -> Result<impl View> {
     let panel = signal(cx, String::new);
+    let variables_revision = signal(cx, || false);
     let outline = button_variants(ButtonVariant::Outline, ButtonSize::Md);
     let app: &AppHandle = context(cx);
     let overlay_url = format!(
@@ -684,7 +686,12 @@ pub async fn chat_automations(cx: &Cx) -> Result<impl View> {
                 </a>
             </div>
             <div id="events-workspace" class="scroll-mt-4 empty:hidden">
-                workspace(selection: $(panel.get()), panel: panel.clone())
+                workspace(
+                    selection: $(panel.get()),
+                    panel: panel.clone(),
+                    variables_revision: variables_revision.clone(),
+                    revision: $(variables_revision.get())
+                )
             </div>
             automation_list(panel: panel.clone())
         </section>
@@ -692,11 +699,19 @@ pub async fn chat_automations(cx: &Cx) -> Result<impl View> {
 }
 
 #[shard]
-async fn workspace(cx: &Cx, selection: String, panel: Signal<String>) -> Result<impl View> {
+async fn workspace(
+    cx: &Cx,
+    selection: String,
+    panel: Signal<String>,
+    variables_revision: Signal<bool>,
+    #[allow(unused_variables)] revision: bool,
+) -> Result<impl View> {
     Ok(live! {
         match selection.as_str() {
             "" => emit! {},
-            "variables" => emit! { variables_panel(panel: panel.clone()) },
+            "variables" => emit! {
+                variables_panel(panel: panel.clone(), revision: variables_revision.clone())
+            },
             "memory" => emit! { memory_panel(panel: panel.clone()) },
             _ => {
                 let app: &AppHandle = context(cx);

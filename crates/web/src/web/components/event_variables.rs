@@ -7,8 +7,8 @@ use rtmp_core::server::state::AppHandle;
 use topcoat::{
     Result,
     context::{Cx, context},
-    runtime::{Event, Signal, connected, procedure, record, shard, signal},
-    view::{View, attributes, component, emit, live, view},
+    runtime::{Event, Signal, procedure, record, signal},
+    view::{View, attributes, component, view},
 };
 
 #[record]
@@ -44,7 +44,27 @@ async fn delete_event_variable(cx: &Cx, name: String) -> Result<String> {
 }
 
 #[component]
-pub async fn variables_panel(cx: &Cx, panel: Signal<String>) -> Result<impl View> {
+pub async fn variables_panel(
+    cx: &Cx,
+    panel: Signal<String>,
+    revision: Signal<bool>,
+) -> Result<impl View> {
+    let app: &AppHandle = context(cx);
+    let rows: Vec<(String, String, bool)> = app
+        .config
+        .get()
+        .event_variables
+        .iter()
+        .map(|(name, var)| {
+            // Never send secret values to the browser DOM.
+            let visible_value = if var.secret {
+                String::new()
+            } else {
+                var.value.clone()
+            };
+            (name.clone(), visible_value, var.secret)
+        })
+        .collect();
     let outline = button_variants(ButtonVariant::Outline, ButtonSize::Md);
     Ok(view! {
         <section class="hud-panel min-w-0 gap-4 p-4" aria-label="Variables">
@@ -65,44 +85,8 @@ pub async fn variables_panel(cx: &Cx, panel: Signal<String>) -> Result<impl View
                 <code class="font-mono text-foreground">"secret.name"</code>
                 ". Secret values are write-only and redacted from config exports."
             </p>
-            variables_content()
+            variables_list(rows: rows, revision: revision)
         </section>
-    })
-}
-
-#[shard]
-async fn variables_content(cx: &Cx) -> Result<impl View> {
-    Ok(live! {
-        let app: &AppHandle = context(cx);
-        let mut config_rx = app.config.subscribe();
-        loop {
-            let current = config_rx.borrow_and_update().clone();
-            let rows: Vec<(String, String, bool)> = current
-                .event_variables
-                .iter()
-                .map(
-                    |(name, var)| {
-                        // Never send secret values to the browser DOM.
-                        let visible_value = if var.secret {
-                            String::new()
-                        } else {
-                            var.value.clone()
-                        };
-                        (name.clone(), visible_value, var.secret)
-                    },
-                )
-                .collect();
-            let token = emit! { variables_list(rows: rows) }?;
-            if !connected(cx) {
-                break Ok(token);
-            }
-            if config_rx
-                .wait_for(|next| next.event_variables != current.event_variables)
-                .await
-                .is_err() {
-                break Ok(token);
-            }
-        }
     })
 }
 
@@ -112,6 +96,7 @@ async fn variable_row(
     original_name: String,
     initial_value: String,
     was_secret: bool,
+    revision: Signal<bool>,
 ) -> Result<impl View> {
     let key = signal(cx, || original_name.clone());
     let value = signal(cx, || initial_value.clone());
@@ -200,6 +185,7 @@ async fn variable_row(
                                 if secret.get() {
                                     value.set("".to_owned());
                                 }
+                                revision.set(!revision.get());
                             }
                             pending.set(false);
                         })
@@ -213,6 +199,8 @@ async fn variable_row(
                             if !message.is_empty() {
                                 error.set(message);
                                 pending.set(false);
+                            } else {
+                                revision.set(!revision.get());
                             }
                         })
                     >
@@ -234,7 +222,11 @@ async fn variable_row(
 }
 
 #[component]
-async fn variables_list(cx: &Cx, rows: Vec<(String, String, bool)>) -> Result<impl View> {
+async fn variables_list(
+    cx: &Cx,
+    rows: Vec<(String, String, bool)>,
+    revision: Signal<bool>,
+) -> Result<impl View> {
     let new_key = signal(cx, String::new);
     let new_value = signal(cx, String::new);
     let new_secret = signal(cx, || false);
@@ -253,7 +245,8 @@ async fn variables_list(cx: &Cx, rows: Vec<(String, String, bool)>) -> Result<im
                         variable_row(
                             original_name: name,
                             initial_value: visible_value,
-                            was_secret: was_secret
+                            was_secret: was_secret,
+                            revision: revision.clone()
                         )
                     }
                 </div>
@@ -320,6 +313,7 @@ async fn variables_list(cx: &Cx, rows: Vec<(String, String, bool)>) -> Result<im
                                 new_key.set("".to_owned());
                                 new_value.set("".to_owned());
                                 new_secret.set(false);
+                                revision.set(!revision.get());
                             }
                             pending.set(false);
                         })
