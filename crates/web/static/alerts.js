@@ -140,162 +140,186 @@
     }
   });
 
-  document.addEventListener("click", async (event) => {
-    const editPosition = event.target.closest("[data-edit-position]");
-    if (editPosition) {
-      const library = editPosition.closest("[data-media-library]");
-      const item = editPosition.closest("[data-media-item]");
-      const editor = library.querySelector("[data-position-editor]");
-      const media = editor.querySelector("[data-editor-media]");
-      const image = editor.querySelector("[data-editor-image]");
-      const video = editor.querySelector("[data-editor-video]");
-      editor.dataset.mediaName = item.dataset.mediaName;
-      editor.dataset.mediaType = item.dataset.mediaType;
-      editor.querySelector("[data-editor-title]").textContent = `Position ${item.dataset.mediaName}`;
-      const src = item.dataset.mediaUrl;
-      image.classList.toggle("hidden", item.dataset.mediaType !== "image");
-      video.classList.toggle("hidden", item.dataset.mediaType !== "video");
-      video.pause();
-      if (item.dataset.mediaType === "image") image.src = src;
-      else if (item.dataset.mediaType === "video") { video.src = src; video.load(); }
-      editor.classList.remove("hidden");
-      editor.classList.add("flex");
-      media.style.left = "37.5%";
-      media.style.top = "35%";
-      media.style.width = "25%";
-      media.style.height = "30%";
-      editor.querySelector("[data-editor-status]").textContent = "";
-      editor.updatePosition?.(37.5, 35, 25, 30);
-      editor.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      return;
-    }
+  const mediaPickers = new WeakMap();
 
-    const closeEditor = event.target.closest("[data-editor-close]");
-    if (closeEditor) {
-      const editor = closeEditor.closest("[data-position-editor]");
-      editor.classList.add("hidden");
-      editor.classList.remove("flex");
-      editor.querySelector("[data-editor-video]").pause();
-      return;
-    }
-
-    const copyPosition = event.target.closest("[data-editor-copy]");
-    if (copyPosition) {
-      const editor = copyPosition.closest("[data-position-editor]");
-      try {
-        await navigator.clipboard.writeText(editor.querySelector("[data-editor-snippet]").textContent);
-        editor.querySelector("[data-editor-status]").textContent = "Script copied.";
-        copyPosition.textContent = "Copied";
-        setTimeout(() => { if (copyPosition.isConnected) copyPosition.textContent = "Copy script"; }, 1500);
-      } catch {
-        editor.querySelector("[data-editor-status]").textContent = "Clipboard unavailable. Select and copy the script above.";
-      }
-      return;
-    }
-
-    const copy = event.target.closest("[data-copy-overlay], [data-copy-script]");
-    if (copy) {
-      const label = copy.dataset.originalLabel ?? copy.textContent;
-      copy.dataset.originalLabel = label;
-      try {
-        const text = copy.dataset.copyScript ?? new URL(copy.dataset.copyOverlay, location.origin).href;
-        await navigator.clipboard.writeText(text);
-        const copyIcon = copy.querySelector("[data-copy-icon]");
-        const checkIcon = copy.querySelector("[data-check-icon]");
-        if (copyIcon && checkIcon) {
-          copyIcon.classList.add("hidden");
-          checkIcon.classList.remove("hidden");
-          copy.classList.add("border-emerald-500/50", "text-emerald-400");
-          copy.setAttribute("aria-label", `Copied script for ${copy.dataset.mediaName ?? "media"}`);
-          setTimeout(() => {
-            if (!copy.isConnected) return;
-            copyIcon.classList.remove("hidden");
-            checkIcon.classList.add("hidden");
-            copy.classList.remove("border-emerald-500/50", "text-emerald-400");
-            copy.setAttribute("aria-label", copy.dataset.originalAriaLabel);
-          }, 1500);
-        } else {
-          copy.textContent = "Copied";
-          setTimeout(() => { if (copy.isConnected) copy.textContent = label; }, 1500);
-        }
-      } catch {
-        const status = copy.closest("[data-media-library]").querySelector("[data-media-status]");
-        status.classList.remove("hidden");
-        status.textContent = "Clipboard unavailable in this browser. Open the OBS overlay to copy its URL, or use the script example below.";
-      }
-      return;
-    }
-  });
-
-  const mediaLibrary = (library) => {
-    if (!library || library.dataset.positionEditorBound) return;
-    library.dataset.positionEditorBound = "true";
-    const editor = library.querySelector("[data-position-editor]");
+  const bindPositionEditor = (editor, script, finish) => {
     const canvas = editor.querySelector("[data-editor-canvas]");
     const media = editor.querySelector("[data-editor-media]");
     const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+    let position;
     const render = (left, top, width, height) => {
       width = clamp(Math.round(width), 1, 100);
       height = clamp(Math.round(height), 1, 100);
-      left = clamp(Math.round(left), 0, 100 - width);
-      top = clamp(Math.round(top), 0, 100 - height);
-      media.style.left = `${left}%`;
-      media.style.top = `${top}%`;
+      const maxX = Math.floor((100 - width) / 2);
+      const maxY = Math.floor((100 - height) / 2);
+      const x = clamp(Math.round(left + width / 2 - 50), -maxX, maxX);
+      const y = clamp(Math.round(top + height / 2 - 50), -maxY, maxY);
+      position = { x, y, width, height };
+      media.style.left = `${50 + x - width / 2}%`;
+      media.style.top = `${50 + y - height / 2}%`;
       media.style.width = `${width}%`;
       media.style.height = `${height}%`;
-      // Derive center offsets from the rectangle's top-left. These are the
-      // exact integer values accepted by AlertPosition validation.
-      const x = Math.round(left + width / 2 - 50);
-      const y = Math.round(top + height / 2 - 50);
-      // Center offsets are half-step values for odd sizes; moving the rectangle
-      // inward by one percent ensures the rounded integer script still fits.
-      const safeX = 2 * Math.abs(x) + width > 100 ? x - Math.sign(x) : x;
-      const safeY = 2 * Math.abs(y) + height > 100 ? y - Math.sign(y) : y;
-      const position = `x: ${safeX}, y: ${safeY}, width: ${width}, height: ${height}`;
-      editor.querySelector("[data-editor-values]").textContent = position;
-      const kind = editor.dataset.mediaType;
-      const name = editor.dataset.mediaName.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
-      editor.querySelector("[data-editor-snippet]").textContent =
-        `overlay.show(#{ ${kind}: "${name}", position: #{${position}}, duration_ms: 8000 });`;
     };
-    const readRect = () => {
-      const rect = media.getBoundingClientRect();
-      const bounds = canvas.getBoundingClientRect();
-      return {
-        left: (rect.left - bounds.left) / bounds.width * 100,
-        top: (rect.top - bounds.top) / bounds.height * 100,
-        width: rect.width / bounds.width * 100,
-        height: rect.height / bounds.height * 100,
-      };
-    };
-    editor.updatePosition = render;
-    let pointer = null;
+
+    let pointer;
     media.addEventListener("pointerdown", (event) => {
-      if (event.target.closest("[data-editor-handle]")) return;
-      pointer = { id: event.pointerId, x: event.clientX, y: event.clientY, rect: readRect(), resize: false };
+      if (event.button !== 0 || pointer) return;
+      const { x, y, width, height } = position;
+      pointer = {
+        id: event.pointerId,
+        x: event.clientX,
+        y: event.clientY,
+        left: 50 + x - width / 2,
+        top: 50 + y - height / 2,
+        width,
+        height,
+        resize: Boolean(event.target.closest("[data-editor-handle]")),
+      };
       media.setPointerCapture(event.pointerId);
       event.preventDefault();
-    });
-    media.querySelector("[data-editor-handle]").addEventListener("pointerdown", (event) => {
-      pointer = { id: event.pointerId, x: event.clientX, y: event.clientY, rect: readRect(), resize: true };
-      media.setPointerCapture(event.pointerId);
-      event.preventDefault();
-      event.stopPropagation();
     });
     media.addEventListener("pointermove", (event) => {
-      if (!pointer || pointer.id !== event.pointerId) return;
+      if (pointer?.id !== event.pointerId) return;
       const bounds = canvas.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return;
       const dx = (event.clientX - pointer.x) / bounds.width * 100;
       const dy = (event.clientY - pointer.y) / bounds.height * 100;
-      if (pointer.resize) render(pointer.rect.left, pointer.rect.top, pointer.rect.width + dx, pointer.rect.height + dy);
-      else render(pointer.rect.left + dx, pointer.rect.top + dy, pointer.rect.width, pointer.rect.height);
+      const { left, top, width, height } = pointer;
+      if (pointer.resize) {
+        render(left, top, Math.min(width + dx, 100 - left), Math.min(height + dy, 100 - top));
+      } else {
+        render(left + dx, top + dy, width, height);
+      }
     });
-    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
-      media.addEventListener(type, () => { pointer = null; });
-    }
+    media.addEventListener("lostpointercapture", (event) => {
+      if (pointer?.id === event.pointerId) pointer = undefined;
+    });
+
+    const image = editor.querySelector("[data-editor-image]");
+    const video = editor.querySelector("[data-editor-video]");
+    const audio = editor.querySelector("[data-editor-audio]");
+    const insert = editor.querySelector("[data-editor-insert]");
+    const status = editor.querySelector("[data-editor-status]");
+    const preview = editor.querySelector("[data-editor-preview]");
+    const grid = editor.querySelector("[data-media-grid]");
+    const selection = editor.querySelector("[data-editor-selection]");
+    const nameLabel = editor.querySelector("[data-editor-name]");
+    const back = editor.querySelector("[data-media-back]");
+    let choice;
+
+    const clearSelection = () => {
+      image.removeAttribute("src");
+      if (video.hasAttribute("src")) {
+        video.removeAttribute("src");
+        video.load();
+      }
+      if (audio.hasAttribute("src")) {
+        audio.removeAttribute("src");
+        audio.load();
+      }
+      selection.hidden = true;
+      grid.hidden = false;
+      choice = undefined;
+    };
+
+    grid.addEventListener("click", (event) => {
+      const tile = event.target.closest("[data-media-choice]");
+      if (!tile) return;
+      choice = tile;
+      const { kind, name } = tile.dataset;
+      const src = mediaUrl(name);
+      nameLabel.textContent = name;
+      nameLabel.title = name;
+      status.hidden = true;
+      preview.hidden = kind === "sound";
+      audio.hidden = kind !== "sound";
+      image.classList.toggle("hidden", kind !== "image");
+      video.classList.toggle("hidden", kind !== "video");
+      if (kind === "image") image.src = src;
+      if (kind === "video") video.src = src;
+      if (kind === "sound") audio.src = src;
+      render(37, 35, 26, 30);
+      grid.hidden = true;
+      selection.hidden = false;
+      back.focus();
+    });
+
+    back.addEventListener("click", () => {
+      const tile = choice;
+      clearSelection();
+      tile?.focus();
+    });
+
+    insert.addEventListener("click", () => {
+      if (!choice) return;
+      const { kind, name } = choice.dataset;
+      const { x, y, width, height } = position;
+      const placement = kind === "sound" ? "" : `, position: #{x: ${x}, y: ${y}, width: ${width}, height: ${height}}`;
+      const call = `overlay.show(#{ ${kind}: ${JSON.stringify(name)}${placement}, duration_ms: 8000 });`;
+      const start = script.selectionStart;
+      const end = script.selectionEnd;
+      const prefix = start > 0 && script.value[start - 1] !== "\n" ? "\n" : "";
+      const suffix = end < script.value.length && script.value[end] !== "\n" ? "\n" : "";
+      const insertion = prefix + call + suffix;
+      status.hidden = false;
+      if (script.value.length - (end - start) + insertion.length > script.maxLength) {
+        status.textContent = "The script is too long to insert this media.";
+        return;
+      }
+      script.setRangeText(insertion, start, end, "end");
+      script.dispatchEvent(new Event("input", { bubbles: true }));
+      finish();
+    });
+    return clearSelection;
   };
-  const bindEditors = () => document.querySelectorAll("[data-media-library]").forEach(mediaLibrary);
-  bindEditors();
-  const observer = new MutationObserver(bindEditors);
-  observer.observe(document.body, { childList: true, subtree: true });
+
+  const bindMediaPicker = (dialog, toggle) => {
+    const panel = dialog.querySelector("[data-position-editor]");
+    const script = dialog.querySelector("[data-handler-script]");
+    const heading = panel.querySelector("[data-media-heading]");
+    const close = () => {
+      panel.hidden = true;
+      dialog.removeAttribute("data-media-open");
+      toggle.setAttribute("aria-expanded", "false");
+      clearSelection?.();
+    };
+    const clearSelection = panel.querySelector("[data-media-grid]")
+      ? bindPositionEditor(panel, script, () => {
+          close();
+          script.focus();
+        })
+      : undefined;
+
+    panel.querySelector("[data-media-close]").addEventListener("click", () => {
+      close();
+      toggle.focus();
+    });
+    dialog.addEventListener("close", () => {
+      if (!dialog.open) close();
+    });
+
+    return () => {
+      if (!panel.hidden) {
+        close();
+        return;
+      }
+      panel.hidden = false;
+      dialog.setAttribute("data-media-open", "");
+      toggle.setAttribute("aria-expanded", "true");
+      for (const video of panel.querySelectorAll("[data-thumbnail-src]")) {
+        video.src = video.dataset.thumbnailSrc;
+        video.removeAttribute("data-thumbnail-src");
+      }
+      heading.focus({ preventScroll: true });
+      heading.scrollIntoView({ block: "nearest" });
+    };
+  };
+
+  document.addEventListener("click", (event) => {
+    const toggle = event.target.closest("[data-media-toggle]");
+    if (!toggle) return;
+    const dialog = toggle.closest("[data-handler-editor]");
+    if (!mediaPickers.has(dialog)) mediaPickers.set(dialog, bindMediaPicker(dialog, toggle));
+    mediaPickers.get(dialog)();
+  });
 })();

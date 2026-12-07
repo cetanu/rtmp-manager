@@ -7,7 +7,7 @@ use rtmp_core::{chat::automations::alerts, server::state::AppHandle};
 use topcoat::{
     Result,
     context::{Cx, context},
-    view::{View, attributes, component, view},
+    view::{View, attributes, class, component, view},
 };
 
 #[component]
@@ -21,7 +21,6 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
         app.config.get().web_auth.overlay_token
     );
     let outline = button_variants(ButtonVariant::Outline, ButtonSize::Md);
-    let primary = button_variants(ButtonVariant::Primary, ButtonSize::Md);
     Ok(view! {
         <section
             id="automation-media"
@@ -71,84 +70,6 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                     </div>
                 )
                 card_content(
-                    <section
-                        data-position-editor=""
-                        class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 p-4"
-                        role="dialog"
-                        aria-modal="true"
-                        aria-label="Alert media position editor"
-                    >
-                        <div
-                            class="w-full max-w-5xl rounded-lg border border-border bg-background p-4 text-foreground shadow-xl sm:p-6"
-                        >
-                            <div
-                                class="mb-3 flex flex-wrap items-center justify-between gap-2"
-                            >
-                                <p
-                                    data-editor-title=""
-                                    class="min-w-0 truncate text-sm font-medium"
-                                ></p>
-                                <button
-                                    type="button"
-                                    data-editor-close=""
-                                    class=(outline.clone())
-                                >
-                                    "Close editor"
-                                </button>
-                            </div>
-                            <div class="grid gap-4 lg:grid-cols-[minmax(0,1fr)_16rem]">
-                                <div
-                                    class="relative mx-auto w-full max-w-3xl overflow-hidden rounded-sm border border-white/20 bg-black"
-                                    data-editor-canvas=""
-                                    style="aspect-ratio:16/9;touch-action:none;background-image:linear-gradient(rgba(255,255,255,.08) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.08) 1px,transparent 1px),linear-gradient(rgba(255,255,255,.18) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.18) 1px,transparent 1px);background-size:10% 10%,10% 10%,50% 50%,50% 50%"
-                                >
-                                    <div
-                                        data-editor-media=""
-                                        class="absolute flex cursor-move items-center justify-center overflow-hidden border-2 border-signal bg-signal/10"
-                                        style="left:37.5%;top:35%;width:25%;height:30%;touch-action:none"
-                                    >
-                                        <img
-                                            data-editor-image=""
-                                            class="h-full w-full object-contain pointer-events-none"
-                                            alt=""
-                                        />
-                                        <video
-                                            data-editor-video=""
-                                            class="hidden h-full w-full object-contain pointer-events-none"
-                                            muted="muted"
-                                            playsinline="playsinline"
-                                            preload="metadata"
-                                        ></video>
-                                        <span
-                                            data-editor-handle=""
-                                            class="absolute bottom-0 right-0 h-4 w-4 cursor-nwse-resize border-l-2 border-t-2 border-white bg-signal"
-                                        ></span>
-                                    </div>
-                                </div>
-                                <div class="flex flex-col gap-3">
-                                    <p
-                                        data-editor-values=""
-                                        class="font-mono text-xs text-muted-foreground"
-                                    ></p>
-                                    <pre
-                                        data-editor-snippet=""
-                                        class="overflow-x-auto whitespace-pre-wrap rounded-sm border border-border bg-black/30 p-2 text-xs"
-                                    ></pre>
-                                    <button type="button" data-editor-copy="" class=(primary)>
-                                        "Copy script"
-                                    </button>
-                                    <p
-                                        data-editor-status=""
-                                        role="status"
-                                        class="min-h-4 text-xs text-muted-foreground"
-                                    ></p>
-                                    <p class="hud-description">
-                                        "Drag the item to move it. Drag its lower-right handle to resize. Edges snap to the canvas."
-                                    </p>
-                                </div>
-                            </div>
-                        </div>
-                    </section>
                     <p
                         data-media-status=""
                         role="status"
@@ -168,32 +89,9 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                             for media in library {
                                 let image = media.content_type.starts_with("image/");
                                 let video = media.content_type.starts_with("video/");
-                                let visual = image || video;
                                 let url = format!("/api/alerts/media?name={}", media.name);
-                                let snippet = format!(
-                                    "overlay.show(#{{ {}: \"{}\", position: #{{x: 0, y: 0, width: 50, height: 50}}, duration_ms: 8000 }});",
-                                    if image {
-                                        "image"
-                                    } else if video {
-                                        "video"
-                                    } else {
-                                        "sound"
-                                    },
-                                    media.name,
-                                );
                                 <article
                                     class="flex min-w-0 flex-col overflow-hidden rounded-sm border border-border bg-background/40"
-                                    data-media-item=""
-                                    data-media-name=(media.name.clone())
-                                    data-media-url=(url.clone())
-                                    data-media-type=(if image {
-                                        "image"
-                                    } else if video {
-                                        "video"
-                                    } else {
-                                        "sound"
-                                    })
-                                    data-media-visual=(if visual { "true" } else { "false" })
                                 >
                                     <div
                                         class="flex h-36 items-center justify-center overflow-hidden bg-white/[0.03] p-3"
@@ -248,30 +146,6 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                             </p>
                                         </div>
                                         <div class="flex items-center gap-1.5">
-                                            if visual {
-                                                <button
-                                                    type="button"
-                                                    data-edit-position=""
-                                                    class="inline-flex size-8 items-center justify-center rounded-sm border border-border text-muted-foreground transition-colors hover:border-signal/50 hover:text-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                                    aria-label=(format!("Position {}", media.name))
-                                                    title="Position"
-                                                >
-                                                    <svg
-                                                        aria-hidden="true"
-                                                        width="16"
-                                                        height="16"
-                                                        viewBox="0 0 24 24"
-                                                        fill="none"
-                                                        stroke="currentColor"
-                                                        stroke-width="2"
-                                                        stroke-linecap="round"
-                                                        stroke-linejoin="round"
-                                                    >
-                                                        <path d="M5 9V5h4M15 5h4v4M19 15v4h-4M9 19H5v-4" />
-                                                        <path d="M9 9h6v6H9z" />
-                                                    </svg>
-                                                </button>
-                                            }
                                             <form
                                                 method="post"
                                                 action=(format!(
@@ -320,52 +194,6 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                                                     </svg>
                                                 </button>
                                             </form>
-                                            <button
-                                                type="button"
-                                                data-copy-script=(snippet)
-                                                class="inline-flex size-8 items-center justify-center rounded-sm border border-border text-muted-foreground transition-colors hover:border-signal/50 hover:text-signal focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                                                aria-label=(format!("Copy script for {}", media.name))
-                                                data-original-aria-label=(format!(
-                                                    "Copy script for {}",
-                                                    media.name,
-                                                ))
-                                                data-media-name=(media.name.clone())
-                                                title="Copy script"
-                                            >
-                                                <svg
-                                                    data-copy-icon=""
-                                                    aria-hidden="true"
-                                                    width="16"
-                                                    height="16"
-                                                    viewBox="0 0 24 24"
-                                                    fill="none"
-                                                    stroke="currentColor"
-                                                    stroke-width="2"
-                                                    stroke-linecap="round"
-                                                    stroke-linejoin="round"
-                                                    class="transition-all duration-200"
-                                                >
-                                                    <rect x="8" y="8" width="13" height="13" rx="2" />
-                                                    <path
-                                                        d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"
-                                                    />
-                                                </svg>
-                                                <svg
-                                                    data-check-icon=""
-                                                    aria-hidden="true"
-                                                    width="16"
-                                                    height="16"
-                                                    viewBox="0 0 24 24"
-                                                    fill="none"
-                                                    stroke="currentColor"
-                                                    stroke-width="2.5"
-                                                    stroke-linecap="round"
-                                                    stroke-linejoin="round"
-                                                    class="hidden text-emerald-400 transition-all duration-200"
-                                                >
-                                                    <path d="m5 12 4 4L19 6" />
-                                                </svg>
-                                            </button>
                                             <form
                                                 method="post"
                                                 action=(format!(
@@ -394,5 +222,123 @@ pub async fn automation_media(cx: &Cx) -> Result<impl View> {
                 )
             )
         </section>
+    })
+}
+
+#[component]
+pub(super) async fn handler_media_picker(
+    cx: &Cx,
+    library: &[alerts::Media],
+    panel_id: &str,
+) -> Result<impl View> {
+    let outline = button_variants(ButtonVariant::Outline, ButtonSize::Md);
+    let primary = button_variants(ButtonVariant::Primary, ButtonSize::Md);
+    Ok(view! {
+        <aside
+            id=(panel_id)
+            data-position-editor=""
+            aria-label="Media picker"
+            hidden="hidden"
+            class="order-first min-w-0 rounded-lg border border-border bg-panel p-3 sm:p-4 lg:sticky lg:top-0 lg:order-last"
+        >
+            <div class="mb-3 flex items-center justify-between gap-2">
+                <h3 data-media-heading="" tabindex="-1" class="text-sm font-semibold">"Media"</h3>
+                <button type="button" data-media-close="" class=(outline.clone())>"Close picker"</button>
+            </div>
+            if library.is_empty() {
+                <p class="rounded-sm border border-dashed border-border p-4 text-sm text-muted-foreground">
+                    "No media yet. "
+                    <a href="/media" target="_blank" rel="noopener" class="text-foreground underline">"Upload a file"</a>
+                    " and reload Events."
+                </p>
+            } else {
+                <div data-media-grid="">
+                    <div class="grid max-h-[60dvh] grid-cols-2 gap-2 overflow-y-auto p-1 sm:grid-cols-3">
+                        #[key(media.name)]
+                        for media in library {
+                            let image = media.content_type.starts_with("image/");
+                            let video = media.content_type.starts_with("video/");
+                            let kind = if image { "image" } else if video { "video" } else { "sound" };
+                            let url = format!("/api/alerts/media?name={}", media.name);
+                            <button
+                                type="button"
+                                data-media-choice=""
+                                data-name=(&media.name)
+                                data-kind=(kind)
+                                title=(&media.name)
+                                class="flex min-w-0 flex-col overflow-hidden rounded-md border border-border bg-background text-left hover:border-signal focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal"
+                            >
+                                <span class="flex aspect-video w-full items-center justify-center overflow-hidden bg-black/30">
+                                    if image {
+                                        <img src=(url) alt="" loading="lazy" class="h-full w-full object-contain" />
+                                    } else if video {
+                                        <video
+                                            data-thumbnail-src=(format!("{url}#t=0.1"))
+                                            class="h-full w-full object-contain"
+                                            muted="muted"
+                                            playsinline="playsinline"
+                                            preload="metadata"
+                                            aria-hidden="true"
+                                        ></video>
+                                    } else {
+                                        <span class="text-2xl text-muted-foreground" aria-hidden="true">"♪"</span>
+                                    }
+                                </span>
+                                <span class="flex w-full min-w-0 flex-col gap-1 p-2">
+                                    <span class="truncate text-xs font-medium">(&media.name)</span>
+                                    <span class="text-xs text-muted-foreground">
+                                        (if image { "Image" } else if video { "Video" } else { "Audio" })
+                                    </span>
+                                </span>
+                            </button>
+                        }
+                    </div>
+                </div>
+                <div data-editor-selection="" hidden="hidden">
+                    <div class="mb-3 flex items-center gap-2">
+                        <button type="button" data-media-back="" class=(outline)>"Back to media"</button>
+                        <p data-editor-name="" class="min-w-0 truncate text-sm font-medium"></p>
+                    </div>
+                    <div data-editor-preview="" hidden="hidden">
+                        <div
+                            class="relative mx-auto w-full max-w-3xl overflow-hidden rounded-sm ring-1 ring-white/20 bg-black"
+                            data-editor-canvas=""
+                            style="aspect-ratio:16/9;touch-action:none;background-image:linear-gradient(rgba(255,255,255,.08) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.08) 1px,transparent 1px),linear-gradient(rgba(255,255,255,.18) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.18) 1px,transparent 1px);background-size:10% 10%,10% 10%,50% 50%,50% 50%"
+                        >
+                            <div
+                                data-editor-media=""
+                                class="absolute flex cursor-move items-center justify-center overflow-hidden border-2 border-signal bg-signal/10"
+                                style="left:37%;top:35%;width:26%;height:30%;touch-action:none"
+                            >
+                                <img
+                                    data-editor-image=""
+                                    class="h-full w-full object-contain pointer-events-none"
+                                    alt=""
+                                />
+                                <video
+                                    data-editor-video=""
+                                    class="hidden h-full w-full object-contain pointer-events-none"
+                                    muted="muted"
+                                    playsinline="playsinline"
+                                    preload="metadata"
+                                ></video>
+                                <span
+                                    data-editor-handle=""
+                                    class="absolute bottom-0 right-0 h-4 w-4 cursor-nwse-resize border-l-2 border-t-2 border-white bg-signal"
+                                ></span>
+                            </div>
+                        </div>
+                        <p class="hud-description mt-2">
+                            "Drag to move. Drag the lower-right handle to resize."
+                        </p>
+                    </div>
+                    <audio data-editor-audio="" class="w-full" controls="controls" preload="none" hidden="hidden" aria-label="Preview audio"></audio>
+                    <button type="button" data-editor-insert="" class=(class!(primary, "mt-4 w-full"))>
+                        "Insert into script"
+                    </button>
+                    <p data-editor-status="" role="status" class="mt-2 text-xs text-destructive" hidden="hidden"></p>
+                </div>
+            }
+        </aside>
     })
 }

@@ -1,3 +1,4 @@
+use super::automation_media::handler_media_picker;
 use crate::web::components::event_memory::memory_button;
 use crate::web::components::event_variables::variables_button;
 use crate::web::components::ui::{
@@ -5,13 +6,13 @@ use crate::web::components::ui::{
     confirm_delete::confirm_delete,
     toggle_button::toggle_button,
 };
-use rtmp_core::chat::automations::{AutomationDefinition, AutomationTrigger};
+use rtmp_core::chat::automations::{AutomationDefinition, AutomationTrigger, alerts};
 use rtmp_core::server::{preview::StreamState, state::AppHandle};
 use topcoat::{
     Result,
     context::{Cx, context},
     runtime::{Event, connected, procedure, record, shard, signal},
-    view::{View, attributes, component, element_id, emit, live, view},
+    view::{View, attributes, class, component, element_id, emit, live, view},
 };
 
 #[record]
@@ -98,7 +99,7 @@ async fn test_automation(
                 let preview_json =
                     serde_json::to_string_pretty(&draft.outbound_preview).unwrap_or_default();
                 let delivery = match draft.outbound_delivery {
-                    None => "\n(Dry run — check 'Send outbound webhooks' to actually deliver.)"
+                    None => "\n(Dry run. Turn on Webhooks to deliver requests on the next test.)"
                         .to_owned(),
                     Some(results) => {
                         let lines: Vec<String> = results
@@ -172,12 +173,14 @@ async fn automation_editor(
     cx: &Cx,
     id: Option<u64>,
     definition: AutomationDefinition,
+    library: &[alerts::Media],
 ) -> Result<impl View> {
     let saved_enabled = definition.enabled;
     let editing = id.is_some();
     let opened = signal(cx, || false);
     let dialog_id = element_id(cx);
     let title_id = element_id(cx);
+    let media_panel_id = format!("{dialog_id}-media");
     let name = signal(cx, || definition.name.clone());
     let trigger = signal(cx, || definition.trigger.as_str().to_owned());
     let pattern = signal(cx, || definition.pattern.clone());
@@ -208,6 +211,7 @@ async fn automation_editor(
             </button>
             <dialog
                 id=(&dialog_id)
+                data-handler-editor=""
                 aria-labelledby=(&title_id)
                 closedby="any"
                 :open=$(opened.get())
@@ -219,9 +223,9 @@ async fn automation_editor(
                         ),
                     );
                 })
-                class="fixed inset-0 m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-3xl overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-lg backdrop:bg-black/60"
+                class="fixed inset-0 m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-3xl overflow-y-auto whitespace-normal rounded-lg border border-border bg-background p-4 text-foreground shadow-lg backdrop:bg-black/60 gap-6 grid-cols-1 items-start open:grid sm:p-6 data-[media-open]:max-w-6xl lg:data-[media-open]:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]"
             >
-                <div class="flex flex-col gap-4">
+                <div class="flex min-w-0 flex-col gap-4">
                     <h2 id=(&title_id) class="hud-label font-semibold text-foreground">
                         (if editing { "Edit handler" } else { "New handler" })
                     </h2>
@@ -312,10 +316,22 @@ async fn automation_editor(
                             @input=$(move |event: Event| pattern.set(event.target.value))
                         />
                     </label>
-                    <label class="flex flex-col gap-1 text-sm">
-                        <span class="hud-label">"Script (Rhai)"</span>
+                    <div class="flex flex-col gap-2">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <span class="hud-label">"Script (Rhai)"</span>
+                            <button
+                                type="button"
+                                data-media-toggle=""
+                                aria-expanded="false"
+                                aria-controls=(&media_panel_id)
+                                class=(outline.clone())
+                            >
+                                "Insert media"
+                            </button>
+                        </div>
                         <textarea
                             aria-label="Rhai script"
+                            data-handler-script=""
                             class="min-h-64 w-full rounded-md border border-border bg-background p-3 font-mono text-sm"
                             rows="12"
                             maxlength="16384"
@@ -325,7 +341,7 @@ async fn automation_editor(
                         >
                             (definition.script.clone())
                         </textarea>
-                    </label>
+                    </div>
                     <div
                         class="flex flex-col gap-3 rounded-md border border-border p-3"
                     >
@@ -347,53 +363,54 @@ async fn automation_editor(
                                     ))
                             />
                         </label>
-                        <p class="hud-description">
-                            "Works offline. Test alerts appear on every connected overlay, including live scenes. Outbound webhooks are previewed unless enabled below. Test state is not saved."
-                        </p>
-                        <label class="hud-label flex items-center gap-2">
-                            <input
-                                type="checkbox"
-                                aria-label="Send outbound webhooks during test"
-                                :checked=$(send_outbound.get())
-                                @change=$(move |event: Event| send_outbound.set(
-                                        event.target.checked,
-                                    ))
-                            />
-                            "Send outbound webhooks"
-                        </label>
-                        <button
-                            type="button"
-                            class=(outline.clone())
-                            :disabled=$(if testing.get() {
-                                true
-                            } else if trigger.get() == "internal" {
-                                false
-                            } else {
-                                test_text.get().is_empty()
-                            })
-                            @click=$(async move |_event| {
-                                testing.set(true);
-                                test_result.set("Running…".to_owned());
-                                test_result.set(
-                                    test_automation(
-                                        trigger.get(),
-                                        pattern.get(),
-                                        script.get(),
-                                        test_text.get(),
-                                        send_outbound.get(),
-                                    ).await,
-                                );
-                                testing.set(false);
-                            })
-                        >
-                            $(if trigger.get() == "webhook" {
-                                "Send test webhook"
-                            } else if trigger.get() == "internal" {
-                                "Send test event"
-                            } else {
-                                "Send test message"
-                            })
-                        </button>
+                        <div class="flex" role="group" aria-label="Test handler">
+                            <button
+                                type="button"
+                                class=(class!(outline.clone(), "relative min-w-0 flex-1 rounded-r-none tracking-normal whitespace-normal focus-visible:z-10"))
+                                :disabled=$(if testing.get() {
+                                    true
+                                } else if trigger.get() == "internal" {
+                                    false
+                                } else {
+                                    test_text.get().is_empty()
+                                })
+                                @click=$(async move |_event| {
+                                    testing.set(true);
+                                    test_result.set("Running…".to_owned());
+                                    test_result.set(
+                                        test_automation(
+                                            trigger.get(),
+                                            pattern.get(),
+                                            script.get(),
+                                            test_text.get(),
+                                            send_outbound.get(),
+                                        ).await,
+                                    );
+                                    testing.set(false);
+                                })
+                            >
+                                $(if trigger.get() == "webhook" {
+                                    "Send test webhook"
+                                } else if trigger.get() == "internal" {
+                                    "Send test event"
+                                } else {
+                                    "Send test message"
+                                })
+                            </button>
+                            toggle_button(
+                                checked: Some(false),
+                                attrs: attributes! {
+                                    class="relative -ml-px shrink-0 rounded-l-none tracking-normal whitespace-nowrap focus-visible:z-10"
+                                    aria-label="Send outbound webhooks during test"
+                                    title="Deliver outbound webhooks during this test"
+                                    :aria-checked=$(if send_outbound.get() { "true" } else { "false" })
+                                    :data-checked=$(send_outbound.get())
+                                    :disabled=$(testing.get())
+                                    @click=$(move |_event: Event| send_outbound.set(!send_outbound.get()))
+                                },
+                                <span>$(if send_outbound.get() { "Webhooks: On" } else { "Webhooks: Off" })</span>
+                            )
+                        </div>
                         <pre
                             role="status"
                             class="max-h-64 overflow-auto whitespace-pre-wrap break-words text-sm"
@@ -486,6 +503,7 @@ async fn automation_editor(
                         $(error.get())
                     </p>
                 </div>
+                handler_media_picker(library: library, panel_id: &media_panel_id)
             </dialog>
         </div>
     })
@@ -496,6 +514,7 @@ async fn automation_row(
     cx: &Cx,
     automation: rtmp_core::chat::automations::Automation,
     is_live: bool,
+    library: &[alerts::Media],
 ) -> Result<impl View> {
     let id = automation.id;
     let enabled = automation.definition.enabled;
@@ -560,7 +579,7 @@ async fn automation_row(
             </td>
             <td class="w-px whitespace-nowrap px-4 py-3">
                 <div class="flex flex-nowrap items-center justify-end gap-2">
-                    automation_editor(id: Some(id), definition: automation.definition)
+                    automation_editor(id: Some(id), definition: automation.definition, library: library)
                     toggle_button(
                         checked: Some(enabled),
                         attrs: attributes! {
@@ -624,6 +643,10 @@ async fn automations_panel(cx: &Cx) -> Result<impl View> {
         .await
         .map_err(topcoat::Error::from_anyhow)?;
     let is_live = app.stream.status().state == StreamState::Live;
+    let mut library = alerts::list(app.config.database())
+        .await
+        .map_err(topcoat::Error::from_anyhow)?;
+    library.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(view! {
         <section id="chat-automations" class="pb-4" aria-label="Handlers">
             <div class="hud-panel overflow-x-auto !gap-0" data-automation-list="">
@@ -661,7 +684,7 @@ async fn automations_panel(cx: &Cx) -> Result<impl View> {
                         } else {
                             #[key(automation.id)]
                             for automation in snapshot.automations {
-                                automation_row(automation: automation, is_live: is_live)
+                                automation_row(automation: automation, is_live: is_live, library: &library)
                             }
                         }
                     </tbody>
@@ -671,6 +694,7 @@ async fn automations_panel(cx: &Cx) -> Result<impl View> {
                 >
                     automation_editor(
                         id: None,
+                        library: &library,
                         definition: AutomationDefinition {
                             name: String::new(),
                             trigger: AutomationTrigger::Chat,
