@@ -36,12 +36,17 @@ def check_automations(browser, base_url, viewport):
         # execution log and webhook audit live on Logs.
         expect(panel.get_by_role("button", name="Variables", exact=True)).to_be_visible()
         expect(panel.get_by_role("button", name="Memory", exact=True)).to_be_visible()
+        panel.get_by_role("button", name="Variables", exact=True).click()
+        variables = page.get_by_role("region", name="Variables", exact=True)
+        expect(variables).to_contain_text("No variables configured.")
+        variables.get_by_role("button", name="Close", exact=True).click()
+        expect(variables).not_to_be_visible()
         panel.get_by_role("button", name="Memory", exact=True).click()
-        memory_dialog = page.get_by_role("dialog", name="Memory", exact=True)
-        expect(memory_dialog).to_be_visible()
-        expect(memory_dialog).to_contain_text("No persistent state stored yet.")
-        memory_dialog.get_by_role("button", name="Close", exact=True).click()
-        expect(memory_dialog).not_to_be_visible()
+        memory_panel = page.get_by_role("region", name="Memory", exact=True)
+        expect(memory_panel).to_be_visible()
+        expect(memory_panel).to_contain_text("No persistent state stored yet.")
+        memory_panel.get_by_role("button", name="Close", exact=True).click()
+        expect(memory_panel).not_to_be_visible()
         expect(reference).to_be_visible()
         expect(reference_body).to_be_visible()
         panel_box = panel.bounding_box()
@@ -77,12 +82,19 @@ def check_automations(browser, base_url, viewport):
         automation_log = logs_page.locator("[data-automation-log]")
         expect(automation_log).to_be_visible()
         panel.get_by_role("button", name="New handler", exact=True).click()
-        editor = page.get_by_role("dialog", name="New handler", exact=True)
+        editor = page.get_by_role("region", name="New handler", exact=True)
         expect(editor).to_be_visible()
-        expect(editor.get_by_label("Handler name", exact=True)).to_be_focused()
-        page.keyboard.press("Escape")
-        expect(editor).not_to_be_visible()
-        panel.get_by_role("button", name="New handler", exact=True).click()
+        expect(panel.get_by_role("button", name="New handler", exact=True)).to_have_attribute(
+            "aria-expanded", "true"
+        )
+        assert editor.bounding_box()["y"] < panel.get_by_role("table").bounding_box()["y"]
+        if viewport["width"] >= 1024:
+            expect(reference.get_by_role("heading", name="Scripting reference")).to_be_in_viewport()
+        else:
+            editor.get_by_role("link", name="Scripting reference").click()
+            expect(reference.get_by_role("heading", name="Scripting reference")).to_be_in_viewport()
+            reference.get_by_role("link", name="Back to editor").click()
+            expect(editor.get_by_label("Handler name", exact=True)).to_be_in_viewport()
         editor.get_by_role("button", name="Cancel", exact=True).click()
         expect(editor).not_to_be_visible()
         panel.get_by_role("button", name="New handler", exact=True).click()
@@ -99,7 +111,7 @@ def check_automations(browser, base_url, viewport):
             re.compile("pattern", re.IGNORECASE)
         )
         expect(editor).to_be_visible()
-        panel.get_by_label("Message pattern", exact=True).fill("(?i)^!point$")
+        panel.get_by_label("Message pattern", exact=True).fill("(?i)^!point [0-9]+$")
         panel.get_by_role("button", name="Save", exact=True).click()
         expect(editor).not_to_be_visible()
         row = panel.locator("[data-automation-id]").first
@@ -107,20 +119,25 @@ def check_automations(browser, base_url, viewport):
             row.get_by_role("img", name="Enabled · no active stream", exact=True)
         ).to_be_visible()
         expect(row.get_by_role("button", name="Delete", exact=True)).to_be_visible()
-        expect(row.get_by_text("(?i)^!point$", exact=True)).to_be_visible()
+        expect(row.get_by_text("(?i)^!point [0-9]+$", exact=True)).to_be_visible()
         dot = row.get_by_role("img")
         name_cell = row.get_by_text("Points", exact=True)
         assert dot.bounding_box()["x"] < name_cell.bounding_box()["x"]
         expect(dot).to_have_class(re.compile("bg-warn"))
 
+        message_number = 0
+
         def send(text="!point"):
+            nonlocal message_number
+            message_number += 1
+            # Distinct text keeps spam filtering from suppressing repeated test commands.
             response = context.request.post(
                 base_url + "/api/chat/test",
                 data={
                     "source": "twitch",
                     "author": "test_viewer",
                     "user_id": "viewer-123",
-                    "text": text,
+                    "text": f"{text.strip()} {message_number}",
                 },
             )
             assert response.ok, response.text()
@@ -181,7 +198,7 @@ def check_automations(browser, base_url, viewport):
         expect(automation_log).to_contain_text("test_viewer has 2 points")
         # Execution updates must preserve an open editor and its draft.
         row.get_by_role("button", name="Edit", exact=True).click()
-        editor = page.get_by_role("dialog", name="Edit handler", exact=True)
+        editor = page.get_by_role("region", name="Edit handler", exact=True)
         editor.get_by_label("Handler name", exact=True).fill("Unsaved draft")
         send()
         expect(automation_log).to_contain_text("test_viewer has 3 points")
@@ -189,10 +206,8 @@ def check_automations(browser, base_url, viewport):
         expect(editor.get_by_label("Handler name", exact=True)).to_have_value(
             "Unsaved draft"
         )
-        assert editor.evaluate("node => node.matches(':modal')")
         bounds = editor.bounding_box()
         assert bounds["width"] <= viewport["width"]
-        assert bounds["height"] <= viewport["height"]
         editor.get_by_role("button", name="Cancel", exact=True).click()
         toggle = row.get_by_role("switch", name="Toggle Enabled for Points", exact=True)
         expect(toggle).to_have_attribute("aria-checked", "true")
@@ -204,7 +219,7 @@ def check_automations(browser, base_url, viewport):
         expect(automation_log).not_to_contain_text("test_viewer has 4 points")
         # Editing retains stored data and does not re-enable a disabled automation.
         row.get_by_role("button", name="Edit", exact=True).click()
-        editor = page.get_by_role("dialog", name="Edit handler", exact=True)
+        editor = page.get_by_role("region", name="Edit handler", exact=True)
         expect(editor).to_be_visible()
         editor.get_by_label("Rhai script", exact=True).fill(
             "viewer.points += 10; viewer.points.to_string()"
@@ -218,12 +233,12 @@ def check_automations(browser, base_url, viewport):
         send()
         expect(automation_log.get_by_text("13", exact=True)).to_be_visible()
         panel.get_by_role("button", name="Memory", exact=True).click()
-        expect(memory_dialog).to_be_visible()
-        expect(memory_dialog).to_contain_text("Points")
-        expect(memory_dialog).to_contain_text("twitch:viewer-123")
-        expect(memory_dialog).to_contain_text('"points": 13')
-        memory_dialog.get_by_role("button", name="Close", exact=True).click()
-        expect(memory_dialog).not_to_be_visible()
+        expect(memory_panel).to_be_visible()
+        expect(memory_panel).to_contain_text("Points")
+        expect(memory_panel).to_contain_text("twitch:viewer-123")
+        expect(memory_panel).to_contain_text('"points": 13')
+        memory_panel.get_by_role("button", name="Close", exact=True).click()
+        expect(memory_panel).not_to_be_visible()
         page.reload()
         expect(panel).to_contain_text("Points")
         logs_page.reload()
@@ -242,10 +257,10 @@ def check_automations(browser, base_url, viewport):
         row.get_by_role("button", name="Confirm Delete", exact=True).click()
         expect(panel.locator("[data-automation-id]")).to_have_count(0)
         panel.get_by_role("button", name="Memory", exact=True).click()
-        expect(memory_dialog).to_be_visible()
-        expect(memory_dialog).to_contain_text("No persistent state stored yet.")
-        memory_dialog.get_by_role("button", name="Close", exact=True).click()
-        expect(memory_dialog).not_to_be_visible()
+        expect(memory_panel).to_be_visible()
+        expect(memory_panel).to_contain_text("No persistent state stored yet.")
+        memory_panel.get_by_role("button", name="Close", exact=True).click()
+        expect(memory_panel).not_to_be_visible()
         assert not errors, errors
         print(f"PASS: chat automations at {viewport['width']}×{viewport['height']}")
     finally:

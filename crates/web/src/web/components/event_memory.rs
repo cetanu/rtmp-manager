@@ -4,8 +4,8 @@ use rtmp_core::server::state::AppHandle;
 use topcoat::{
     Result,
     context::{Cx, context},
-    runtime::{connected, shard, signal},
-    view::{View, component, element_id, emit, live, view},
+    runtime::{Signal, connected, shard},
+    view::{View, component, emit, live, view},
 };
 
 fn trigger_badge_class(trigger: AutomationTrigger) -> &'static str {
@@ -23,73 +23,35 @@ fn trigger_badge_class(trigger: AutomationTrigger) -> &'static str {
 }
 
 #[component]
-pub async fn memory_button(cx: &Cx) -> Result<impl View> {
-    let opened = signal(cx, || false);
-    let dialog_id = element_id(cx);
-    let title_id = element_id(cx);
+pub async fn memory_panel(cx: &Cx, panel: Signal<String>) -> Result<impl View> {
     let outline = button_variants(ButtonVariant::Outline, ButtonSize::Md);
     Ok(view! {
-        <div>
-            <button
-                type="button"
-                class=(outline.clone())
-                commandfor=(&dialog_id)
-                command="show-modal"
-                aria-haspopup="dialog"
-                data-memory-button=""
-            >
-                "Memory"
-            </button>
-            <dialog
-                id=(&dialog_id)
-                aria-labelledby=(&title_id)
-                closedby="any"
-                :open=$(opened.get())
-                @toggle=$(move |_event| {
-                    opened.set(
-                        raw!(
-                            "cx.hydrate(document.getElementById(${dialog_id}.toString()).open)",
-                            false,
-                        ),
-                    );
-                })
-                class="fixed inset-0 m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-4xl overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-lg backdrop:bg-black/60"
-            >
-                <div class="flex flex-col gap-4">
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                        <h2
-                            id=(&title_id)
-                            class="hud-label font-semibold text-foreground"
-                        >
-                            "Memory"
-                        </h2>
-                        <button
-                            type="button"
-                            class=(outline)
-                            commandfor=(&dialog_id)
-                            command="close"
-                        >
-                            "Close"
-                        </button>
-                    </div>
-                    <p class="hud-description">
-                        "Current persistent state saved by event handlers. Shared handler data is stored in "
-                        <code class="font-mono text-foreground">"state"</code>
-                        " and per-account chat data in "
-                        <code class="font-mono text-foreground">"viewer"</code>
-                        "."
-                    </p>
-                    memory_modal_content(open: $(opened.get()))
-                </div>
-            </dialog>
-        </div>
+        <section class="hud-panel min-w-0 gap-4 p-4" aria-label="Memory">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="hud-label font-semibold text-foreground">"Memory"</h2>
+                <button
+                    type="button"
+                    class=(outline)
+                    @click=$(move |_event| panel.set("".to_owned()))
+                >
+                    "Close"
+                </button>
+            </div>
+            <p class="hud-description">
+                "Current persistent state saved by event handlers. Shared handler data is stored in "
+                <code class="font-mono text-foreground">"state"</code>
+                " and per-account chat data in "
+                <code class="font-mono text-foreground">"viewer"</code>
+                "."
+            </p>
+            memory_content()
+        </section>
     })
 }
 
 #[shard]
-async fn memory_modal_content(cx: &Cx, open: bool) -> Result<impl View> {
-    let stay_connected = open && connected(cx);
-    memory_inspector_view(cx, open, stay_connected)
+async fn memory_content(cx: &Cx) -> Result<impl View> {
+    memory_inspector_view(cx, true, connected(cx))
 }
 
 #[doc(hidden)]

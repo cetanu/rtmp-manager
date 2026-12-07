@@ -273,13 +273,12 @@
     return clearSelection;
   };
 
-  const bindMediaPicker = (dialog, toggle) => {
-    const panel = dialog.querySelector("[data-position-editor]");
-    const script = dialog.querySelector("[data-handler-script]");
+  const bindMediaPicker = (editor, toggle) => {
+    const panel = editor.querySelector("[data-position-editor]");
+    const script = editor.querySelector("[data-handler-script]");
     const heading = panel.querySelector("[data-media-heading]");
     const close = () => {
       panel.hidden = true;
-      dialog.removeAttribute("data-media-open");
       toggle.setAttribute("aria-expanded", "false");
       clearSelection?.();
     };
@@ -294,9 +293,6 @@
       close();
       toggle.focus();
     });
-    dialog.addEventListener("close", () => {
-      if (!dialog.open) close();
-    });
 
     return () => {
       if (!panel.hidden) {
@@ -304,7 +300,6 @@
         return;
       }
       panel.hidden = false;
-      dialog.setAttribute("data-media-open", "");
       toggle.setAttribute("aria-expanded", "true");
       for (const video of panel.querySelectorAll("[data-thumbnail-src]")) {
         video.src = video.dataset.thumbnailSrc;
@@ -318,8 +313,8 @@
   document.addEventListener("click", (event) => {
     const toggle = event.target.closest("[data-media-toggle]");
     if (!toggle) return;
-    const dialog = toggle.closest("[data-handler-editor]");
-    if (!mediaPickers.has(dialog)) mediaPickers.set(dialog, bindMediaPicker(dialog, toggle));
-    mediaPickers.get(dialog)();
+    const editor = toggle.closest("[data-handler-editor]");
+    if (!mediaPickers.has(editor)) mediaPickers.set(editor, bindMediaPicker(editor, toggle));
+    mediaPickers.get(editor)();
   });
 })();

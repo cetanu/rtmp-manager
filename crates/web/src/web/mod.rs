@@ -387,11 +387,13 @@ async fn media_page(cx: &Cx) -> Result<impl View> {
 #[component]
 async fn events_content(cx: &Cx) -> Result<impl View> {
     Ok(view! {
-        <div class="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
+        <div class="group/events grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
             <div class="min-w-0">
                 crate::web::components::chat_automations::chat_automations()
             </div>
-            <div class="min-w-0">
+            <div
+                class="min-w-0 lg:sticky lg:top-4 lg:max-h-[calc(100dvh-2rem)] lg:overflow-y-auto"
+            >
                 crate::web::components::scripting_reference::scripting_reference()
             </div>
         </div>
@@ -1464,8 +1466,8 @@ mod tests {
                 .unwrap();
             let html = std::str::from_utf8(&body).unwrap();
             assert!(html.contains("id=\"chat-automations\""));
-            assert!(html.contains("data-variables-button"));
-            assert!(html.contains("No variables configured."));
+            assert!(html.contains(">Variables</button>"));
+            assert!(!html.contains("No variables configured."));
             assert!(html.contains("lg:grid-cols-2"));
             assert!(html.contains("id=\"scripting-reference\""));
             assert!(html.contains("id=\"scripting-reference-body\""));
@@ -1927,7 +1929,7 @@ mod tests {
             .unwrap();
         assert!(events_html.contains("<title>Events · RTMP Manager</title>"));
         assert!(events_html.contains("id=\"chat-automations\""));
-        assert!(events_html.contains("data-variables-button"));
+        assert!(events_html.contains(">Variables</button>"));
         assert!(events_html.contains("Name"));
         assert!(events_html.contains("Event type"));
         assert!(events_html.contains("Pattern"));
@@ -3389,15 +3391,15 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let html = response.text().await.unwrap();
-        assert!(html.contains("data-memory-button"));
+        assert!(html.contains(">Memory</button>"));
         assert!(
             !html.contains("lazy-memory-sentinel"),
-            "closed memory dialog must not render stored memory on initial page load"
+            "collapsed memory panel must not render stored memory on initial page load"
         );
         assert_eq!(
             app_handle.chat.automation_memory_queries(),
             0,
-            "initial /events load must not query automation memory while dialog is closed"
+            "initial /events load must not query automation memory while the panel is collapsed"
         );
 
         server_task.abort();

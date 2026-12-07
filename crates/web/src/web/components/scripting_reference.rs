@@ -52,6 +52,12 @@ pub async fn scripting_reference(cx: &Cx) -> Result<impl View> {
                             "Rhai"
                         </span>
                     </div>
+                    <a
+                        class="hidden text-sm underline group-has-[[data-handler-editor]]/events:inline lg:!hidden"
+                        href="#events-workspace"
+                    >
+                        "Back to editor"
+                    </a>
                     <button
                         type="button"
                         class=(toggle_class)

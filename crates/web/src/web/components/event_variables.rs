@@ -7,8 +7,8 @@ use rtmp_core::server::state::AppHandle;
 use topcoat::{
     Result,
     context::{Cx, context},
-    runtime::{Event, connected, procedure, record, shard, signal},
-    view::{View, attributes, component, element_id, emit, live, view},
+    runtime::{Event, Signal, connected, procedure, record, shard, signal},
+    view::{View, attributes, component, emit, live, view},
 };
 
 #[record]
@@ -44,71 +44,34 @@ async fn delete_event_variable(cx: &Cx, name: String) -> Result<String> {
 }
 
 #[component]
-pub async fn variables_button(cx: &Cx) -> Result<impl View> {
-    let opened = signal(cx, || false);
-    let dialog_id = element_id(cx);
-    let title_id = element_id(cx);
+pub async fn variables_panel(cx: &Cx, panel: Signal<String>) -> Result<impl View> {
     let outline = button_variants(ButtonVariant::Outline, ButtonSize::Md);
     Ok(view! {
-        <div>
-            <button
-                type="button"
-                class=(outline.clone())
-                commandfor=(&dialog_id)
-                command="show-modal"
-                aria-haspopup="dialog"
-                data-variables-button=""
-            >
-                "Variables"
-            </button>
-            <dialog
-                id=(&dialog_id)
-                aria-labelledby=(&title_id)
-                closedby="any"
-                :open=$(opened.get())
-                @toggle=$(move |_event| {
-                    opened.set(
-                        raw!(
-                            "cx.hydrate(document.getElementById(${dialog_id}.toString()).open)",
-                            false,
-                        ),
-                    );
-                })
-                class="fixed inset-0 m-auto max-h-[90dvh] w-[calc(100%-2rem)] max-w-4xl overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-lg backdrop:bg-black/60"
-            >
-                <div class="flex flex-col gap-4">
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                        <h2
-                            id=(&title_id)
-                            class="hud-label font-semibold text-foreground"
-                        >
-                            "Variables"
-                        </h2>
-                        <button
-                            type="button"
-                            class=(outline)
-                            commandfor=(&dialog_id)
-                            command="close"
-                        >
-                            "Close"
-                        </button>
-                    </div>
-                    <p class="hud-description">
-                        "Reference plain variables in Rhai as "
-                        <code class="font-mono text-foreground">"vars.name"</code>
-                        " and secrets as "
-                        <code class="font-mono text-foreground">"secret.name"</code>
-                        ". Secret values are write-only and redacted from config exports."
-                    </p>
-                    variables_modal_content()
-                </div>
-            </dialog>
-        </div>
+        <section class="hud-panel min-w-0 gap-4 p-4" aria-label="Variables">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <h2 class="hud-label font-semibold text-foreground">"Variables"</h2>
+                <button
+                    type="button"
+                    class=(outline)
+                    @click=$(move |_event| panel.set("".to_owned()))
+                >
+                    "Close"
+                </button>
+            </div>
+            <p class="hud-description">
+                "Reference plain variables in Rhai as "
+                <code class="font-mono text-foreground">"vars.name"</code>
+                " and secrets as "
+                <code class="font-mono text-foreground">"secret.name"</code>
+                ". Secret values are write-only and redacted from config exports."
+            </p>
+            variables_content()
+        </section>
     })
 }
 
 #[shard]
-async fn variables_modal_content(cx: &Cx) -> Result<impl View> {
+async fn variables_content(cx: &Cx) -> Result<impl View> {
     Ok(live! {
         let app: &AppHandle = context(cx);
         let mut config_rx = app.config.subscribe();
