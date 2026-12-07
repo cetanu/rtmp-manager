@@ -9,12 +9,11 @@ customElements.define("rtmp-preview", class extends HTMLElement {
   mount() {
     if (this.cleanup) return;
     const root = this;
-    // Browser media and hls.js APIs are outside Topcoat's runtime vocabulary.
+    // Browser media and Shaka APIs are outside Topcoat's runtime vocabulary.
     const video = root.querySelector("video");
     if (!video) return;
 
     let player = null;
-    let previewAttached = false;
     let previewReady = false;
     let retryTimer = null;
 
@@ -23,13 +22,12 @@ customElements.define("rtmp-preview", class extends HTMLElement {
         clearTimeout(retryTimer);
         retryTimer = null;
       }
-      if (player) {
-        player.destroy();
-        player = null;
-      }
-      video.removeAttribute("src");
-      video.load();
-      previewAttached = false;
+      if (!player) return;
+      const detached = player;
+      player = null;
+      root.previewTeardown = Promise.resolve(root.previewTeardown)
+        .then(() => detached.destroy())
+        .catch(error => console.error("Shaka preview cleanup failed.", error));
     }
 
     function retryPreview() {
@@ -40,55 +38,41 @@ customElements.define("rtmp-preview", class extends HTMLElement {
       }, 1000);
     }
 
-    function attachPreview() {
-      if (previewAttached) return;
-      const source = `/api/preview/index.m3u8?started=${Date.now()}`;
-      if (video.canPlayType("application/vnd.apple.mpegurl")) {
-        video.src = source;
-        video.play().catch(() => {});
-        previewAttached = true;
-      } else if (window.Hls && window.Hls.isSupported()) {
-        player = new window.Hls({
-          lowLatencyMode: false,
-          liveSyncDurationCount: 8,
-          liveMaxLatencyDurationCount: 13,
-        });
-        player.attachMedia(video);
-        player.loadSource(source);
-        player.on(window.Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
-        player.on(window.Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
-          if (data.type === window.Hls.ErrorTypes.NETWORK_ERROR) {
-            player.startLoad();
-          } else if (data.type === window.Hls.ErrorTypes.MEDIA_ERROR) {
-            player.recoverMediaError();
-          } else {
-            detachPreview();
-            retryPreview();
-          }
-        });
-        previewAttached = true;
-      } else {
-        console.error("This browser does not support HLS preview playback.");
-      }
-    }
-
-    function render(status) {
-      previewReady = status.state === "preview_ready" || status.state === "live";
-      const previewFailed = status.state === "preview_failed";
-      if (!previewReady || previewFailed) {
-        if (previewAttached) detachPreview();
+    async function attachPreview() {
+      if (player || retryTimer) return;
+      const { shaka } = window;
+      shaka.polyfill.installAll();
+      if (!shaka.Player.isBrowserSupported()) {
+        console.error("This browser does not support Shaka preview playback.");
+        return;
       }
 
-      if (previewReady) attachPreview();
-    }
+      const current = new shaka.Player();
+      player = current;
+      current.configure({ manifest: { hls: { liveSegmentsDelay: 8 } } });
+      const recover = error => {
+        if (player !== current) return;
+        console.error("Shaka preview playback failed.", error);
+        detachPreview();
+        retryPreview();
+      };
+      current.addEventListener("error", event => {
+        if (event.detail.severity === shaka.util.Error.Severity.CRITICAL) {
+          recover(event.detail);
+        }
+      });
 
-    const abort = new AbortController();
-    video.addEventListener("error", () => {
-      if (!previewReady) return;
-      detachPreview();
-      retryPreview();
-    }, { signal: abort.signal });
+      try {
+        await root.previewTeardown;
+        if (player !== current) return;
+        await current.attach(video);
+        if (player !== current) return;
+        await current.load(`/api/preview/index.m3u8?started=${Date.now()}`);
+        if (player === current) video.play().catch(() => {});
+      } catch (error) {
+        recover(error);
+      }
+    }
 
     let lastSignature = null;
     const refresh = () => {
@@ -97,13 +81,14 @@ customElements.define("rtmp-preview", class extends HTMLElement {
       const signature = status.dataset.previewState;
       if (signature === lastSignature) return;
       lastSignature = signature;
-      render({ state: status.dataset.previewState });
+      previewReady = signature === "preview_ready" || signature === "live";
+      if (previewReady) attachPreview();
+      else detachPreview();
     };
     const observer = new MutationObserver(refresh);
     observer.observe(root, { childList: true, attributes: true, subtree: true });
     this.cleanup = () => {
       observer.disconnect();
-      abort.abort();
       detachPreview();
     };
     refresh();
