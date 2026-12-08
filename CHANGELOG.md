@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.20](https://github.com/cetanu/rtmp-manager/compare/v0.12.19...v0.12.20) - 2026-12-08
+
+### Added
+
+- *(events)* add a Rhai code editor with Vim mode
+
 ## [0.12.19](https://github.com/cetanu/rtmp-manager/compare/v0.12.18...v0.12.19) - 2026-12-07
 
 ### Fixed
