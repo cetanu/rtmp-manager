@@ -22,13 +22,50 @@ def wait_status(context, base_url, allowed):
     raise AssertionError(f"Stream status was {state}, expected {allowed}")
 
 
+def check_script_editor(editor):
+    draft = editor.get_by_role("textbox", name="Rhai script", exact=True)
+    source = editor.locator("[data-handler-script]")
+    trigger = editor.get_by_label("Handler trigger", exact=True)
+    vim_toggle = editor.get_by_role("checkbox", name="Vim mode")
+    expect(vim_toggle).to_be_visible()
+    expect(draft).to_contain_text("when the message matches")
+    trigger.select_option("webhook")
+    expect(draft).to_contain_text("when the JMESPath expression")
+
+    draft.fill("let points = 12;")
+    expect(source).to_have_value("let points = 12;")
+    keyword = draft.get_by_text("let", exact=True)
+    expect(keyword).to_have_css("color", "rgb(207, 171, 255)")
+    trigger.select_option("chat")
+    expect(source).to_have_value("let points = 12;")
+
+    vim_toggle.check()
+    draft.press("0")
+    draft.press("i")
+    draft.press("x")
+    draft.press("Escape")
+    expect(source).to_have_value("xlet points = 12;")
+    draft.press("u")
+    expect(source).to_have_value("let points = 12;")
+    vim_toggle.uncheck()
+
+    draft.fill('let points = 12; "Draft points: " + points.to_string()')
+    editor.get_by_label("Message pattern", exact=True).fill("^sample$")
+    editor.get_by_placeholder("Type a sample chat message").fill("sample")
+    editor.get_by_role("button", name="Send test message").click()
+    expect(editor.get_by_role("status")).to_contain_text("Output: Draft points: 12")
+
+
 def check_media_picker(page, panel, editor):
     overlay = panel.get_by_role("link", name="OBS Overlay")
     expect(overlay).to_have_attribute("href", "/overlay/alerts?key=browser-test-overlay-token")
-    draft = editor.get_by_label("Rhai script", exact=True)
+    draft = editor.get_by_role("textbox", name="Rhai script", exact=True)
+    source = editor.locator("[data-handler-script]")
     editor.get_by_label("Handler name", exact=True).fill("Media draft")
     draft.fill("let before = 1;\nlet after = 2;")
-    draft.evaluate("(script) => script.setSelectionRange(16, 16)")
+    draft.press("ArrowUp")
+    draft.press("ArrowDown")
+    draft.press("Home")
     editor.get_by_role("button", name="Insert media", exact=True).click()
     picker = page.get_by_role("dialog", name="Insert media", exact=True)
     expect(picker.get_by_text("No files yet", exact=True)).to_be_visible()
@@ -41,11 +78,13 @@ def check_media_picker(page, panel, editor):
     expect(picker.get_by_role("button", name="Insert into script")).to_be_visible()
     picker.get_by_role("button", name="Insert into script").click()
     expect(draft).to_be_focused()
-    expect(draft).to_have_value(
+    expect(source).to_have_value(
         'let before = 1;\noverlay.show(#{ image: "cheer.gif", '
         'position: #{x: 0, y: 0, width: 26, height: 30}, duration_ms: 8000 });\n'
         'let after = 2;'
     )
+    draft.press("ControlOrMeta+z")
+    expect(source).to_have_value("let before = 1;\nlet after = 2;")
     expect(editor.get_by_label("Handler name", exact=True)).to_have_value("Media draft")
     panel.get_by_role("button", name="Media library", exact=True).click()
     library = page.get_by_role("dialog", name="Media library", exact=True)
@@ -189,12 +228,13 @@ def check_automations(browser, base_url, viewport):
             expect(reference.get_by_role("heading", name="Scripting reference")).to_be_in_viewport()
             reference.get_by_role("link", name="Back to editor").click()
             expect(editor.get_by_label("Handler name", exact=True)).to_be_in_viewport()
+        check_script_editor(editor)
         check_media_picker(page, panel, editor)
         editor.get_by_role("button", name="Cancel", exact=True).click()
         expect(editor).not_to_be_visible()
         panel.get_by_role("button", name="New handler", exact=True).click()
         editor.get_by_label("Handler name", exact=True).fill("Points")
-        editor.get_by_label("Rhai script", exact=True).fill(
+        editor.get_by_role("textbox", name="Rhai script", exact=True).fill(
             'let points = if viewer.contains("points") { viewer.points } else { 0 }; '
             "viewer.points = points + 1; "
             'message.author + " has " + viewer.points.to_string() + " points"'
@@ -332,7 +372,7 @@ def check_automations(browser, base_url, viewport):
         row.get_by_role("button", name="Edit", exact=True).click()
         editor = page.get_by_role("region", name="Edit handler", exact=True)
         expect(editor).to_be_visible()
-        editor.get_by_label("Rhai script", exact=True).fill(
+        editor.get_by_role("textbox", name="Rhai script", exact=True).fill(
             "viewer.points += 10; viewer.points.to_string()"
         )
         editor.get_by_role("button", name="Save", exact=True).click()

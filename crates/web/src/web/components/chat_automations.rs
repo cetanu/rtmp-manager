@@ -297,18 +297,34 @@ async fn automation_editor(
                         @input=$(move |event: Event| pattern.set(event.target.value))
                     />
                 </label>
-                <div class="flex flex-col gap-2">
-                    <div class="flex flex-wrap items-center justify-between gap-2">
+                <rhai-script-editor
+                    class="flex min-w-0 flex-col gap-2"
+                    data-editor-src=(crate::web::RHAI_EDITOR_BUNDLE)
+                >
+                    <div
+                        slot="toolbar"
+                        class="flex flex-wrap items-center justify-between gap-2"
+                    >
                         <span class="hud-label">"Script (Rhai)"</span>
-                        <button
-                            type="button"
-                            data-media-toggle=""
-                            aria-haspopup="dialog"
-                            aria-controls="event-media-dialog"
-                            class=(outline.clone())
-                        >
-                            "Insert media"
-                        </button>
+                        <div class="flex flex-wrap items-center gap-3">
+                            <label
+                                data-rhai-vim-control=""
+                                hidden="hidden"
+                                class="inline-flex items-center gap-2 text-sm"
+                            >
+                                <input type="checkbox" class="accent-signal" />
+                                "Vim mode"
+                            </label>
+                            <button
+                                type="button"
+                                data-media-toggle=""
+                                aria-haspopup="dialog"
+                                aria-controls="event-media-dialog"
+                                class=(outline.clone())
+                            >
+                                "Insert media"
+                            </button>
+                        </div>
                     </div>
                     <textarea
                         aria-label="Rhai script"
@@ -322,7 +338,7 @@ async fn automation_editor(
                     >
                         (definition.script.clone())
                     </textarea>
-                </div>
+                </rhai-script-editor>
                 <div class="flex flex-col gap-3 rounded-md border border-border p-3">
                     <label class="flex flex-col gap-1 text-sm">
                         <input

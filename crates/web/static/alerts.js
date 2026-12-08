@@ -288,8 +288,11 @@
         const { x, y, width, height } = position;
         const placement = kind === "sound" ? "" : `, position: #{x: ${x}, y: ${y}, width: ${width}, height: ${height}}`;
         const call = `overlay.show(#{ ${kind}: ${JSON.stringify(name)}${placement}, duration_ms: 8000 });`;
-        const start = script.selectionStart;
-        const end = script.selectionEnd;
+        const editor = script.closest("rhai-script-editor");
+        const { from: start, to: end } = editor?.selection ?? {
+          from: script.selectionStart,
+          to: script.selectionEnd,
+        };
         const prefix = start > 0 && script.value[start - 1] !== "\n" ? "\n" : "";
         const suffix = end < script.value.length && script.value[end] !== "\n" ? "\n" : "";
         const insertion = prefix + call + suffix;
@@ -298,8 +301,10 @@
           status.textContent = "The script is too long to insert this media.";
           return;
         }
-        script.setRangeText(insertion, start, end, "end");
-        script.dispatchEvent(new Event("input", { bubbles: true }));
+        if (!editor?.replaceSelection?.(insertion)) {
+          script.setRangeText(insertion, start, end, "end");
+          script.dispatchEvent(new Event("input", { bubbles: true }));
+        }
         dialog.close("inserted");
       });
       return clearSelection;
@@ -312,7 +317,10 @@
       if (dialog.open) return;
       clearSelection();
       dialog.querySelectorAll("audio, video").forEach(preview => preview.pause());
-      const focusTarget = dialog.returnValue === "inserted" ? script : opener;
+      const inserted = dialog.returnValue === "inserted";
+      const focusTarget = inserted
+        ? script?.closest("rhai-script-editor")?.inputTarget ?? script
+        : opener;
       focusTarget?.focus({ preventScroll: true });
       script = undefined;
       opener = undefined;

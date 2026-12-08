@@ -50,6 +50,8 @@ pub(crate) const CONNECTION_STATUS_SCRIPT: Asset = asset!("static/connection-sta
 pub(crate) const ERROR_TOAST_SCRIPT: Asset = asset!("static/error-toast.js");
 const SETTINGS_PANELS_SCRIPT: Asset = asset!("static/settings-panels.js");
 const CHAT_TEXT_SIZE_SCRIPT: Asset = asset!("static/chat-text-size.js");
+const RHAI_EDITOR_SCRIPT: Asset = asset!("static/rhai-editor.js");
+const RHAI_EDITOR_BUNDLE: Asset = asset!("static/rhai-editor.bundle.js");
 const MAX_WEBHOOK_SIZE: usize = 128 * 1024;
 const MAX_CONFIG_BODY_SIZE: usize = 1024 * 1024;
 const MAX_CONFIG_IMPORT_BODY_SIZE: usize = 64 * 1024 * 1024;
@@ -313,6 +315,7 @@ async fn app_page(cx: &Cx, active_page: &'static str, child: Child<'_>) -> Resul
                 <script src=(ERROR_TOAST_SCRIPT) defer="defer"></script>
                 <script src=(SETTINGS_PANELS_SCRIPT) defer="defer"></script>
                 <script src=(CHAT_TEXT_SIZE_SCRIPT) defer="defer"></script>
+                <script src=(RHAI_EDITOR_SCRIPT) defer="defer"></script>
                 <script src=(POMODORO_HOURGLASS_SCRIPT) defer="defer"></script>
                 <script src=(alerts::SCRIPT) defer="defer"></script>
             </head>
