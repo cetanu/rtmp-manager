@@ -1460,11 +1460,104 @@ struct UpdateStreamInfoResponse {
     results: Vec<rtmp_core::platforms::PlatformUpdateResult>,
 }
 
+pub(crate) fn oauth_redirect_uri_for_request(
+    cx: &Cx,
+    server: &rtmp_core::config::ServerSettings,
+) -> String {
+    oauth_redirect_uri_for_headers(headers(cx), server)
+}
+
+fn oauth_redirect_uri_for_headers(
+    request_headers: &topcoat::router::HeaderMap,
+    server: &rtmp_core::config::ServerSettings,
+) -> String {
+    if server
+        .public_base_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty())
+    {
+        return server.oauth_redirect_uri();
+    }
+
+    if let Some(origin) = origin_from_request_headers(request_headers) {
+        return format!("{origin}/api/oauth/callback");
+    }
+
+    server.oauth_redirect_uri()
+}
+
+fn origin_from_request_headers(request_headers: &topcoat::router::HeaderMap) -> Option<String> {
+    let forwarded = request_headers
+        .get(topcoat::router::header::FORWARDED)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next());
+
+    let forwarded_param = |key: &str| -> Option<String> {
+        let entry = forwarded?;
+        for part in entry.split(';') {
+            let (k, v) = part.trim().split_once('=')?;
+            if k.trim().eq_ignore_ascii_case(key) {
+                let unquoted = v.trim().trim_matches('"').trim();
+                if !unquoted.is_empty() {
+                    return Some(unquoted.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let host = request_headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or_else(|| forwarded_param("host"))
+        .or_else(|| {
+            request_headers
+                .get(topcoat::router::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        })?;
+
+    let proto = request_headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| forwarded_param("proto").map(|p| p.to_ascii_lowercase()))
+        .unwrap_or_else(|| "http".to_string());
+
+    if !matches!(proto.as_str(), "http" | "https") {
+        return None;
+    }
+
+    let candidate = format!("{proto}://{host}");
+    let parsed = reqwest::Url::parse(&candidate).ok()?;
+    if parsed.host_str().is_none_or(|h| h.is_empty())
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return None;
+    }
+
+    Some(parsed.as_str().trim_end_matches('/').to_string())
+}
+
 #[route(GET "/api/targets/{target_id}/oauth/start")]
 async fn oauth_start(cx: &Cx) -> Result<Response> {
     let app: &AppHandle = context(cx);
     let target_id = target_id(cx);
-    let authorize_url = match app.start_target_oauth(target_id) {
+    let redirect_uri = oauth_redirect_uri_for_request(cx, &app.config.get().server);
+    let authorize_url = match app.start_target_oauth(target_id, Some(&redirect_uri)) {
         Ok(url) => url,
         Err(error) => return Err(bad_request(error.to_string()).into()),
     };
@@ -3616,5 +3709,42 @@ mod tests {
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn oauth_redirect_uri_infers_origin_from_request_headers_when_unset() {
+        let mut server = rtmp_core::config::ServerSettings::default();
+        let mut headers = topcoat::router::HeaderMap::new();
+        headers.insert(
+            topcoat::router::header::HOST,
+            "stream.example.com".parse().unwrap(),
+        );
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        assert_eq!(
+            oauth_redirect_uri_for_headers(&headers, &server),
+            "https://stream.example.com/api/oauth/callback"
+        );
+
+        // X-Forwarded-Host takes precedence over Host.
+        headers.insert("x-forwarded-host", "public.example.com".parse().unwrap());
+        assert_eq!(
+            oauth_redirect_uri_for_headers(&headers, &server),
+            "https://public.example.com/api/oauth/callback"
+        );
+
+        // Explicit public_base_url always overrides request headers.
+        server.public_base_url = Some("https://override.example.com/".into());
+        assert_eq!(
+            oauth_redirect_uri_for_headers(&headers, &server),
+            "https://override.example.com/api/oauth/callback"
+        );
+
+        // Missing headers fall back to localhost:<api_listen.port()>.
+        server.public_base_url = None;
+        let empty = topcoat::router::HeaderMap::new();
+        assert_eq!(
+            oauth_redirect_uri_for_headers(&empty, &server),
+            "http://localhost:3000/api/oauth/callback"
+        );
     }
 }

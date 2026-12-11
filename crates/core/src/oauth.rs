@@ -197,6 +197,12 @@ impl OAuthManager {
             }
         }
 
+        // Encode query spaces as `%20` (RFC 3986) rather than `+` (form-urlencoded),
+        // because strict OAuth 2.1 providers like Kick do not treat `+` as a scope delimiter.
+        if let Some(encoded_query) = url.query().map(|q| q.replace('+', "%20")) {
+            url.set_query(Some(&encoded_query));
+        }
+
         let mut pending = self.pending.lock();
         purge_expired(&mut pending);
         pending.insert(
@@ -559,6 +565,10 @@ mod tests {
                 "https://stream.example.com/api/oauth/callback",
             )
             .unwrap();
+        assert!(
+            auth_url.contains("scope=user%3Aread%20channel%3Aread%20channel%3Awrite"),
+            "OAuth scope spaces should be percent-encoded as %20: {auth_url}"
+        );
         let parsed = Url::parse(&auth_url).unwrap();
         let params: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
         assert_eq!(

@@ -218,7 +218,11 @@ impl AppHandle {
     }
 
     /// Starts an OAuth 2.0/2.1 authorization flow for the given target ID and returns the redirect URL.
-    pub fn start_target_oauth(&self, target_id: &str) -> Result<String> {
+    pub fn start_target_oauth(
+        &self,
+        target_id: &str,
+        redirect_uri_override: Option<&str>,
+    ) -> Result<String> {
         let config = self.config.get();
         let target = config
             .find_target(target_id)
@@ -236,7 +240,11 @@ impl AppHandle {
                 target.name
             )
         })?;
-        let redirect_uri = config.server.oauth_redirect_uri();
+        let redirect_uri = redirect_uri_override
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| config.server.oauth_redirect_uri());
         let provider = client.oauth_provider();
         self.oauth.start_authorization(
             &target.id,

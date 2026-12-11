@@ -1092,20 +1092,34 @@ fn merge_chat(config: &mut AppConfig, form: ChatForm) {
             .unwrap_or(config.chat.spam_window_secs),
         queue_mode: config.chat.queue_mode,
         queue_capacity: form.queue_capacity.unwrap_or(config.chat.queue_capacity),
-        twitch_channel: non_empty(form.twitch_channel)
-            .map(|channel| channel.trim_start_matches('#').to_ascii_lowercase()),
+        twitch_channel: match form.twitch_channel {
+            Some(value) => non_empty(Some(value))
+                .map(|channel| channel.trim_start_matches('#').to_ascii_lowercase()),
+            None => config.chat.twitch_channel.clone(),
+        },
         youtube_api_key: updated_secret(
             form.youtube_api_key,
             form.clear_youtube_api_key,
             config.chat.youtube_api_key.clone(),
         ),
-        youtube_live_chat_id: non_empty(form.youtube_live_chat_id),
-        youtube_video_id: non_empty(form.youtube_video_id),
-        youtube_channel_id: non_empty(form.youtube_channel_id),
+        youtube_live_chat_id: match form.youtube_live_chat_id {
+            Some(value) => non_empty(Some(value)),
+            None => config.chat.youtube_live_chat_id.clone(),
+        },
+        youtube_video_id: match form.youtube_video_id {
+            Some(value) => non_empty(Some(value)),
+            None => config.chat.youtube_video_id.clone(),
+        },
+        youtube_channel_id: match form.youtube_channel_id {
+            Some(value) => non_empty(Some(value)),
+            None => config.chat.youtube_channel_id.clone(),
+        },
         youtube_min_poll_interval_secs: form
             .youtube_min_poll_interval_secs
             .unwrap_or(config.chat.youtube_min_poll_interval_secs),
-        youtube_adaptive_polling: form.youtube_adaptive_polling,
+        youtube_adaptive_polling: form
+            .youtube_adaptive_polling
+            .unwrap_or(config.chat.youtube_adaptive_polling),
         youtube_polling_enabled: form
             .youtube_polling_enabled
             .unwrap_or(config.chat.youtube_polling_enabled),
@@ -1132,14 +1146,21 @@ fn merge_chat(config: &mut AppConfig, form: ChatForm) {
         x_webhook_enabled: form
             .x_webhook_enabled
             .unwrap_or(config.chat.x_webhook_enabled),
-        kick_client_id: non_empty(form.kick_client_id),
+        kick_client_id: match form.kick_client_id {
+            Some(value) => non_empty(Some(value)),
+            None => config.chat.kick_client_id.clone(),
+        },
         kick_client_secret: updated_secret(
             form.kick_client_secret,
             form.clear_kick_client_secret,
             config.chat.kick_client_secret.clone(),
         ),
-        kick_channel: non_empty(form.kick_channel)
-            .map(|channel| channel.trim().to_ascii_lowercase()),
+        kick_channel: match form.kick_channel {
+            Some(value) => {
+                non_empty(Some(value)).map(|channel| channel.trim().to_ascii_lowercase())
+            }
+            None => config.chat.kick_channel.clone(),
+        },
         kick_webhook_enabled: form
             .kick_webhook_enabled
             .unwrap_or(config.chat.kick_webhook_enabled),
@@ -1784,8 +1805,7 @@ pub struct ChatForm {
     pub youtube_video_id: Option<String>,
     pub youtube_channel_id: Option<String>,
     pub youtube_min_poll_interval_secs: Option<u64>,
-    #[serde(default)]
-    pub youtube_adaptive_polling: bool,
+    pub youtube_adaptive_polling: Option<bool>,
     pub youtube_polling_enabled: Option<bool>,
     pub x_api_key: Option<String>,
     #[serde(default)]
@@ -3895,6 +3915,43 @@ mod tests {
 
         config.server.public_base_url = Some("ftp://stream.example.com".into());
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn settings_save_preserves_legacy_chat_platform_fields_when_omitted() {
+        let mut config = AppConfig::default();
+        config.chat.kick_webhook_enabled = true;
+        config.chat.kick_client_id = Some("kick-cid".into());
+        config.chat.kick_client_secret = Some("kick-csec".into());
+        config.chat.kick_channel = Some("mychannel".into());
+        config.chat.twitch_channel = Some("twitchchan".into());
+        config.chat.youtube_channel_id = Some("UC1234567890123456789012".into());
+        config.chat.youtube_adaptive_polling = true;
+
+        // Saving /settings submits server[public_base_url] and chat[spam_window_secs],
+        // without the legacy per-platform chat fields that moved to Targets.
+        let form: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str(
+                "server%5Bpublic_base_url%5D=https%3A%2F%2Fstream.example.com&\
+                 chat%5Bspam_window_secs%5D=15&action=save",
+            )
+            .unwrap();
+        let updated = config.merge_form(form).unwrap();
+        assert_eq!(
+            updated.server.public_base_url.as_deref(),
+            Some("https://stream.example.com")
+        );
+        assert_eq!(updated.chat.spam_window_secs, 15);
+        assert!(updated.chat.kick_webhook_enabled);
+        assert_eq!(updated.chat.kick_client_id.as_deref(), Some("kick-cid"));
+        assert_eq!(updated.chat.kick_channel.as_deref(), Some("mychannel"));
+        assert_eq!(updated.chat.twitch_channel.as_deref(), Some("twitchchan"));
+        assert_eq!(
+            updated.chat.youtube_channel_id.as_deref(),
+            Some("UC1234567890123456789012")
+        );
+        assert!(updated.chat.youtube_adaptive_polling);
     }
 
     #[test]

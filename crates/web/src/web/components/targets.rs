@@ -145,7 +145,7 @@ async fn targets_grid(cx: &Cx) -> Result<impl View> {
 pub async fn targets(cx: &Cx) -> Result<impl View> {
     let app: &AppHandle = context(cx);
     let config = app.config.get();
-    let redirect_uri = config.server.oauth_redirect_uri();
+    let redirect_uri = crate::web::oauth_redirect_uri_for_request(cx, &config.server);
     let query = parse_query_params::<TargetsPageQuery>(cx).unwrap_or_default();
     let add_pending = signal(cx, || false);
     let add_error = signal(cx, String::new);

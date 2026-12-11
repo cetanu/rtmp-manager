@@ -77,7 +77,7 @@ pub async fn server_settings(cx: &Cx) -> Result<impl View> {
                     <p class="font-mono text-[11px] text-muted-foreground break-all">
                         "OAuth callback: "
                         <code class="text-foreground">
-                            (config.server.oauth_redirect_uri())
+                            (crate::web::oauth_redirect_uri_for_request(cx, &config.server))
                         </code>
                     </p>
                 </div>
