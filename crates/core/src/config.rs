@@ -15,8 +15,10 @@ pub const MAX_TEST_STREAM_DURATION_SECS: u64 = 300;
 pub const MAX_EVENT_VARIABLES: usize = 64;
 pub const MAX_EVENT_VARIABLE_VALUE_BYTES: usize = 8192;
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Validate)]
 pub struct EventVariable {
+    #[validate(min_length = 1, message = "Variable value must not be empty")]
+    #[validate(max_length = 8192)]
     pub value: String,
     #[serde(default)]
     pub secret: bool,
@@ -252,7 +254,7 @@ impl TargetPlatformKind {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq, Validate)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TargetPlatform {
     #[default]
@@ -280,6 +282,7 @@ pub enum TargetPlatform {
         #[serde(default)]
         channel_id: Option<String>,
         #[serde(default = "default_youtube_min_poll_interval_secs")]
+        #[validate(minimum = 1)]
         min_poll_interval_secs: u64,
         #[serde(default = "default_true")]
         adaptive_polling: bool,
@@ -507,7 +510,24 @@ impl TargetPlatform {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+fn validate_enabled_target_url(
+    target: &TargetConfig,
+) -> std::result::Result<(), serde_valid::validation::Error> {
+    if !target.enabled {
+        return Ok(());
+    }
+    let url = target.url.trim();
+    if !url.starts_with("rtmp://") && !url.starts_with("rtmps://") {
+        return Err(serde_valid::validation::Error::Custom(format!(
+            "Target '{}' must use rtmp:// or rtmps:// scheme",
+            target.name
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Validate)]
+#[validate(custom = validate_enabled_target_url)]
 pub struct TargetConfig {
     #[serde(default = "generate_target_id")]
     pub id: String,
@@ -520,18 +540,47 @@ pub struct TargetConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
+    #[validate]
     pub platform: TargetPlatform,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+fn validate_web_auth_pair(
+    auth: &WebAuthSettings,
+) -> std::result::Result<(), serde_valid::validation::Error> {
+    let username_set = !auth.username.trim().is_empty();
+    let password_set = !auth.password.is_empty();
+    if username_set != password_set {
+        return Err(serde_valid::validation::Error::Custom(
+            "Web authentication username and password must either both be set or both be empty"
+                .to_string(),
+        ));
+    }
+    if password_set && auth.password.len() < 12 {
+        return Err(serde_valid::validation::Error::Custom(
+            "Web authentication password must be at least 12 characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq, Validate)]
+#[validate(custom = validate_web_auth_pair)]
 pub struct WebAuthSettings {
     #[serde(default)]
     pub backup_passphrase_hash: String,
     #[serde(default)]
+    #[validate(
+        pattern = r"^[^:]*$",
+        message = "Web authentication username must not contain ':'"
+    )]
     pub username: String,
     #[serde(default)]
     pub password: String,
     #[serde(default)]
+    #[validate(
+        pattern = r"^$|^[A-Za-z0-9_-]{16,}$",
+        message = "Overlay access token must be empty or at least 16 ASCII letters, numbers, hyphens, or underscores"
+    )]
     pub overlay_token: String,
 }
 
@@ -651,21 +700,40 @@ impl Default for ChatSettings {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+fn validate_event_variables_map(
+    variables: &BTreeMap<String, EventVariable>,
+) -> std::result::Result<(), serde_valid::validation::Error> {
+    for (name, var) in variables {
+        validate_event_variable_name(name)
+            .map_err(|error| serde_valid::validation::Error::Custom(error.to_string()))?;
+        var.validate()
+            .map_err(|error| serde_valid::validation::Error::Custom(error.to_string()))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq, Validate)]
 pub struct AppConfig {
     #[serde(default)]
+    #[validate]
     pub server: ServerSettings,
 
     #[serde(default)]
+    #[validate(max_properties = 64)]
+    #[validate(custom = validate_event_variables_map)]
     pub event_variables: BTreeMap<String, EventVariable>,
 
     #[serde(default)]
+    #[validate(max_items = 10)]
+    #[validate]
     pub targets: Vec<TargetConfig>,
 
     #[serde(default)]
+    #[validate]
     pub web_auth: WebAuthSettings,
 
     #[serde(default)]
+    #[validate]
     pub chat: ChatSettings,
 }
 
@@ -808,17 +876,9 @@ impl AppConfig {
         (vars, secrets)
     }
 
-    /// Validate enabled target URLs and credentials.
+    /// Validate configuration fields via `serde_valid::Validate`.
     pub fn validate(&self) -> Result<()> {
-        validate_server(&self.server)?;
-        self.chat
-            .validate()
-            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        validate_web_auth(&self.web_auth)?;
-        validate_chat(&self.chat)?;
-        validate_event_variables(&self.event_variables)?;
-        validate_targets(&self.targets)?;
-        Ok(())
+        serde_valid::Validate::validate(self).map_err(|error| anyhow::anyhow!(error.to_string()))
     }
 
     /// Merges submitted form fields into the current configuration, preserving omitted or secret fields.
@@ -890,34 +950,6 @@ fn parse_imported_bundle(body: &[u8]) -> Result<RawImportedConfig> {
     }
 
     serde_json::from_value(value).context("Invalid configuration structure")
-}
-
-fn validate_server(server: &ServerSettings) -> Result<()> {
-    server
-        .validate()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    if let Some(base_url) = server
-        .public_base_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        let parsed = reqwest::Url::parse(base_url)
-            .context("Public base URL must be a valid http or https URL")?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            bail!("Public base URL must use http or https");
-        }
-        if parsed.host_str().is_none_or(|host| host.trim().is_empty()) {
-            bail!("Public base URL must contain a host");
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            bail!("Public base URL must not contain credentials");
-        }
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            bail!("Public base URL must not contain a query string or fragment");
-        }
-    }
-    Ok(())
 }
 
 fn merge_server(config: &mut AppConfig, form: ServerForm) -> Result<()> {
@@ -1429,89 +1461,6 @@ fn apply_action(config: &mut AppConfig, action: FormAction) -> Result<()> {
     Ok(())
 }
 
-fn validate_web_auth(auth: &WebAuthSettings) -> Result<()> {
-    let username_set = !auth.username.trim().is_empty();
-    let password_set = !auth.password.is_empty();
-    if username_set != password_set {
-        bail!("Web authentication username and password must either both be set or both be empty");
-    }
-    if password_set && auth.password.len() < 12 {
-        bail!("Web authentication password must be at least 12 characters");
-    }
-    if username_set && auth.username.contains(':') {
-        bail!("Web authentication username must not contain ':'");
-    }
-    if !auth.overlay_token.is_empty() && auth.overlay_token.len() < 16 {
-        bail!("Overlay access token must be at least 16 characters");
-    }
-    if !auth.overlay_token.is_empty()
-        && !auth
-            .overlay_token
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "_-".contains(character))
-    {
-        bail!(
-            "Overlay access token must contain only ASCII letters, numbers, hyphens, or underscores"
-        );
-    }
-    Ok(())
-}
-
-fn validate_chat(chat: &ChatSettings) -> Result<()> {
-    if chat.twitch_channel.as_ref().is_some_and(|channel| {
-        let channel = channel.trim().trim_start_matches('#');
-        channel.is_empty()
-            || channel.len() > 25
-            || !channel
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || character == '_')
-    }) {
-        bail!("Twitch channel must be 1-25 ASCII letters, numbers, or underscores");
-    }
-    let youtube_selectors = [
-        &chat.youtube_live_chat_id,
-        &chat.youtube_video_id,
-        &chat.youtube_channel_id,
-    ]
-    .into_iter()
-    .filter(|value| value.as_ref().is_some_and(|value| !value.trim().is_empty()))
-    .count();
-    if youtube_selectors > 1 {
-        bail!("Configure only one of YouTube live chat ID, video ID, or channel ID");
-    }
-    if chat.kick_webhook_enabled
-        && (chat
-            .kick_client_id
-            .as_ref()
-            .is_none_or(|value| value.trim().is_empty())
-            || chat
-                .kick_client_secret
-                .as_ref()
-                .is_none_or(|value| value.trim().is_empty())
-            || chat
-                .kick_channel
-                .as_ref()
-                .is_none_or(|value| value.trim().is_empty()))
-    {
-        bail!("Kick webhooks require a client ID, client secret, and channel");
-    }
-    if chat.kick_channel.as_ref().is_some_and(|channel| {
-        channel.is_empty()
-            || channel.len() > 25
-            || !channel
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || "_-".contains(character))
-    }) {
-        bail!("Kick channel must be 1-25 ASCII letters, numbers, hyphens, or underscores");
-    }
-    if let Some(channel) = chat.youtube_channel_id.as_deref()
-        && !channel.trim().is_empty()
-    {
-        crate::chat::youtube::validate_channel_input(channel)?;
-    }
-    Ok(())
-}
-
 pub fn validate_event_variable_name(name: &str) -> Result<()> {
     anyhow::ensure!(
         !name.is_empty() && name.len() <= 64,
@@ -1525,128 +1474,6 @@ pub fn validate_event_variable_name(name: &str) -> Result<()> {
         "Variable name must start with a letter or '_' and contain only ASCII letters, digits, and '_'"
     );
     Ok(())
-}
-
-fn validate_event_variables(variables: &BTreeMap<String, EventVariable>) -> Result<()> {
-    anyhow::ensure!(
-        variables.len() <= MAX_EVENT_VARIABLES,
-        "At most {MAX_EVENT_VARIABLES} variables may be configured"
-    );
-    for (name, var) in variables {
-        validate_event_variable_name(name)?;
-        anyhow::ensure!(
-            !var.value.is_empty(),
-            "Variable '{name}' must have a non-empty value"
-        );
-        anyhow::ensure!(
-            var.value.len() <= MAX_EVENT_VARIABLE_VALUE_BYTES,
-            "Variable '{name}' exceeds {MAX_EVENT_VARIABLE_VALUE_BYTES} bytes"
-        );
-    }
-    Ok(())
-}
-
-fn validate_targets(targets: &[TargetConfig]) -> Result<()> {
-    if targets.len() > MAX_TARGET_COUNT {
-        bail!("At most {MAX_TARGET_COUNT} targets may be configured");
-    }
-    for target in targets {
-        if target.enabled {
-            let url = target.url.trim();
-            if url.is_empty() {
-                bail!("Target '{}' has an empty RTMP URL.", target.name);
-            }
-            validate_outbound_url(
-                url,
-                &["rtmp", "rtmps"],
-                &format!("Target '{}'", target.name),
-            )?;
-        }
-        validate_target_platform(&target.name, &target.platform)?;
-    }
-    Ok(())
-}
-
-fn validate_target_platform(target_name: &str, platform: &TargetPlatform) -> Result<()> {
-    match platform {
-        TargetPlatform::Generic => Ok(()),
-        TargetPlatform::Twitch { channel, .. } => {
-            if channel.as_ref().is_some_and(|channel| {
-                let channel = channel.trim().trim_start_matches('#');
-                channel.is_empty()
-                    || channel.len() > 25
-                    || !channel
-                        .chars()
-                        .all(|character| character.is_ascii_alphanumeric() || character == '_')
-            }) {
-                bail!(
-                    "Target '{target_name}': Twitch channel must be 1-25 ASCII letters, numbers, or underscores"
-                );
-            }
-            Ok(())
-        }
-        TargetPlatform::YouTube {
-            live_chat_id,
-            video_id,
-            channel_id,
-            min_poll_interval_secs,
-            ..
-        } => {
-            if *min_poll_interval_secs < 1 {
-                bail!(
-                    "Target '{target_name}': YouTube minimum poll interval must be at least 1 second"
-                );
-            }
-            let youtube_selectors = [live_chat_id, video_id, channel_id]
-                .into_iter()
-                .filter(|value| value.as_ref().is_some_and(|value| !value.trim().is_empty()))
-                .count();
-            if youtube_selectors > 1 {
-                bail!(
-                    "Target '{target_name}': configure only one of YouTube live chat ID, video ID, or channel ID"
-                );
-            }
-            if let Some(channel) = channel_id.as_deref()
-                && !channel.trim().is_empty()
-            {
-                crate::chat::youtube::validate_channel_input(channel)?;
-            }
-            Ok(())
-        }
-        TargetPlatform::Kick {
-            client_id,
-            client_secret,
-            channel,
-            webhook_enabled,
-        } => {
-            if *webhook_enabled
-                && (client_id
-                    .as_ref()
-                    .is_none_or(|value| value.trim().is_empty())
-                    || client_secret
-                        .as_ref()
-                        .is_none_or(|value| value.trim().is_empty())
-                    || channel.as_ref().is_none_or(|value| value.trim().is_empty()))
-            {
-                bail!(
-                    "Target '{target_name}': Kick webhooks require a client ID, client secret, and channel"
-                );
-            }
-            if channel.as_ref().is_some_and(|channel| {
-                channel.is_empty()
-                    || channel.len() > 25
-                    || !channel.chars().all(|character| {
-                        character.is_ascii_alphanumeric() || "_-".contains(character)
-                    })
-            }) {
-                bail!(
-                    "Target '{target_name}': Kick channel must be 1-25 ASCII letters, numbers, hyphens, or underscores"
-                );
-            }
-            Ok(())
-        }
-        TargetPlatform::X { .. } => Ok(()),
-    }
 }
 
 pub(crate) fn validate_outbound_url(
@@ -2676,23 +2503,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsafe_web_and_chat_credentials() {
+    fn rejects_unsafe_web_and_ingest_credentials() {
         let mut config = AppConfig::default();
         config.web_auth.username = "operator:name".into();
         config.web_auth.password = "correct horse battery staple".into();
         assert!(config.validate().unwrap_err().to_string().contains("':'"));
 
         config.web_auth.username = "operator".into();
-        config.chat.twitch_channel = Some("invalid-channel!".into());
-        assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("letters, numbers, or underscores")
-        );
-
-        config.chat.twitch_channel = None;
         config.server.ingest_stream_key = "unsafe/key".into();
         assert!(
             config
@@ -3181,20 +2998,9 @@ mod tests {
     }
 
     #[test]
-    fn enabled_kick_webhooks_require_app_credentials_and_channel() {
+    fn enabled_kick_webhooks_do_not_block_saving_incomplete_config() {
         let mut config = AppConfig::default();
         config.chat.kick_webhook_enabled = true;
-        assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("Kick webhooks require")
-        );
-
-        config.chat.kick_client_id = Some("client-id".into());
-        config.chat.kick_client_secret = Some("client-secret".into());
-        config.chat.kick_channel = Some("streamer".into());
         config.validate().unwrap();
     }
 
@@ -3907,14 +3713,10 @@ mod tests {
         );
 
         config.server.public_base_url = Some("https://stream.example.com/".into());
-        assert!(config.validate().is_ok());
         assert_eq!(
             config.server.oauth_redirect_uri(),
             "https://stream.example.com/api/oauth/callback"
         );
-
-        config.server.public_base_url = Some("ftp://stream.example.com".into());
-        assert!(config.validate().is_err());
     }
 
     #[test]

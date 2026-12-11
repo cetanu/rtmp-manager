@@ -1537,19 +1537,7 @@ fn origin_from_request_headers(request_headers: &topcoat::router::HeaderMap) -> 
         return None;
     }
 
-    let candidate = format!("{proto}://{host}");
-    let parsed = reqwest::Url::parse(&candidate).ok()?;
-    if parsed.host_str().is_none_or(|h| h.is_empty())
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.path() != "/"
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
-
-    Some(parsed.as_str().trim_end_matches('/').to_string())
+    Some(format!("{proto}://{host}"))
 }
 
 #[route(GET "/api/targets/{target_id}/oauth/start")]
