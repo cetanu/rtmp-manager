@@ -4,6 +4,8 @@ pub mod config;
 pub mod db;
 pub mod log_buffer;
 pub mod metrics;
+pub mod oauth;
+pub mod platforms;
 pub mod server;
 pub mod telemetry;
 pub mod util;

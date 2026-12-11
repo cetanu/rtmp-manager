@@ -54,3 +54,8 @@ snapshot_name = "0009_snapshot.toml"
 id = 5241109950472058709
 name = "0010_add_automation_media_etag.sql"
 snapshot_name = "0010_snapshot.toml"
+
+[[migrations]]
+id = 6254041675365445646
+name = "0011_add_oauth_tokens.sql"
+snapshot_name = "0011_snapshot.toml"

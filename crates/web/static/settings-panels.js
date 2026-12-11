@@ -49,3 +49,70 @@ class SettingsPanels extends HTMLElement {
 }
 
 customElements.define("rtmp-settings-panels", SettingsPanels);
+
+// Progressive enhancement: submit #configForm via fetch to avoid full-page reloads.
+document.addEventListener("submit", async (event) => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement) || form.id !== "configForm") return;
+
+  const submitter = event.submitter;
+  event.preventDefault();
+
+  const originalText = submitter instanceof HTMLButtonElement ? submitter.textContent : null;
+  if (submitter instanceof HTMLButtonElement) {
+    submitter.disabled = true;
+    submitter.textContent = "Saving...";
+  }
+
+  try {
+    const formData = submitter ? new FormData(form, submitter) : new FormData(form);
+    const body = new URLSearchParams();
+    for (const [key, value] of formData.entries()) {
+      if (typeof value === "string") body.append(key, value);
+    }
+
+    const action = submitter?.getAttribute("formaction") || form.getAttribute("action") || "/api/config";
+    const response = await fetch(action, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Requested-With": "fetch",
+      },
+      body: body.toString(),
+    });
+
+    if (!response.ok) {
+      const text = (await response.text()).trim();
+      const message = text || `Failed to save configuration (HTTP ${response.status})`;
+      if (typeof window.showError === "function") {
+        window.showError(message);
+      }
+      return;
+    }
+
+    // Clear password fields so freshly saved secrets aren't left in DOM inputs.
+    for (const input of form.querySelectorAll('input[type="password"]')) {
+      input.value = "";
+    }
+
+    if (submitter instanceof HTMLButtonElement && originalText !== null) {
+      submitter.textContent = "Saved";
+      setTimeout(() => {
+        if (submitter.isConnected) {
+          submitter.textContent = originalText;
+        }
+      }, 1500);
+    }
+  } catch (err) {
+    if (typeof window.showError === "function") {
+      window.showError(err?.message || "Network error while saving configuration");
+    }
+  } finally {
+    if (submitter instanceof HTMLButtonElement) {
+      submitter.disabled = false;
+      if (submitter.textContent === "Saving..." && originalText !== null) {
+        submitter.textContent = originalText;
+      }
+    }
+  }
+});

@@ -36,6 +36,9 @@ pub struct ServerSettings {
     #[serde(default = "default_api_listen")]
     pub api_listen: SocketAddr,
 
+    #[serde(default)]
+    pub public_base_url: Option<String>,
+
     #[serde(default = "default_test_stream_duration_secs")]
     #[validate(minimum = 1)]
     #[validate(maximum = MAX_TEST_STREAM_DURATION_SECS)]
@@ -89,6 +92,7 @@ impl Default for ServerSettings {
             srt_listen: default_srt_listen(),
             srt_enabled: default_srt_enabled(),
             api_listen: default_api_listen(),
+            public_base_url: None,
             test_stream_duration_secs: default_test_stream_duration_secs(),
             ingest_stream_key: String::new(),
             telemetry_enabled: true,
@@ -99,8 +103,414 @@ impl Default for ServerSettings {
     }
 }
 
+impl ServerSettings {
+    /// Returns the base URL used to construct OAuth redirect URIs.
+    pub fn effective_public_base_url(&self) -> String {
+        if let Some(url) = self
+            .public_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            url.trim_end_matches('/').to_string()
+        } else {
+            format!("http://localhost:{}", self.api_listen.port())
+        }
+    }
+
+    /// Returns the exact OAuth callback URL to register with platform developer portals.
+    pub fn oauth_redirect_uri(&self) -> String {
+        format!("{}/api/oauth/callback", self.effective_public_base_url())
+    }
+}
+
+pub fn generate_target_id() -> String {
+    let mut bytes = [0_u8; 16];
+    let _ = aws_lc_rs::rand::fill(&mut bytes);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetPlatformKind {
+    #[default]
+    Generic,
+    Twitch,
+    #[serde(rename = "youtube", alias = "you_tube")]
+    YouTube,
+    Kick,
+    X,
+}
+
+impl TargetPlatformKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Twitch => "twitch",
+            Self::YouTube => "youtube",
+            Self::Kick => "kick",
+            Self::X => "x",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Generic => "Generic RTMP",
+            Self::Twitch => "Twitch",
+            Self::YouTube => "YouTube",
+            Self::Kick => "Kick",
+            Self::X => "X Live",
+        }
+    }
+
+    pub fn default_target_name(self) -> &'static str {
+        match self {
+            Self::Generic => "New Target",
+            Self::Twitch => "Twitch",
+            Self::YouTube => "YouTube Live",
+            Self::Kick => "Kick",
+            Self::X => "X Live",
+        }
+    }
+
+    pub fn default_rtmp_url(self) -> &'static str {
+        match self {
+            Self::Generic => "",
+            Self::Twitch => "rtmp://live.twitch.tv/app/",
+            Self::YouTube => "rtmp://a.rtmp.youtube.com/live2/",
+            Self::Kick => "",
+            Self::X => "",
+        }
+    }
+
+    pub fn rtmp_url_placeholder(self) -> &'static str {
+        match self {
+            Self::Generic => "rtmp://example.com/live",
+            Self::Twitch => "rtmp://live.twitch.tv/app/",
+            Self::YouTube => "rtmp://a.rtmp.youtube.com/live2/",
+            Self::Kick => "rtmps://<ingest>.global-contribute.live-video.net/app/",
+            Self::X => "rtmp://<region>.pscp.tv:80/x",
+        }
+    }
+
+    pub fn public_url_placeholder(self) -> &'static str {
+        match self {
+            Self::Generic => "https://example.com/live",
+            Self::Twitch => "https://twitch.tv/<channel>",
+            Self::YouTube => "https://youtube.com/@<username>",
+            Self::Kick => "https://kick.com/<channel>",
+            Self::X => "https://x.com/<username>/live",
+        }
+    }
+
+    pub fn default_platform(self) -> TargetPlatform {
+        match self {
+            Self::Generic => TargetPlatform::Generic,
+            Self::Twitch => TargetPlatform::Twitch {
+                channel: None,
+                client_id: None,
+                client_secret: None,
+            },
+            Self::YouTube => TargetPlatform::YouTube {
+                client_id: None,
+                client_secret: None,
+                api_key: None,
+                live_chat_id: None,
+                video_id: None,
+                channel_id: None,
+                min_poll_interval_secs: default_youtube_min_poll_interval_secs(),
+                adaptive_polling: true,
+                polling_enabled: false,
+            },
+            Self::Kick => TargetPlatform::Kick {
+                client_id: None,
+                client_secret: None,
+                channel: None,
+                webhook_enabled: false,
+            },
+            Self::X => TargetPlatform::X {
+                api_key: None,
+                api_secret: None,
+                client_id: None,
+                client_secret: None,
+                webhook_enabled: false,
+            },
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "generic" => Some(Self::Generic),
+            "twitch" => Some(Self::Twitch),
+            "youtube" => Some(Self::YouTube),
+            "kick" => Some(Self::Kick),
+            "x" => Some(Self::X),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TargetPlatform {
+    #[default]
+    Generic,
+    Twitch {
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        client_secret: Option<String>,
+    },
+    #[serde(rename = "youtube", alias = "you_tube")]
+    YouTube {
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        client_secret: Option<String>,
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default)]
+        live_chat_id: Option<String>,
+        #[serde(default)]
+        video_id: Option<String>,
+        #[serde(default)]
+        channel_id: Option<String>,
+        #[serde(default = "default_youtube_min_poll_interval_secs")]
+        min_poll_interval_secs: u64,
+        #[serde(default = "default_true")]
+        adaptive_polling: bool,
+        #[serde(default)]
+        polling_enabled: bool,
+    },
+    Kick {
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        client_secret: Option<String>,
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        webhook_enabled: bool,
+    },
+    X {
+        #[serde(default)]
+        api_key: Option<String>,
+        #[serde(default)]
+        api_secret: Option<String>,
+        #[serde(default)]
+        client_id: Option<String>,
+        #[serde(default)]
+        client_secret: Option<String>,
+        #[serde(default)]
+        webhook_enabled: bool,
+    },
+}
+
+impl TargetPlatform {
+    pub fn kind(&self) -> TargetPlatformKind {
+        match self {
+            Self::Generic => TargetPlatformKind::Generic,
+            Self::Twitch { .. } => TargetPlatformKind::Twitch,
+            Self::YouTube { .. } => TargetPlatformKind::YouTube,
+            Self::Kick { .. } => TargetPlatformKind::Kick,
+            Self::X { .. } => TargetPlatformKind::X,
+        }
+    }
+
+    /// Derives a default public watch URL from platform-specific fields when available.
+    pub fn default_public_url(&self) -> Option<String> {
+        match self {
+            Self::Generic | Self::X { .. } => None,
+            Self::Twitch {
+                channel: Some(ch), ..
+            } => {
+                let ch = ch.trim().trim_start_matches('#');
+                (!ch.is_empty()).then(|| format!("https://twitch.tv/{ch}"))
+            }
+            Self::Kick {
+                channel: Some(ch), ..
+            } => {
+                let ch = ch.trim();
+                (!ch.is_empty()).then(|| format!("https://kick.com/{ch}"))
+            }
+            Self::YouTube {
+                video_id,
+                channel_id,
+                ..
+            } => {
+                if let Some(vid) = video_id.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                    return Some(format!("https://youtube.com/watch?v={vid}"));
+                }
+                let ch = channel_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())?;
+                if ch.starts_with("http://") || ch.starts_with("https://") {
+                    Some(ch.to_string())
+                } else if ch.starts_with('@') {
+                    Some(format!("https://youtube.com/{ch}"))
+                } else if ch.len() == 24 && ch.starts_with("UC") {
+                    Some(format!("https://youtube.com/channel/{ch}"))
+                } else {
+                    Some(format!("https://youtube.com/@{ch}"))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn redact(&mut self) {
+        match self {
+            Self::Generic => {}
+            Self::Twitch { client_secret, .. } => {
+                *client_secret = None;
+            }
+            Self::YouTube {
+                client_secret,
+                api_key,
+                ..
+            } => {
+                *client_secret = None;
+                *api_key = None;
+            }
+            Self::Kick { client_secret, .. } => {
+                *client_secret = None;
+            }
+            Self::X {
+                api_key,
+                api_secret,
+                client_id,
+                client_secret,
+                ..
+            } => {
+                *api_key = None;
+                *api_secret = None;
+                *client_id = None;
+                *client_secret = None;
+            }
+        }
+    }
+
+    pub fn restore_redacted_secrets_from(&mut self, current: &Self) {
+        match (self, current) {
+            (
+                Self::Twitch {
+                    client_secret: imported_secret,
+                    ..
+                },
+                Self::Twitch {
+                    client_secret: current_secret,
+                    ..
+                },
+            ) => {
+                if imported_secret.is_none() {
+                    *imported_secret = current_secret.clone();
+                }
+            }
+            (
+                Self::YouTube {
+                    client_secret: imported_secret,
+                    api_key: imported_api_key,
+                    ..
+                },
+                Self::YouTube {
+                    client_secret: current_secret,
+                    api_key: current_api_key,
+                    ..
+                },
+            ) => {
+                if imported_secret.is_none() {
+                    *imported_secret = current_secret.clone();
+                }
+                if imported_api_key.is_none() {
+                    *imported_api_key = current_api_key.clone();
+                }
+            }
+            (
+                Self::Kick {
+                    client_secret: imported_secret,
+                    ..
+                },
+                Self::Kick {
+                    client_secret: current_secret,
+                    ..
+                },
+            ) => {
+                if imported_secret.is_none() {
+                    *imported_secret = current_secret.clone();
+                }
+            }
+            (
+                Self::X {
+                    api_key: i_api_key,
+                    api_secret: i_api_secret,
+                    client_id: i_client_id,
+                    client_secret: i_client_secret,
+                    ..
+                },
+                Self::X {
+                    api_key: c_api_key,
+                    api_secret: c_api_secret,
+                    client_id: c_client_id,
+                    client_secret: c_client_secret,
+                    ..
+                },
+            ) => {
+                if i_api_key.is_none() {
+                    *i_api_key = c_api_key.clone();
+                }
+                if i_api_secret.is_none() {
+                    *i_api_secret = c_api_secret.clone();
+                }
+                if i_client_id.is_none() {
+                    *i_client_id = c_client_id.clone();
+                }
+                if i_client_secret.is_none() {
+                    *i_client_secret = c_client_secret.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn oauth_credentials(&self) -> Option<(&str, &str)> {
+        let (id, secret) = match self {
+            Self::Generic => return None,
+            Self::Twitch {
+                client_id,
+                client_secret,
+                ..
+            }
+            | Self::YouTube {
+                client_id,
+                client_secret,
+                ..
+            }
+            | Self::Kick {
+                client_id,
+                client_secret,
+                ..
+            }
+            | Self::X {
+                client_id,
+                client_secret,
+                ..
+            } => (client_id.as_deref()?, client_secret.as_deref()?),
+        };
+        let id = id.trim();
+        let secret = secret.trim();
+        (!id.is_empty() && !secret.is_empty()).then_some((id, secret))
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct TargetConfig {
+    #[serde(default = "generate_target_id")]
+    pub id: String,
     pub name: String,
     pub url: String,
     #[serde(default)]
@@ -109,6 +519,8 @@ pub struct TargetConfig {
     pub public_url: Option<String>,
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub platform: TargetPlatform,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq, Eq)]
@@ -302,6 +714,7 @@ impl AppConfig {
         }
         for target in &mut redacted.targets {
             target.stream_key.clear();
+            target.platform.redact();
         }
         redacted.web_auth.password.clear();
         redacted.web_auth.backup_passphrase_hash.clear();
@@ -314,6 +727,72 @@ impl AppConfig {
         redacted.chat.kick_client_id = None;
         redacted.chat.kick_client_secret = None;
         redacted
+    }
+
+    /// Finds a target by its stable ID.
+    pub fn find_target(&self, id: &str) -> Option<&TargetConfig> {
+        self.targets.iter().find(|target| target.id == id)
+    }
+
+    /// Resolves effective chat settings by overlaying typed target platform
+    /// configurations onto legacy `chat` fields.
+    pub fn effective_chat_settings(&self) -> ChatSettings {
+        let mut chat = self.chat.clone();
+
+        for target in &self.targets {
+            match &target.platform {
+                TargetPlatform::Generic => {}
+                TargetPlatform::Twitch { channel, .. } => {
+                    if channel.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                        chat.twitch_channel = channel.clone();
+                    }
+                }
+                TargetPlatform::YouTube {
+                    api_key,
+                    live_chat_id,
+                    video_id,
+                    channel_id,
+                    min_poll_interval_secs,
+                    adaptive_polling,
+                    polling_enabled,
+                    ..
+                } => {
+                    chat.youtube_api_key = api_key.clone().or(chat.youtube_api_key);
+                    chat.youtube_live_chat_id = live_chat_id.clone();
+                    chat.youtube_video_id = video_id.clone();
+                    chat.youtube_channel_id = channel_id.clone();
+                    chat.youtube_min_poll_interval_secs = *min_poll_interval_secs;
+                    chat.youtube_adaptive_polling = *adaptive_polling;
+                    chat.youtube_polling_enabled = *polling_enabled;
+                }
+                TargetPlatform::Kick {
+                    client_id,
+                    client_secret,
+                    channel,
+                    webhook_enabled,
+                } => {
+                    chat.kick_client_id = client_id.clone();
+                    chat.kick_client_secret = client_secret.clone();
+                    chat.kick_channel = channel.clone();
+                    chat.kick_webhook_enabled = *webhook_enabled;
+                }
+                TargetPlatform::X {
+                    api_key,
+                    api_secret,
+                    client_id,
+                    client_secret,
+                    webhook_enabled,
+                } => {
+                    chat.x_api_key = api_key.clone();
+                    chat.x_api_secret = api_secret.clone();
+                    chat.x_client_id = client_id.clone();
+                    chat.x_client_secret = client_secret.clone();
+                    chat.x_webhook_enabled = *webhook_enabled;
+                }
+            }
+        }
+
+        chat
     }
 
     pub fn split_event_variables(&self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
@@ -416,7 +895,29 @@ fn parse_imported_bundle(body: &[u8]) -> Result<RawImportedConfig> {
 fn validate_server(server: &ServerSettings) -> Result<()> {
     server
         .validate()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if let Some(base_url) = server
+        .public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let parsed = reqwest::Url::parse(base_url)
+            .context("Public base URL must be a valid http or https URL")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("Public base URL must use http or https");
+        }
+        if parsed.host_str().is_none_or(|host| host.trim().is_empty()) {
+            bail!("Public base URL must contain a host");
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("Public base URL must not contain credentials");
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            bail!("Public base URL must not contain a query string or fragment");
+        }
+    }
+    Ok(())
 }
 
 fn merge_server(config: &mut AppConfig, form: ServerForm) -> Result<()> {
@@ -425,6 +926,10 @@ fn merge_server(config: &mut AppConfig, form: ServerForm) -> Result<()> {
         srt_listen: parse_address(form.srt_listen, config.server.srt_listen, "SRT listen")?,
         srt_enabled: form.srt_enabled,
         api_listen: parse_address(form.api_listen, config.server.api_listen, "API listen")?,
+        public_base_url: match form.public_base_url {
+            Some(value) => non_empty(Some(value)).map(|v| v.trim_end_matches('/').to_string()),
+            None => config.server.public_base_url.clone(),
+        },
         test_stream_duration_secs: form
             .test_stream_duration_secs
             .unwrap_or(config.server.test_stream_duration_secs),
@@ -649,6 +1154,172 @@ fn merge_chat(config: &mut AppConfig, form: ChatForm) {
     };
 }
 
+fn merge_target_platform(current: &TargetPlatform, form: TargetFormPlatform) -> TargetPlatform {
+    let kind = form.platform_type.unwrap_or_else(|| current.kind());
+    match kind {
+        TargetPlatformKind::Generic => TargetPlatform::Generic,
+        TargetPlatformKind::Twitch => {
+            let (cur_channel, cur_client_id, cur_client_secret) = match current {
+                TargetPlatform::Twitch {
+                    channel,
+                    client_id,
+                    client_secret,
+                } => (channel.clone(), client_id.clone(), client_secret.clone()),
+                _ => (None, None, None),
+            };
+            TargetPlatform::Twitch {
+                channel: match form.channel {
+                    Some(v) => {
+                        non_empty(Some(v)).map(|c| c.trim_start_matches('#').to_ascii_lowercase())
+                    }
+                    None => cur_channel,
+                },
+                client_id: match form.client_id {
+                    Some(v) => non_empty(Some(v)),
+                    None => cur_client_id,
+                },
+                client_secret: updated_secret(
+                    form.client_secret,
+                    form.clear_client_secret,
+                    cur_client_secret,
+                ),
+            }
+        }
+        TargetPlatformKind::YouTube => {
+            let (
+                cur_client_id,
+                cur_client_secret,
+                cur_api_key,
+                cur_live_chat_id,
+                cur_video_id,
+                cur_channel_id,
+                cur_min_poll,
+                cur_polling,
+            ) = match current {
+                TargetPlatform::YouTube {
+                    client_id,
+                    client_secret,
+                    api_key,
+                    live_chat_id,
+                    video_id,
+                    channel_id,
+                    min_poll_interval_secs,
+                    polling_enabled,
+                    ..
+                } => (
+                    client_id.clone(),
+                    client_secret.clone(),
+                    api_key.clone(),
+                    live_chat_id.clone(),
+                    video_id.clone(),
+                    channel_id.clone(),
+                    *min_poll_interval_secs,
+                    *polling_enabled,
+                ),
+                _ => (
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    default_youtube_min_poll_interval_secs(),
+                    false,
+                ),
+            };
+            TargetPlatform::YouTube {
+                client_id: match form.client_id {
+                    Some(v) => non_empty(Some(v)),
+                    None => cur_client_id,
+                },
+                client_secret: updated_secret(
+                    form.client_secret,
+                    form.clear_client_secret,
+                    cur_client_secret,
+                ),
+                api_key: updated_secret(form.api_key, form.clear_api_key, cur_api_key),
+                live_chat_id: match form.live_chat_id {
+                    Some(v) => non_empty(Some(v)),
+                    None => cur_live_chat_id,
+                },
+                video_id: match form.video_id {
+                    Some(v) => non_empty(Some(v)),
+                    None => cur_video_id,
+                },
+                channel_id: match form.channel_id {
+                    Some(v) => non_empty(Some(v)),
+                    None => cur_channel_id,
+                },
+                min_poll_interval_secs: form.min_poll_interval_secs.unwrap_or(cur_min_poll),
+                adaptive_polling: form.adaptive_polling,
+                polling_enabled: form.polling_enabled.unwrap_or(cur_polling),
+            }
+        }
+        TargetPlatformKind::Kick => {
+            let (cur_client_id, cur_client_secret, cur_channel, cur_webhook) = match current {
+                TargetPlatform::Kick {
+                    client_id,
+                    client_secret,
+                    channel,
+                    webhook_enabled,
+                } => (
+                    client_id.clone(),
+                    client_secret.clone(),
+                    channel.clone(),
+                    *webhook_enabled,
+                ),
+                _ => (None, None, None, false),
+            };
+            TargetPlatform::Kick {
+                client_id: match form.client_id {
+                    Some(v) => non_empty(Some(v)),
+                    None => cur_client_id,
+                },
+                client_secret: updated_secret(
+                    form.client_secret,
+                    form.clear_client_secret,
+                    cur_client_secret,
+                ),
+                channel: match form.channel {
+                    Some(v) => non_empty(Some(v)).map(|c| c.trim().to_ascii_lowercase()),
+                    None => cur_channel,
+                },
+                webhook_enabled: form.webhook_enabled.unwrap_or(cur_webhook),
+            }
+        }
+        TargetPlatformKind::X => {
+            let (cur_api_key, cur_api_secret, cur_client_id, cur_client_secret, cur_webhook) =
+                match current {
+                    TargetPlatform::X {
+                        api_key,
+                        api_secret,
+                        client_id,
+                        client_secret,
+                        webhook_enabled,
+                    } => (
+                        api_key.clone(),
+                        api_secret.clone(),
+                        client_id.clone(),
+                        client_secret.clone(),
+                        *webhook_enabled,
+                    ),
+                    _ => (None, None, None, None, false),
+                };
+            TargetPlatform::X {
+                api_key: updated_secret(form.api_key, form.clear_api_key, cur_api_key),
+                api_secret: updated_secret(form.api_secret, form.clear_api_secret, cur_api_secret),
+                client_id: updated_secret(form.client_id, form.clear_client_id, cur_client_id),
+                client_secret: updated_secret(
+                    form.client_secret,
+                    form.clear_client_secret,
+                    cur_client_secret,
+                ),
+                webhook_enabled: form.webhook_enabled.unwrap_or(cur_webhook),
+            }
+        }
+    }
+}
+
 fn merge_targets(config: &mut AppConfig, forms: Vec<TargetForm>) -> Result<()> {
     let mut submitted_indices = std::collections::HashSet::new();
     anyhow::ensure!(
@@ -664,13 +1335,50 @@ fn merge_targets(config: &mut AppConfig, forms: Vec<TargetForm>) -> Result<()> {
                 .targets
                 .get(target.original_index)
                 .with_context(|| format!("Target {} no longer exists", target.original_index))?;
+            let platform = merge_target_platform(&current.platform, target.platform);
+            let kind = platform.kind();
+            let name = {
+                let trimmed = target.name.trim();
+                if trimmed.is_empty() && kind != TargetPlatformKind::Generic {
+                    kind.default_target_name().to_string()
+                } else {
+                    target.name
+                }
+            };
+            let url = {
+                let trimmed = target.url.trim();
+                if trimmed.is_empty() {
+                    kind.default_rtmp_url().to_string()
+                } else {
+                    target.url
+                }
+            };
+            let previous_derived = current.platform.default_public_url();
+            let next_derived = platform.default_public_url();
+            let submitted_public_url = non_empty(target.public_url);
+            let public_url = match submitted_public_url {
+                None => next_derived,
+                Some(ref submitted)
+                    if previous_derived.as_deref() == Some(submitted.as_str())
+                        && next_derived.is_some() =>
+                {
+                    next_derived
+                }
+                some => some,
+            };
             Ok(TargetConfig {
-                name: target.name,
-                url: target.url,
+                id: if current.id.is_empty() {
+                    generate_target_id()
+                } else {
+                    current.id.clone()
+                },
+                name,
+                url,
                 stream_key: non_empty(target.stream_key)
                     .unwrap_or_else(|| current.stream_key.clone()),
-                public_url: non_empty(target.public_url),
+                public_url,
                 enabled: target.enabled,
+                platform,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -679,12 +1387,14 @@ fn merge_targets(config: &mut AppConfig, forms: Vec<TargetForm>) -> Result<()> {
 
 fn apply_action(config: &mut AppConfig, action: FormAction) -> Result<()> {
     match action {
-        FormAction::AddTarget => config.targets.push(TargetConfig {
-            name: "New Target".to_string(),
-            url: "".to_string(),
+        FormAction::AddTarget(kind) => config.targets.push(TargetConfig {
+            id: generate_target_id(),
+            name: kind.default_target_name().to_string(),
+            url: kind.default_rtmp_url().to_string(),
             stream_key: "".to_string(),
             public_url: None,
             enabled: false,
+            platform: kind.default_platform(),
         }),
         FormAction::RemoveTarget(index) => {
             anyhow::ensure!(
@@ -819,18 +1529,103 @@ fn validate_targets(targets: &[TargetConfig]) -> Result<()> {
     if targets.len() > MAX_TARGET_COUNT {
         bail!("At most {MAX_TARGET_COUNT} targets may be configured");
     }
-    for target in targets.iter().filter(|target| target.enabled) {
-        let url = target.url.trim();
-        if url.is_empty() {
-            bail!("Target '{}' has an empty RTMP URL.", target.name);
+    for target in targets {
+        if target.enabled {
+            let url = target.url.trim();
+            if url.is_empty() {
+                bail!("Target '{}' has an empty RTMP URL.", target.name);
+            }
+            validate_outbound_url(
+                url,
+                &["rtmp", "rtmps"],
+                &format!("Target '{}'", target.name),
+            )?;
         }
-        validate_outbound_url(
-            url,
-            &["rtmp", "rtmps"],
-            &format!("Target '{}'", target.name),
-        )?;
+        validate_target_platform(&target.name, &target.platform)?;
     }
     Ok(())
+}
+
+fn validate_target_platform(target_name: &str, platform: &TargetPlatform) -> Result<()> {
+    match platform {
+        TargetPlatform::Generic => Ok(()),
+        TargetPlatform::Twitch { channel, .. } => {
+            if channel.as_ref().is_some_and(|channel| {
+                let channel = channel.trim().trim_start_matches('#');
+                channel.is_empty()
+                    || channel.len() > 25
+                    || !channel
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+            }) {
+                bail!(
+                    "Target '{target_name}': Twitch channel must be 1-25 ASCII letters, numbers, or underscores"
+                );
+            }
+            Ok(())
+        }
+        TargetPlatform::YouTube {
+            live_chat_id,
+            video_id,
+            channel_id,
+            min_poll_interval_secs,
+            ..
+        } => {
+            if *min_poll_interval_secs < 1 {
+                bail!(
+                    "Target '{target_name}': YouTube minimum poll interval must be at least 1 second"
+                );
+            }
+            let youtube_selectors = [live_chat_id, video_id, channel_id]
+                .into_iter()
+                .filter(|value| value.as_ref().is_some_and(|value| !value.trim().is_empty()))
+                .count();
+            if youtube_selectors > 1 {
+                bail!(
+                    "Target '{target_name}': configure only one of YouTube live chat ID, video ID, or channel ID"
+                );
+            }
+            if let Some(channel) = channel_id.as_deref()
+                && !channel.trim().is_empty()
+            {
+                crate::chat::youtube::validate_channel_input(channel)?;
+            }
+            Ok(())
+        }
+        TargetPlatform::Kick {
+            client_id,
+            client_secret,
+            channel,
+            webhook_enabled,
+        } => {
+            if *webhook_enabled
+                && (client_id
+                    .as_ref()
+                    .is_none_or(|value| value.trim().is_empty())
+                    || client_secret
+                        .as_ref()
+                        .is_none_or(|value| value.trim().is_empty())
+                    || channel.as_ref().is_none_or(|value| value.trim().is_empty()))
+            {
+                bail!(
+                    "Target '{target_name}': Kick webhooks require a client ID, client secret, and channel"
+                );
+            }
+            if channel.as_ref().is_some_and(|channel| {
+                channel.is_empty()
+                    || channel.len() > 25
+                    || !channel.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || "_-".contains(character)
+                    })
+            }) {
+                bail!(
+                    "Target '{target_name}': Kick channel must be 1-25 ASCII letters, numbers, hyphens, or underscores"
+                );
+            }
+            Ok(())
+        }
+        TargetPlatform::X { .. } => Ok(()),
+    }
 }
 
 pub(crate) fn validate_outbound_url(
@@ -947,6 +1742,7 @@ pub struct ServerForm {
     #[serde(default)]
     pub srt_enabled: bool,
     pub api_listen: Option<String>,
+    pub public_base_url: Option<String>,
     pub test_stream_duration_secs: Option<u64>,
     pub ingest_stream_key: Option<String>,
     #[serde(default)]
@@ -1015,6 +1811,33 @@ pub struct ChatForm {
     pub poll_results_seconds: Option<u64>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct TargetFormPlatform {
+    #[serde(rename = "type")]
+    pub platform_type: Option<TargetPlatformKind>,
+    pub channel: Option<String>,
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub clear_client_id: bool,
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub clear_client_secret: bool,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    pub api_secret: Option<String>,
+    #[serde(default)]
+    pub clear_api_secret: bool,
+    pub live_chat_id: Option<String>,
+    pub video_id: Option<String>,
+    pub channel_id: Option<String>,
+    pub min_poll_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub adaptive_polling: bool,
+    pub polling_enabled: Option<bool>,
+    pub webhook_enabled: Option<bool>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct TargetForm {
     pub original_index: usize,
@@ -1025,12 +1848,14 @@ pub struct TargetForm {
     pub public_url: Option<String>,
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub platform: TargetFormPlatform,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormAction {
     Save,
-    AddTarget,
+    AddTarget(TargetPlatformKind),
     RemoveTarget(usize),
 }
 
@@ -1042,8 +1867,13 @@ impl<'de> Deserialize<'de> for FormAction {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
             "save" => Ok(Self::Save),
-            "add_target" => Ok(Self::AddTarget),
+            "add_target" => Ok(Self::AddTarget(TargetPlatformKind::Generic)),
             _ => {
+                if let Some(kind) = value.strip_prefix("add_target:") {
+                    let kind = TargetPlatformKind::parse(kind)
+                        .ok_or_else(|| serde::de::Error::custom("unknown target platform"))?;
+                    return Ok(Self::AddTarget(kind));
+                }
                 let index = value
                     .strip_prefix("remove_target:")
                     .ok_or_else(|| serde::de::Error::custom("unknown form action"))?
@@ -1073,7 +1903,7 @@ impl ConfigForm {
             && self.targets.is_none()
             && !matches!(
                 self.action,
-                Some(FormAction::AddTarget | FormAction::RemoveTarget(_))
+                Some(FormAction::AddTarget(_) | FormAction::RemoveTarget(_))
             )
     }
 }
@@ -1364,24 +2194,63 @@ impl ConfigHandle {
     }
 
     pub async fn set_youtube_polling(&self, enabled: bool) -> Result<(Arc<AppConfig>, bool, bool)> {
-        self.set_chat_flag(enabled, |chat, enabled| {
-            chat.youtube_polling_enabled = enabled;
-        })
-        .await
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let mut updated_target = false;
+        for target in &mut updated.targets {
+            if let TargetPlatform::YouTube {
+                polling_enabled, ..
+            } = &mut target.platform
+            {
+                *polling_enabled = enabled;
+                updated_target = true;
+            }
+        }
+        if !updated_target {
+            updated.chat.youtube_polling_enabled = enabled;
+        }
+        self.save_updated(current_config, updated).await
     }
 
     pub async fn set_x_webhook(&self, enabled: bool) -> Result<(Arc<AppConfig>, bool, bool)> {
-        self.set_chat_flag(enabled, |chat, enabled| {
-            chat.x_webhook_enabled = enabled;
-        })
-        .await
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let mut updated_target = false;
+        for target in &mut updated.targets {
+            if let TargetPlatform::X {
+                webhook_enabled, ..
+            } = &mut target.platform
+            {
+                *webhook_enabled = enabled;
+                updated_target = true;
+            }
+        }
+        if !updated_target {
+            updated.chat.x_webhook_enabled = enabled;
+        }
+        self.save_updated(current_config, updated).await
     }
 
     pub async fn set_kick_webhook(&self, enabled: bool) -> Result<(Arc<AppConfig>, bool, bool)> {
-        self.set_chat_flag(enabled, |chat, enabled| {
-            chat.kick_webhook_enabled = enabled;
-        })
-        .await
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let mut updated_target = false;
+        for target in &mut updated.targets {
+            if let TargetPlatform::Kick {
+                webhook_enabled, ..
+            } = &mut target.platform
+            {
+                *webhook_enabled = enabled;
+                updated_target = true;
+            }
+        }
+        if !updated_target {
+            updated.chat.kick_webhook_enabled = enabled;
+        }
+        self.save_updated(current_config, updated).await
     }
 
     pub async fn set_target_enabled(
@@ -1408,6 +2277,163 @@ impl ConfigHandle {
         self.save_updated(current_config, updated).await
     }
 
+    /// Toggles chat ingestion (YouTube polling, Kick webhook, or X webhook) on a specific target.
+    pub async fn set_target_chat_ingest(
+        &self,
+        target_id: &str,
+        enabled: bool,
+    ) -> Result<(Arc<AppConfig>, bool, bool)> {
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let target = updated
+            .targets
+            .iter_mut()
+            .find(|t| t.id == target_id)
+            .context("Target not found")?;
+
+        match &mut target.platform {
+            TargetPlatform::YouTube {
+                polling_enabled, ..
+            } => {
+                *polling_enabled = enabled;
+            }
+            TargetPlatform::Kick {
+                webhook_enabled, ..
+            } => {
+                *webhook_enabled = enabled;
+            }
+            TargetPlatform::X {
+                webhook_enabled, ..
+            } => {
+                *webhook_enabled = enabled;
+            }
+            TargetPlatform::Generic | TargetPlatform::Twitch { .. } => {
+                bail!(
+                    "Target '{}' does not have a chat ingest toggle",
+                    target.name
+                );
+            }
+        }
+        self.save_updated(current_config, updated).await
+    }
+
+    /// Populates empty channel/public URL fields on a target from a newly connected OAuth account.
+    pub async fn apply_oauth_account_defaults(
+        &self,
+        target_id: &str,
+        account_id: &str,
+        account_name: &str,
+    ) -> Result<bool> {
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let Some(target) = updated.targets.iter_mut().find(|t| t.id == target_id) else {
+            return Ok(false);
+        };
+
+        let mut changed = false;
+        match &mut target.platform {
+            TargetPlatform::Twitch { channel, .. } => {
+                if channel.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                    let candidate = account_name.trim().to_ascii_lowercase();
+                    if !candidate.is_empty()
+                        && candidate.len() <= 25
+                        && candidate
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        *channel = Some(candidate);
+                        changed = true;
+                    }
+                }
+            }
+            TargetPlatform::YouTube {
+                channel_id,
+                video_id,
+                live_chat_id,
+                ..
+            } => {
+                if channel_id.as_deref().is_none_or(|c| c.trim().is_empty())
+                    && video_id.as_deref().is_none_or(|v| v.trim().is_empty())
+                    && live_chat_id.as_deref().is_none_or(|l| l.trim().is_empty())
+                    && !account_id.trim().is_empty()
+                {
+                    *channel_id = Some(account_id.trim().to_string());
+                    changed = true;
+                }
+            }
+            TargetPlatform::Kick { channel, .. } => {
+                if channel.as_deref().is_none_or(|c| c.trim().is_empty()) {
+                    let candidate = account_name.trim().to_ascii_lowercase();
+                    if !candidate.is_empty()
+                        && candidate.len() <= 25
+                        && candidate
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+                    {
+                        *channel = Some(candidate);
+                        changed = true;
+                    }
+                }
+            }
+            TargetPlatform::X { .. } => {
+                if target
+                    .public_url
+                    .as_deref()
+                    .is_none_or(|u| u.trim().is_empty())
+                {
+                    let handle = account_name.trim().trim_start_matches('@');
+                    if !handle.is_empty() {
+                        target.public_url = Some(format!("https://x.com/{handle}/live"));
+                        changed = true;
+                    }
+                }
+            }
+            TargetPlatform::Generic => {}
+        }
+
+        if target
+            .public_url
+            .as_deref()
+            .is_none_or(|u| u.trim().is_empty())
+            && let Some(derived) = target.platform.default_public_url()
+        {
+            target.public_url = Some(derived);
+            changed = true;
+        }
+
+        if changed {
+            let (_, _, chat_changed) = self.save_updated(current_config, updated).await?;
+            Ok(chat_changed)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Appends a new target of the requested platform kind and persists the config.
+    pub async fn add_target(
+        &self,
+        kind: TargetPlatformKind,
+    ) -> Result<(Arc<AppConfig>, bool, bool)> {
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        apply_action(&mut updated, FormAction::AddTarget(kind))?;
+        self.save_updated(current_config, updated).await
+    }
+
+    /// Removes a target by its stable ID and persists the config.
+    pub async fn remove_target(&self, target_id: &str) -> Result<(Arc<AppConfig>, bool, bool)> {
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let before = updated.targets.len();
+        updated.targets.retain(|target| target.id != target_id);
+        anyhow::ensure!(updated.targets.len() < before, "Target not found");
+        self.save_updated(current_config, updated).await
+    }
+
     async fn set_chat_flag(
         &self,
         enabled: bool,
@@ -1428,7 +2454,8 @@ impl ConfigHandle {
         updated.validate()?;
 
         let changed = updated != *current_config;
-        let chat_changed = updated.chat != current_config.chat;
+        let chat_changed =
+            updated.effective_chat_settings() != current_config.effective_chat_settings();
 
         if changed {
             self.store.save(&updated).await?;
@@ -1538,14 +2565,24 @@ fn restore_redacted_secrets(current: &AppConfig, mut imported: AppConfig) -> App
         imported.chat.kick_client_secret = current.chat.kick_client_secret.clone();
     }
     for imported_target in imported.targets.iter_mut() {
-        if imported_target.stream_key.is_empty() {
-            // Match by stable identity, not position: reordered/added/removed
-            // targets must never receive another target's key.
-            if let Some(current_target) = current.targets.iter().find(|current| {
-                current.name == imported_target.name && current.url == imported_target.url
-            }) {
+        // Match by stable ID first, then by (name, url): reordered/added/removed
+        // targets must never receive another target's secrets.
+        let matching_current = current
+            .targets
+            .iter()
+            .find(|current| !imported_target.id.is_empty() && current.id == imported_target.id)
+            .or_else(|| {
+                current.targets.iter().find(|current| {
+                    current.name == imported_target.name && current.url == imported_target.url
+                })
+            });
+        if let Some(current_target) = matching_current {
+            if imported_target.stream_key.is_empty() {
                 imported_target.stream_key = current_target.stream_key.clone();
             }
+            imported_target
+                .platform
+                .restore_redacted_secrets_from(&current_target.platform);
         }
     }
     imported
@@ -1563,6 +2600,7 @@ mod tests {
                 srt_listen: "0.0.0.0:6000".parse().unwrap(),
                 srt_enabled: true,
                 api_listen: "10.0.0.1:3000".parse().unwrap(),
+                public_base_url: None,
                 test_stream_duration_secs: 15,
                 ingest_stream_key: "existing-ingest-key".into(),
                 telemetry_enabled: true,
@@ -1587,11 +2625,13 @@ mod tests {
                 ),
             ]),
             targets: vec![TargetConfig {
+                id: "target-twitch-1".into(),
                 name: "Twitch".into(),
                 url: "rtmps://192.0.2.3/app".into(),
                 stream_key: "secret".into(),
                 public_url: Some("https://192.0.2.4/watch".into()),
                 enabled: true,
+                platform: TargetPlatform::Generic,
             }],
             web_auth: WebAuthSettings {
                 backup_passphrase_hash: String::new(),
@@ -1652,11 +2692,13 @@ mod tests {
         config.server.test_stream_duration_secs = 15;
         config.targets = (0..=MAX_TARGET_COUNT)
             .map(|index| TargetConfig {
+                id: format!("target-{index}"),
                 name: format!("target-{index}"),
                 url: "rtmp://192.0.2.10/live".into(),
                 stream_key: String::new(),
                 public_url: None,
                 enabled: false,
+                platform: TargetPlatform::Generic,
             })
             .collect();
         assert!(config.validate().is_err());
@@ -2783,5 +3825,179 @@ mod tests {
         ));
 
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn typed_targets_redact_restore_and_overlay_chat_settings() {
+        let mut config = AppConfig::default();
+        let form: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str("action=add_target%3Atwitch")
+            .unwrap();
+        config = config.merge_form(form).unwrap();
+        assert_eq!(config.targets.len(), 1);
+        assert_eq!(
+            config.targets[0].platform.kind(),
+            TargetPlatformKind::Twitch
+        );
+        assert!(!config.targets[0].id.is_empty());
+
+        let update_form: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str(
+                "targets%5B0%5D%5Boriginal_index%5D=0&\
+                 targets%5B0%5D%5Bname%5D=MyTwitch&\
+                 targets%5B0%5D%5Burl%5D=rtmp%3A%2F%2Flive.twitch.tv%2Fapp%2F&\
+                 targets%5B0%5D%5Bstream_key%5D=live_secret&\
+                 targets%5B0%5D%5Bplatform%5D%5Btype%5D=twitch&\
+                 targets%5B0%5D%5Bplatform%5D%5Bchannel%5D=%23MyChannel&\
+                 targets%5B0%5D%5Bplatform%5D%5Bclient_id%5D=cid-123&\
+                 targets%5B0%5D%5Bplatform%5D%5Bclient_secret%5D=csec-456&\
+                 action=save",
+            )
+            .unwrap();
+        config = config.merge_form(update_form).unwrap();
+        assert_eq!(
+            config.targets[0].public_url.as_deref(),
+            Some("https://twitch.tv/mychannel")
+        );
+        assert_eq!(
+            config.effective_chat_settings().twitch_channel.as_deref(),
+            Some("mychannel")
+        );
+
+        let redacted = config.redacted();
+        assert_eq!(redacted.targets[0].stream_key, "");
+        assert!(redacted.targets[0].platform.oauth_credentials().is_none());
+
+        let restored = restore_redacted_secrets(&config, redacted);
+        assert_eq!(restored.targets[0].stream_key, "live_secret");
+        assert_eq!(
+            restored.targets[0].platform.oauth_credentials(),
+            Some(("cid-123", "csec-456"))
+        );
+    }
+
+    #[test]
+    fn public_base_url_validation_and_oauth_redirect_uri() {
+        let mut config = AppConfig::default();
+        assert_eq!(
+            config.server.oauth_redirect_uri(),
+            "http://localhost:3000/api/oauth/callback"
+        );
+
+        config.server.public_base_url = Some("https://stream.example.com/".into());
+        assert!(config.validate().is_ok());
+        assert_eq!(
+            config.server.oauth_redirect_uri(),
+            "https://stream.example.com/api/oauth/callback"
+        );
+
+        config.server.public_base_url = Some("ftp://stream.example.com".into());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn platform_defaults_auto_derive_and_respect_overrides() {
+        let mut config = AppConfig::default();
+        let add_twitch: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str("action=add_target%3Atwitch")
+            .unwrap();
+        config = config.merge_form(add_twitch).unwrap();
+
+        // Clearing name and url on a Twitch target falls back to platform defaults;
+        // setting channel derives public_url.
+        let save_1: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str(
+                "targets%5B0%5D%5Boriginal_index%5D=0&\
+                 targets%5B0%5D%5Bname%5D=&\
+                 targets%5B0%5D%5Burl%5D=&\
+                 targets%5B0%5D%5Bplatform%5D%5Btype%5D=twitch&\
+                 targets%5B0%5D%5Bplatform%5D%5Bchannel%5D=first_chan&\
+                 action=save",
+            )
+            .unwrap();
+        config = config.merge_form(save_1).unwrap();
+        assert_eq!(config.targets[0].name, "Twitch");
+        assert_eq!(config.targets[0].url, "rtmp://live.twitch.tv/app/");
+        assert_eq!(
+            config.targets[0].public_url.as_deref(),
+            Some("https://twitch.tv/first_chan")
+        );
+
+        // Changing the channel updates an auto-derived public_url automatically.
+        let save_2: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str(
+                "targets%5B0%5D%5Boriginal_index%5D=0&\
+                 targets%5B0%5D%5Bname%5D=CustomTwitch&\
+                 targets%5B0%5D%5Burl%5D=rtmp%3A%2F%2Flive.twitch.tv%2Fapp%2F&\
+                 targets%5B0%5D%5Bpublic_url%5D=https%3A%2F%2Ftwitch.tv%2Ffirst_chan&\
+                 targets%5B0%5D%5Bplatform%5D%5Btype%5D=twitch&\
+                 targets%5B0%5D%5Bplatform%5D%5Bchannel%5D=second_chan&\
+                 action=save",
+            )
+            .unwrap();
+        config = config.merge_form(save_2).unwrap();
+        assert_eq!(config.targets[0].name, "CustomTwitch");
+        assert_eq!(
+            config.targets[0].public_url.as_deref(),
+            Some("https://twitch.tv/second_chan")
+        );
+
+        // YouTube derives public_url from handle, channel ID, or video ID.
+        let yt_handle = TargetPlatform::YouTube {
+            client_id: None,
+            client_secret: None,
+            api_key: None,
+            live_chat_id: None,
+            video_id: None,
+            channel_id: Some("@streamer".into()),
+            min_poll_interval_secs: 5,
+            adaptive_polling: true,
+            polling_enabled: false,
+        };
+        assert_eq!(
+            yt_handle.default_public_url().as_deref(),
+            Some("https://youtube.com/@streamer")
+        );
+        let yt_uc = TargetPlatform::YouTube {
+            client_id: None,
+            client_secret: None,
+            api_key: None,
+            live_chat_id: None,
+            video_id: None,
+            channel_id: Some("UCRs5BtvLv1NkOWxLupTIVYw".into()),
+            min_poll_interval_secs: 5,
+            adaptive_polling: true,
+            polling_enabled: false,
+        };
+        assert_eq!(
+            yt_uc.default_public_url().as_deref(),
+            Some("https://youtube.com/channel/UCRs5BtvLv1NkOWxLupTIVYw")
+        );
+
+        // YouTube form round-trip (type=youtube) and removal work cleanly.
+        let mut yt_cfg = AppConfig::default();
+        let add_yt: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str("action=add_target%3Ayoutube")
+            .unwrap();
+        yt_cfg = yt_cfg.merge_form(add_yt).unwrap();
+        assert_eq!(yt_cfg.targets.len(), 1);
+        let remove_yt: ConfigForm = serde_qs::Config::new()
+            .use_form_encoding(true)
+            .deserialize_str(
+                "targets%5B0%5D%5Boriginal_index%5D=0&\
+                 targets%5B0%5D%5Bname%5D=YouTube+Live&\
+                 targets%5B0%5D%5Burl%5D=rtmp%3A%2F%2Fa.rtmp.youtube.com%2Flive2%2F&\
+                 targets%5B0%5D%5Bplatform%5D%5Btype%5D=youtube&\
+                 action=remove_target%3A0",
+            )
+            .unwrap();
+        yt_cfg = yt_cfg.merge_form(remove_yt).unwrap();
+        assert!(yt_cfg.targets.is_empty());
     }
 }

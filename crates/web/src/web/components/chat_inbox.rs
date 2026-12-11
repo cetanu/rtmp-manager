@@ -109,7 +109,7 @@ async fn set_chat_toggle(cx: &Cx, platform: String, enabled: bool) -> Result<Str
 #[procedure]
 async fn start_pomodoro(cx: &Cx) -> Result<String> {
     let app: &AppHandle = context(cx);
-    let chat = app.config.get().chat.clone();
+    let chat = app.config.get().effective_chat_settings();
     match app
         .chat
         .start_pomodoro(
@@ -317,14 +317,7 @@ async fn chat_inbox_panel(cx: &Cx) -> Result<impl View> {
         .snapshot()
         .await
         .map_err(topcoat::Error::from_anyhow)?;
-    let chat = app.config.get().chat.clone();
-    let youtube_configured = [
-        &chat.youtube_live_chat_id,
-        &chat.youtube_video_id,
-        &chat.youtube_channel_id,
-    ]
-    .into_iter()
-    .any(|value| value.as_ref().is_some_and(|value| !value.trim().is_empty()));
+    let chat = app.config.get().effective_chat_settings();
     let outline_button = button_variants(ButtonVariant::Outline, ButtonSize::Md);
     let icon_button = button_variants(ButtonVariant::Outline, ButtonSize::Icon);
     let primary_button = button_variants(ButtonVariant::Primary, ButtonSize::Md);
@@ -338,14 +331,8 @@ async fn chat_inbox_panel(cx: &Cx) -> Result<impl View> {
             .as_ref()
             .is_some_and(|poll| poll.is_active()),
     };
-    let youtube_polling_enabled = signal(cx, || chat.youtube_polling_enabled);
     let queue_mode_enabled = signal(cx, || chat.queue_mode);
     let queue_toggle_pending = signal(cx, || false);
-    let youtube_toggle_pending = signal(cx, || false);
-    let x_webhook_enabled = signal(cx, || chat.x_webhook_enabled);
-    let x_toggle_pending = signal(cx, || false);
-    let kick_webhook_enabled = signal(cx, || chat.kick_webhook_enabled);
-    let kick_toggle_pending = signal(cx, || false);
     let polling_error = signal(cx, String::new);
     let pomo_error = signal(cx, String::new);
     let pomo_pending = signal(cx, || false);
@@ -544,30 +531,6 @@ async fn chat_inbox_panel(cx: &Cx) -> Result<impl View> {
                         platform: "queue".to_string(),
                         enabled: &queue_mode_enabled,
                         pending: &queue_toggle_pending,
-                        error: &polling_error
-                    )
-                    <div aria-hidden="true" class="mx-1 h-6 w-px shrink-0 bg-border"></div>
-                    if youtube_configured {
-                        chat_toggle(
-                            label: "YouTube polling",
-                            platform: "youtube".to_string(),
-                            enabled: &youtube_polling_enabled,
-                            pending: &youtube_toggle_pending,
-                            error: &polling_error
-                        )
-                    }
-                    chat_toggle(
-                        label: "X chat",
-                        platform: "x".to_string(),
-                        enabled: &x_webhook_enabled,
-                        pending: &x_toggle_pending,
-                        error: &polling_error
-                    )
-                    chat_toggle(
-                        label: "Kick chat",
-                        platform: "kick".to_string(),
-                        enabled: &kick_webhook_enabled,
-                        pending: &kick_toggle_pending,
                         error: &polling_error
                     )
                     <p

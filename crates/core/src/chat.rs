@@ -21,11 +21,12 @@ pub mod types;
 pub mod util;
 pub mod x;
 pub mod youtube;
+pub mod youtube_grpc;
 
 pub use types::{
     ChatMessagePart, ChatState, EnqueueOutcome, IncomingChatMessage, PollOption, PollState,
     PomodoroState, Source, YouTubeChatConfig, YouTubeChatSink, YouTubeChatTarget,
-    YouTubeIngestState, YouTubeIngestStatus,
+    YouTubeIngestState, YouTubeIngestStatus, YouTubeOAuthConfig,
 };
 
 const INBOX_PREVIEW_LIMIT: usize = 10;
@@ -1149,6 +1150,9 @@ struct ChatActor {
     memory_revision_tx: watch::Sender<u64>,
     overlay_tx: broadcast::Sender<ChatOverlayChange>,
     http_client: Client,
+    stream_status: watch::Receiver<crate::server::preview::StreamStatus>,
+    config_rx: watch::Receiver<Arc<crate::config::AppConfig>>,
+    oauth: crate::oauth::OAuthManager,
 }
 
 impl ChatActor {
@@ -1728,6 +1732,7 @@ impl ChatActor {
             return;
         }
 
+        let oauth_config = resolve_youtube_oauth(&self.config_rx.borrow(), &self.oauth);
         let handle_clone = handle.clone();
         let task = tokio::spawn(youtube::run(
             self.http_client.clone(),
@@ -1736,11 +1741,34 @@ impl ChatActor {
                 target,
                 min_poll_interval: Duration::from_secs(chat.youtube_min_poll_interval_secs),
                 adaptive_polling: chat.youtube_adaptive_polling,
+                oauth: oauth_config,
+                stream_status: Some(self.stream_status.clone()),
             },
         ));
         self.youtube_task = Some(task);
         tracing::info!("YouTube live chat ingest configured");
     }
+}
+
+fn resolve_youtube_oauth(
+    config: &crate::config::AppConfig,
+    oauth: &crate::oauth::OAuthManager,
+) -> Option<YouTubeOAuthConfig> {
+    let mut found = None;
+    for target in &config.targets {
+        if let crate::config::TargetPlatform::YouTube { .. } = &target.platform {
+            found = target
+                .platform
+                .oauth_credentials()
+                .map(|(id, secret)| YouTubeOAuthConfig {
+                    target_id: target.id.clone(),
+                    client_id: id.to_string(),
+                    client_secret: secret.to_string(),
+                    oauth: oauth.clone(),
+                });
+        }
+    }
+    found
 }
 
 fn resolve_youtube_target(chat: &ChatSettings) -> Option<YouTubeChatTarget> {
@@ -1891,6 +1919,7 @@ impl ChatHandle {
     ) -> Result<Self> {
         let inbox = ChatInbox::open(path, capacity).await?;
         let (_, config_rx) = watch::channel(Arc::new(crate::config::AppConfig::default()));
+        let oauth = crate::oauth::OAuthManager::new(inbox.database.clone(), http_client.clone());
         Self::spawn_with_inbox(
             inbox,
             poll_results_secs,
@@ -1898,6 +1927,7 @@ impl ChatHandle {
             metrics,
             stream_status,
             config_rx,
+            oauth,
         )
         .await
     }
@@ -1911,6 +1941,31 @@ impl ChatHandle {
         stream_status: watch::Receiver<crate::server::preview::StreamStatus>,
         config_rx: watch::Receiver<Arc<crate::config::AppConfig>>,
     ) -> Result<Self> {
+        let oauth = crate::oauth::OAuthManager::new(database.clone(), http_client.clone());
+        Self::spawn_with_database_and_oauth(
+            database,
+            capacity,
+            poll_results_secs,
+            http_client,
+            metrics,
+            stream_status,
+            config_rx,
+            oauth,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_with_database_and_oauth(
+        database: toasty::Db,
+        capacity: usize,
+        poll_results_secs: u64,
+        http_client: Client,
+        metrics: Arc<Metrics>,
+        stream_status: watch::Receiver<crate::server::preview::StreamStatus>,
+        config_rx: watch::Receiver<Arc<crate::config::AppConfig>>,
+        oauth: crate::oauth::OAuthManager,
+    ) -> Result<Self> {
         let inbox = ChatInbox::from_database(database, capacity).await?;
         Self::spawn_with_inbox(
             inbox,
@@ -1919,6 +1974,7 @@ impl ChatHandle {
             metrics,
             stream_status,
             config_rx,
+            oauth,
         )
         .await
     }
@@ -1930,6 +1986,7 @@ impl ChatHandle {
         metrics: Arc<Metrics>,
         stream_status: watch::Receiver<crate::server::preview::StreamStatus>,
         config_rx: watch::Receiver<Arc<crate::config::AppConfig>>,
+        oauth: crate::oauth::OAuthManager,
     ) -> Result<Self> {
         let (state_tx, state_rx) = watch::channel(ChatState::default());
         let (memory_revision_tx, memory_revision_rx) = watch::channel(0u64);
@@ -1938,8 +1995,8 @@ impl ChatHandle {
 
         let automation = automations::AutomationEngine::new(
             inbox.database.clone(),
-            stream_status,
-            config_rx,
+            stream_status.clone(),
+            config_rx.clone(),
             http_client.clone(),
         );
         let handle = Self {
@@ -2004,6 +2061,9 @@ impl ChatHandle {
             memory_revision_tx,
             overlay_tx,
             http_client,
+            stream_status,
+            config_rx,
+            oauth,
         };
 
         let handle_for_actor = handle.clone();
@@ -2583,15 +2643,18 @@ mod tests {
         )
         .await
         .unwrap();
+        let test_stream_status = watch::channel(crate::server::preview::StreamStatus {
+            state: crate::server::preview::StreamState::Offline,
+        })
+        .1;
+        let test_config_rx = watch::channel(Arc::new(crate::config::AppConfig::default())).1;
+        let test_oauth = crate::oauth::OAuthManager::new(inbox.database.clone(), Client::new());
         let mut actor = ChatActor {
             spam_window: SpamWindow::new(Duration::from_secs(30)),
             automation: automations::AutomationEngine::new(
                 inbox.database.clone(),
-                watch::channel(crate::server::preview::StreamStatus {
-                    state: crate::server::preview::StreamState::Offline,
-                })
-                .1,
-                watch::channel(Arc::new(crate::config::AppConfig::default())).1,
+                test_stream_status.clone(),
+                test_config_rx.clone(),
                 Client::new(),
             ),
             inbox,
@@ -2606,6 +2669,9 @@ mod tests {
             memory_revision_tx: watch::channel(0u64).0,
             overlay_tx: broadcast::channel(OVERLAY_CHANGE_CHANNEL_CAPACITY).0,
             http_client: Client::new(),
+            stream_status: test_stream_status,
+            config_rx: test_config_rx,
+            oauth: test_oauth,
         };
 
         let twitch_task = tokio::spawn(std::future::pending());

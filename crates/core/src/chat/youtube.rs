@@ -2,7 +2,9 @@ use crate::chat::types::{
     ChatMessagePart, EnqueueOutcome, IncomingChatMessage, Source, YouTubeChatConfig,
     YouTubeChatSink, YouTubeChatTarget, YouTubeIngestState,
 };
+use crate::chat::youtube_grpc::{self, StreamListExit};
 use crate::config::validate_outbound_url;
+use crate::server::preview::{StreamState, StreamStatus};
 use crate::util::now_unix_ms;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -10,6 +12,7 @@ use reqwest::Client;
 use reqwest::header::{ACCEPT_LANGUAGE, USER_AGENT};
 use std::sync::LazyLock;
 use std::time::Duration;
+use tokio::sync::watch;
 
 const DEFAULT_INNERTUBE_API_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 const INNERTUBE_LIVE_CHAT_URL: &str = "https://www.youtube.com/youtubei/v1/live_chat/get_live_chat";
@@ -45,9 +48,72 @@ struct LiveChatSession {
     video_id: String,
 }
 
-pub async fn run<S: YouTubeChatSink>(client: Client, chat: S, config: YouTubeChatConfig) {
-    let mut session = resolve_session_with_retry(&client, &chat, &config.target).await;
-    poll_live_chat(&client, &chat, &config, &mut session).await;
+pub async fn run<S: YouTubeChatSink>(client: Client, chat: S, mut config: YouTubeChatConfig) {
+    let Some(mut stream_status) = config.stream_status.take() else {
+        run_live_session(&client, &chat, &config).await;
+        return;
+    };
+
+    loop {
+        if stream_status.borrow().state != StreamState::Live {
+            chat.update_youtube_status(
+                YouTubeIngestState::Off,
+                "Waiting for stream to go live.".to_string(),
+                None,
+                None,
+            );
+            if !wait_for_stream_state(&mut stream_status, true).await {
+                return;
+            }
+        }
+
+        tracing::info!("Stream is live; activating YouTube live chat ingest");
+        tokio::select! {
+            _ = run_live_session(&client, &chat, &config) => {}
+            still_open = wait_for_stream_state(&mut stream_status, false) => {
+                tracing::info!("Stream is no longer live; pausing YouTube live chat ingest");
+                if !still_open {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_stream_state(
+    stream_status: &mut watch::Receiver<StreamStatus>,
+    want_live: bool,
+) -> bool {
+    loop {
+        let is_live = stream_status.borrow().state == StreamState::Live;
+        if is_live == want_live {
+            return true;
+        }
+        if stream_status.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
+async fn run_live_session<S: YouTubeChatSink>(
+    client: &Client,
+    chat: &S,
+    config: &YouTubeChatConfig,
+) {
+    if let Some(oauth_cfg) = &config.oauth {
+        let StreamListExit::FallbackToWeb(reason) =
+            youtube_grpc::run_stream_list(client, chat, config, oauth_cfg).await;
+        tracing::warn!("YouTube gRPC streamList falling back to web polling: {reason}");
+        chat.update_youtube_status(
+            YouTubeIngestState::Resolving,
+            format!("Falling back to YouTube web polling ({reason})"),
+            None,
+            None,
+        );
+    }
+
+    let mut session = resolve_session_with_retry(client, chat, &config.target).await;
+    poll_live_chat(client, chat, config, &mut session).await;
 }
 
 async fn resolve_session_with_retry(
@@ -886,5 +952,74 @@ mod tests {
             parse_continuations(&continuations).expect("should extract continuation");
         assert_eq!(token, "token_abc123");
         assert_eq!(timeout, Some(4500));
+    }
+
+    #[tokio::test]
+    async fn run_waits_until_stream_is_live_and_pauses_when_offline() {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct RecordingSink {
+            states: Arc<Mutex<Vec<(YouTubeIngestState, String)>>>,
+        }
+
+        impl YouTubeChatSink for RecordingSink {
+            fn enqueue(
+                &self,
+                _message: IncomingChatMessage,
+            ) -> Pin<Box<dyn std::future::Future<Output = Result<EnqueueOutcome>> + Send + '_>>
+            {
+                Box::pin(async { Ok(EnqueueOutcome::Accepted) })
+            }
+
+            fn update_youtube_status(
+                &self,
+                state: YouTubeIngestState,
+                detail: String,
+                _last_success_at_unix_ms: Option<u64>,
+                _newly_received: Option<u64>,
+            ) {
+                self.states.lock().unwrap().push((state, detail));
+            }
+        }
+
+        let (status_tx, status_rx) = watch::channel(StreamStatus {
+            state: StreamState::Offline,
+        });
+        let sink = RecordingSink::default();
+        let config = YouTubeChatConfig {
+            target: YouTubeChatTarget::Channel("UC1234567890123456789012".to_string()),
+            min_poll_interval: Duration::from_secs(5),
+            adaptive_polling: true,
+            oauth: None,
+            stream_status: Some(status_rx),
+        };
+
+        let task = tokio::spawn(run(Client::new(), sink.clone(), config));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        {
+            let states = sink.states.lock().unwrap();
+            assert_eq!(states.len(), 1);
+            assert_eq!(states[0].0, YouTubeIngestState::Off);
+            assert!(states[0].1.contains("Waiting for stream to go live"));
+        }
+
+        // Going offline/preparing should keep it idle.
+        status_tx
+            .send(StreamStatus {
+                state: StreamState::Preparing,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(sink.states.lock().unwrap().len(), 1);
+
+        // Dropping the sender while waiting should exit cleanly.
+        drop(status_tx);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("task should exit when stream_status closes")
+            .unwrap();
     }
 }

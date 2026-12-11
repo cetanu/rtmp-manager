@@ -1,8 +1,5 @@
 use crate::web::components::actions_panel::actions_panel;
-use crate::web::components::chat_settings::{
-    chat_ingest_settings, focus_poll_settings, kick_settings, twitch_settings, x_settings,
-    youtube_settings,
-};
+use crate::web::components::chat_settings::{chat_ingest_settings, focus_poll_settings};
 use crate::web::components::server_settings::server_settings;
 use crate::web::components::targets::targets;
 use crate::web::components::telemetry_settings::telemetry_settings;
@@ -16,7 +13,6 @@ use topcoat::{
 const SETTINGS_SECTIONS: &[(&str, &str)] = &[
     ("ingest", "Stream ingest"),
     ("access", "Access & security"),
-    ("platforms", "Platforms"),
     ("chat-tools", "Chat & overlays"),
     ("telemetry", "Telemetry"),
 ];
@@ -79,12 +75,6 @@ pub async fn configuration_form(cx: &Cx, active_page: &'static str) -> Result<im
                                 }
                                 "access" => {
                                     web_auth()
-                                }
-                                "platforms" => {
-                                    twitch_settings()
-                                    youtube_settings()
-                                    kick_settings()
-                                    x_settings()
                                 }
                                 "chat-tools" => {
                                     chat_ingest_settings()

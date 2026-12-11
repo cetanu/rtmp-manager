@@ -86,6 +86,7 @@ mod tests {
             "chat_automation_runs",
             "notification_state",
             "notification_deliveries",
+            "oauth_tokens",
             "__toasty_migrations",
         ] {
             assert!(

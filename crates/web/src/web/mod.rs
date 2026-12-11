@@ -35,7 +35,7 @@ use components::{
     actions_panel::start_test_stream, app_navigation::app_navigation, chat_inbox::chat_inbox,
     chat_overlay::chat_overlay_page, config_transfer::config_transfer,
     configuration_form::configuration_form, log_viewer::log_viewer, metrics::metrics_page,
-    stream_preview::stream_preview,
+    stream_info::stream_info_panel, stream_preview::stream_preview,
 };
 pub use overlay_hub::{ChatOverlayHub, OverlaySseEvent, subscribe_overlay_events};
 
@@ -428,7 +428,11 @@ async fn settings_page(cx: &Cx) -> Result<impl View> {
 )]
 async fn targets_page(cx: &Cx) -> Result<impl View> {
     Ok(view! {
-        app_page(active_page: "targets", configuration_form(active_page: "targets"))
+        app_page(
+            active_page: "targets",
+            stream_info_panel()
+            configuration_form(active_page: "targets")
+        )
     })
 }
 
@@ -534,14 +538,38 @@ async fn update_config(cx: &Cx, body: Bytes) -> Result<Response> {
         [(topcoat::router::header::LOCATION, return_to)],
     );
 
-    let (_, _changed, chat_changed) = match app.config.save_form(form).await {
+    let previous_target_ids: Vec<String> = app
+        .config
+        .get()
+        .targets
+        .iter()
+        .map(|target| target.id.clone())
+        .collect();
+
+    let (new_config, _changed, chat_changed) = match app.config.save_form(form).await {
         Ok(res) => res,
         Err(error) => return Err(bad_request(error.to_string()).into()),
     };
 
+    for old_id in previous_target_ids {
+        if !new_config.targets.iter().any(|target| target.id == old_id)
+            && let Err(error) = app.disconnect_target_oauth(&old_id).await
+        {
+            tracing::warn!(target_id = %old_id, "Failed to clean up OAuth token for removed target: {error:#}");
+        }
+    }
+
     if chat_changed && let Err(error) = app.apply_chat_config().await {
         tracing::error!("Failed to apply chat configuration: {error:#}");
         return Err(internal_server_error(topcoat::Error::from_anyhow(error)).into());
+    }
+
+    let is_fetch = headers(cx)
+        .get("x-requested-with")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("fetch"));
+    if is_fetch {
+        return topcoat::router::StatusCode::NO_CONTENT.into_response(cx);
     }
 
     redirect.into_response(cx)
@@ -992,7 +1020,7 @@ async fn receive_webhook(cx: &Cx, body: Bytes) -> Result<Response> {
         body: body.to_vec(),
     };
     let platform = Platform::from_event(&event);
-    let settings = app.config.get().chat.clone();
+    let settings = app.config.get().effective_chat_settings();
     let Some(platform) = platform else {
         app.metrics.add_webhooks_rejected(1);
         let detail = "Webhook signature is missing";
@@ -1266,9 +1294,8 @@ async fn verify_webhook_crc(cx: &Cx) -> Result<Response> {
             return Err(bad_request(detail).into());
         }
     };
-    let config = app.config.get();
-    let Some(secret) = config
-        .chat
+    let effective_chat = app.config.get().effective_chat_settings();
+    let Some(secret) = effective_chat
         .x_api_secret
         .as_deref()
         .filter(|secret| !secret.is_empty())
@@ -1395,6 +1422,197 @@ async fn webhook_delete(cx: &Cx) -> Result<Response> {
 #[route(OPTIONS "/api/webhook")]
 async fn webhook_options(cx: &Cx) -> Result<Response> {
     reject_webhook_method(cx).await
+}
+
+topcoat::router::path_param!(target_id);
+
+#[derive(Debug, Deserialize)]
+struct OAuthCallbackQuery {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CategorySearchQuery {
+    target_id: String,
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateStreamInfoRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    categories: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    target_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+struct UpdateStreamInfoResponse {
+    results: Vec<rtmp_core::platforms::PlatformUpdateResult>,
+}
+
+#[route(GET "/api/targets/{target_id}/oauth/start")]
+async fn oauth_start(cx: &Cx) -> Result<Response> {
+    let app: &AppHandle = context(cx);
+    let target_id = target_id(cx);
+    let authorize_url = match app.start_target_oauth(target_id) {
+        Ok(url) => url,
+        Err(error) => return Err(bad_request(error.to_string()).into()),
+    };
+    (
+        topcoat::router::StatusCode::SEE_OTHER,
+        [
+            (topcoat::router::header::LOCATION, authorize_url),
+            (
+                topcoat::router::header::CACHE_CONTROL,
+                "no-store, private".to_string(),
+            ),
+        ],
+    )
+        .into_response(cx)
+}
+
+#[route(GET "/api/oauth/callback")]
+async fn oauth_callback(cx: &Cx) -> Result<Response> {
+    let app: &AppHandle = context(cx);
+    let query = match parse_query_params::<OAuthCallbackQuery>(cx) {
+        Ok(q) => q,
+        Err(_) => {
+            return redirect_with_oauth_error(cx, "Invalid OAuth callback query parameters");
+        }
+    };
+
+    if let Some(err) = query.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        let message = query
+            .error_description
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or(err);
+        return redirect_with_oauth_error(cx, message);
+    }
+
+    let Some(state) = query.state.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return redirect_with_oauth_error(cx, "OAuth callback is missing state");
+    };
+    let Some(code) = query.code.as_deref().filter(|c| !c.trim().is_empty()) else {
+        return redirect_with_oauth_error(cx, "OAuth callback is missing authorization code");
+    };
+
+    match app.complete_oauth_callback(state, code).await {
+        Ok(status) => {
+            let mut location = reqwest::Url::parse("http://localhost/targets").unwrap();
+            location
+                .query_pairs_mut()
+                .append_pair("oauth_connected", &status.target_id);
+            let target = format!(
+                "{}?{}",
+                location.path(),
+                location.query().unwrap_or_default()
+            );
+            (
+                topcoat::router::StatusCode::SEE_OTHER,
+                [
+                    (topcoat::router::header::LOCATION, target),
+                    (
+                        topcoat::router::header::CACHE_CONTROL,
+                        "no-store, private".to_string(),
+                    ),
+                ],
+            )
+                .into_response(cx)
+        }
+        Err(error) => {
+            tracing::warn!("OAuth callback failed: {error:#}");
+            redirect_with_oauth_error(cx, &format!("{error:#}"))
+        }
+    }
+}
+
+fn redirect_with_oauth_error(cx: &Cx, message: &str) -> Result<Response> {
+    let mut location = reqwest::Url::parse("http://localhost/targets").unwrap();
+    location
+        .query_pairs_mut()
+        .append_pair("oauth_error", message);
+    let target = format!(
+        "{}?{}",
+        location.path(),
+        location.query().unwrap_or_default()
+    );
+    (
+        topcoat::router::StatusCode::SEE_OTHER,
+        [
+            (topcoat::router::header::LOCATION, target),
+            (
+                topcoat::router::header::CACHE_CONTROL,
+                "no-store, private".to_string(),
+            ),
+        ],
+    )
+        .into_response(cx)
+}
+
+#[route(DELETE "/api/targets/{target_id}/oauth")]
+async fn oauth_disconnect(cx: &Cx) -> Result<Response> {
+    let app: &AppHandle = context(cx);
+    let target_id = target_id(cx);
+    if let Err(error) = app.disconnect_target_oauth(target_id).await {
+        return Err(internal_server_error(topcoat::Error::from_anyhow(error)).into());
+    }
+    topcoat::router::StatusCode::NO_CONTENT.into_response(cx)
+}
+
+#[route(GET "/api/stream-info/categories")]
+async fn search_stream_categories(cx: &Cx) -> Result<Response> {
+    let app: &AppHandle = context(cx);
+    let query = match parse_query_params::<CategorySearchQuery>(cx) {
+        Ok(q) => q,
+        Err(_) => return Err(bad_request("Missing target_id query parameter").into()),
+    };
+    let categories = match app
+        .search_target_categories(&query.target_id, &query.q)
+        .await
+    {
+        Ok(categories) => categories,
+        Err(error) => return Err(bad_request(format!("{error:#}")).into()),
+    };
+    (
+        [(topcoat::router::header::CACHE_CONTROL, "no-store")],
+        Json(categories),
+    )
+        .into_response(cx)
+}
+
+#[route(
+    POST "/api/stream-info",
+    with(topcoat::router::BodyLimit::max(MAX_POLL_BODY_SIZE))
+)]
+async fn update_stream_info_route(cx: &Cx, body: Bytes) -> Result<Response> {
+    let app: &AppHandle = context(cx);
+    let request: UpdateStreamInfoRequest = match serde_json::from_slice(&body) {
+        Ok(req) => req,
+        Err(_) => return Err(bad_request("Invalid stream info JSON payload").into()),
+    };
+    let results = app
+        .update_stream_info(
+            request.title,
+            &request.categories,
+            request.target_ids.as_deref(),
+        )
+        .await;
+    (
+        [(topcoat::router::header::CACHE_CONTROL, "no-store")],
+        Json(UpdateStreamInfoResponse { results }),
+    )
+        .into_response(cx)
 }
 
 #[cfg(test)]

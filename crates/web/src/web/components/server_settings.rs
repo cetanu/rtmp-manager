@@ -55,6 +55,34 @@ pub async fn server_settings(cx: &Cx) -> Result<impl View> {
                 )
             )
             form_field(
+                control_id: "public_base_url",
+                label_text: "Public Base URL (OAuth)",
+                <div class="grid gap-1">
+                    input(
+                        attrs: attributes! {
+                            type="url"
+                            id="public_base_url"
+                            name="server[public_base_url]"
+                            value=(config
+                                .server
+                                .public_base_url
+                                .clone()
+                                .unwrap_or_default())
+                            placeholder=(format!(
+                                "http://localhost:{}",
+                                config.server.api_listen.port(),
+                            ))
+                        }
+                    )
+                    <p class="font-mono text-[11px] text-muted-foreground break-all">
+                        "OAuth callback: "
+                        <code class="text-foreground">
+                            (config.server.oauth_redirect_uri())
+                        </code>
+                    </p>
+                </div>
+            )
+            form_field(
                 control_id: "test_stream_duration_secs",
                 label_text: "Test Stream Duration (seconds)",
                 input(

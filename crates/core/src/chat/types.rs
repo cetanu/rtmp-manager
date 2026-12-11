@@ -1,9 +1,13 @@
+use crate::oauth::OAuthManager;
+use crate::server::preview::StreamStatus;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_valid::Validate;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
+use tokio::sync::watch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,11 +105,31 @@ pub trait YouTubeChatSink: Send + Sync {
     );
 }
 
+#[derive(Clone)]
+pub struct YouTubeOAuthConfig {
+    pub target_id: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub oauth: OAuthManager,
+}
+
+impl fmt::Debug for YouTubeOAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YouTubeOAuthConfig")
+            .field("target_id", &self.target_id)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[redacted]")
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct YouTubeChatConfig {
     pub target: YouTubeChatTarget,
     pub min_poll_interval: Duration,
     pub adaptive_polling: bool,
+    pub oauth: Option<YouTubeOAuthConfig>,
+    pub stream_status: Option<watch::Receiver<StreamStatus>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

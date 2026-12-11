@@ -876,11 +876,13 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let running = Arc::new(AtomicBool::new(false));
         let target = TargetConfig {
+            id: "test-1".into(),
             name: "test".into(),
             url: "rtmp://192.0.2.10/live".into(),
             stream_key: String::new(),
             public_url: None,
             enabled: true,
+            platform: Default::default(),
         };
 
         assert!(!run_direct_test(
@@ -1068,11 +1070,13 @@ mod tests {
         let active_workers = Arc::new(AtomicUsize::new(0));
 
         let target = TargetConfig {
+            id: "test-2".into(),
             name: "SaturatedTarget".to_owned(),
             url: "rtmp://192.0.2.10/live".to_owned(),
             stream_key: "secret".to_owned(),
             public_url: None,
             enabled: true,
+            platform: Default::default(),
         };
 
         let (cancel, cancel_rx) = watch::channel(false);
@@ -1145,11 +1149,13 @@ mod tests {
         let spawned = Arc::new(AtomicUsize::new(0));
 
         let target = TargetConfig {
+            id: "test-3".into(),
             name: "ChildTarget".to_owned(),
             url: "rtmp://192.0.2.10/live".to_owned(),
             stream_key: "secret".to_owned(),
             public_url: None,
             enabled: true,
+            platform: Default::default(),
         };
 
         let (cancel, cancel_rx) = watch::channel(false);
@@ -1207,11 +1213,13 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let running = Arc::new(AtomicBool::new(false));
         let target = TargetConfig {
+            id: "test-4".into(),
             name: "Local RTMP integration test".to_owned(),
             url: "rtmp://127.0.0.1:1935/live".to_owned(),
             stream_key: "test-stream".to_owned(),
             public_url: None,
             enabled: true,
+            platform: Default::default(),
         };
 
         assert!(run_direct_test(
