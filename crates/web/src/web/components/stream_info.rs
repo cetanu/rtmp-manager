@@ -159,6 +159,7 @@ pub async fn stream_info_panel(cx: &Cx) -> Result<impl View> {
                         $(summary.get())
                     </p>
                     <div class="grid gap-3 md:grid-cols-2">
+                        #[key(tid.clone())]
                         for (tid, tname, tplatform, supports_categories) in connected_targets {
                             if supports_categories {
                                 target_category_picker(

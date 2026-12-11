@@ -3735,4 +3735,76 @@ mod tests {
             "http://localhost:3000/api/oauth/callback"
         );
     }
+
+    #[tokio::test]
+    async fn targets_page_renders_multiple_connected_category_targets_without_panicking() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rtmp-stream-info-test-{}-{}",
+            std::process::id(),
+            TEST_PORT_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let (config, _) = rtmp_core::config::ConfigHandle::open(&temp_dir.join("config.sqlite3"))
+            .await
+            .unwrap();
+        config
+            .add_target(rtmp_core::config::TargetPlatformKind::Twitch)
+            .await
+            .unwrap();
+        let (updated, _, _) = config
+            .add_target(rtmp_core::config::TargetPlatformKind::Twitch)
+            .await
+            .unwrap();
+        assert_eq!(updated.targets.len(), 2);
+
+        let app = AppHandle::new(Arc::default(), config, reqwest::Client::new(), 1935)
+            .await
+            .unwrap();
+        let tokens = rtmp_core::oauth::TokenSet {
+            access_token: "test-access".to_string(),
+            refresh_token: Some("test-refresh".to_string()),
+            expires_at: i64::MAX,
+            scopes: "channel:manage:broadcast".to_string(),
+        };
+        for target in &updated.targets {
+            app.oauth
+                .save_token(
+                    &target.id,
+                    rtmp_core::config::TargetPlatformKind::Twitch,
+                    &tokens,
+                    &rtmp_core::oauth::OAuthAccount {
+                        account_id: target.id.clone(),
+                        account_name: target.name.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let router = Router::builder()
+            .discover()
+            .assets(test_asset_bundle())
+            .with(app)
+            .layer(topcoat::runtime::RuntimeLayer::new())
+            .build();
+
+        let response = router
+            .handle(
+                topcoat::router::request::Request::builder()
+                    .uri("/targets")
+                    .body(topcoat::router::Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), topcoat::router::StatusCode::OK);
+        let body = topcoat::router::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        for target in &updated.targets {
+            assert!(html.contains(&format!("{} Category", target.name)));
+        }
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
 }
