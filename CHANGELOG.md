@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.22](https://github.com/cetanu/rtmp-manager/compare/v0.12.21...v0.12.22) - 2026-12-11
+
+### Fixed
+
+- *(oauth)* infer redirect URI from request headers, encode scope spaces as %20, and preserve omitted chat fields on settings save
+
+### Other
+
+- *(config)* move validation onto structs via serde_valid and drop over-validation
+
 ## [0.12.21](https://github.com/cetanu/rtmp-manager/compare/v0.12.20...v0.12.21) - 2026-12-11
 
 ### Added
