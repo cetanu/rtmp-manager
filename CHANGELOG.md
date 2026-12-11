@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.21](https://github.com/cetanu/rtmp-manager/compare/v0.12.20...v0.12.21) - 2026-12-11
+
+### Added
+
+- *(targets)* add platform-specific targets, OAuth, and stream info management
+
 ## [0.12.20](https://github.com/cetanu/rtmp-manager/compare/v0.12.19...v0.12.20) - 2026-12-08
 
 ### Added
