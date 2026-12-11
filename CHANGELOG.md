@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.23](https://github.com/cetanu/rtmp-manager/compare/v0.12.22...v0.12.23) - 2026-12-11
+
+### Fixed
+
+- *(web)* key connected target loop in stream_info_panel
+
 ## [0.12.22](https://github.com/cetanu/rtmp-manager/compare/v0.12.21...v0.12.22) - 2026-12-11
 
 ### Fixed
