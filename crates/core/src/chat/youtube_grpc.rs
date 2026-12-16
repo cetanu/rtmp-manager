@@ -408,8 +408,7 @@ pub(crate) async fn run_stream_list<S: YouTubeChatSink>(
                         continue;
                     }
 
-                    *consecutive_transient_errors =
-                        consecutive_transient_errors.saturating_add(1);
+                    *consecutive_transient_errors = consecutive_transient_errors.saturating_add(1);
                     if *consecutive_transient_errors >= MAX_CONSECUTIVE_TRANSIENT_ERRORS {
                         return StreamListExit::FallbackToWeb(format!(
                             "YouTube gRPC streamList failed {consecutive_transient_errors} times ({:?}: {})",

@@ -109,8 +109,8 @@ impl AlertQueue {
         let mut state = self.state.lock().unwrap();
         let mut accepted = false;
         for alert in alerts {
-            let duplicate = names(&alert)
-                .any(|name| restricted.contains(name) && state.contains_media(name));
+            let duplicate =
+                names(&alert).any(|name| restricted.contains(name) && state.contains_media(name));
             if duplicate || state.is_backlog_full() {
                 continue;
             }

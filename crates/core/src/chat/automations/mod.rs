@@ -419,10 +419,9 @@ impl AutomationEngine {
             .exec(&mut db)
             .await?;
 
-        let (compiled, newly_compiled) = tokio::task::spawn_blocking(move || {
-            compile_rule_set(rows, previous.as_deref())
-        })
-        .await??;
+        let (compiled, newly_compiled) =
+            tokio::task::spawn_blocking(move || compile_rule_set(rows, previous.as_deref()))
+                .await??;
         if newly_compiled > 0 {
             self.compile_count
                 .fetch_add(newly_compiled, Ordering::Release);
