@@ -1142,6 +1142,43 @@ impl SpamWindow {
     }
 }
 
+/// Tracks a one-shot expiry timer (for Pomodoro focus mode or poll results)
+/// so re-arming automatically aborts any previous timer and stale expiry
+/// messages cannot clear a newly started item.
+enum ExpiryTimer {
+    Idle,
+    Armed {
+        ends_at_unix_ms: u64,
+        handle: JoinHandle<()>,
+    },
+}
+
+impl ExpiryTimer {
+    fn arm(&mut self, ends_at_unix_ms: u64, handle: JoinHandle<()>) {
+        self.cancel();
+        *self = Self::Armed {
+            ends_at_unix_ms,
+            handle,
+        };
+    }
+
+    fn cancel(&mut self) {
+        if let Self::Armed { handle, .. } = std::mem::replace(self, Self::Idle) {
+            handle.abort();
+        }
+    }
+
+    fn is_due(&self, now_unix_ms: u64) -> bool {
+        matches!(
+            self,
+            Self::Armed {
+                ends_at_unix_ms,
+                ..
+            } if now_unix_ms >= *ends_at_unix_ms
+        )
+    }
+}
+
 /// Actor owning chat queue storage and background platform workers exclusively without mutexes.
 struct ChatActor {
     inbox: ChatInbox,
@@ -1149,8 +1186,8 @@ struct ChatActor {
     automation: automations::AutomationEngine,
     twitch_task: Option<JoinHandle<()>>,
     youtube_task: Option<JoinHandle<()>>,
-    pomodoro_timer: Option<JoinHandle<()>>,
-    poll_timer: Option<JoinHandle<()>>,
+    pomodoro_timer: ExpiryTimer,
+    poll_timer: ExpiryTimer,
     poll_results_secs: u64,
     state: ChatState,
     state_tx: watch::Sender<ChatState>,
@@ -1346,7 +1383,7 @@ impl ChatActor {
                     let _ = respond_to.send(response);
                 }
                 ChatCommand::ExpirePomodoro => {
-                    if self.active_pomodoro().is_some()
+                    if self.pomodoro_timer.is_due(now_unix_ms())
                         && let Err(error) = self.clear_pomodoro().await
                     {
                         tracing::warn!("Failed to clear expired pomodoro: {error:#}");
@@ -1370,11 +1407,12 @@ impl ChatActor {
                     let _ = respond_to.send(response);
                 }
                 ChatCommand::ExpirePollResults => {
-                    if self
-                        .state
-                        .poll
-                        .as_ref()
-                        .is_some_and(|poll| !poll.is_active())
+                    if self.poll_timer.is_due(now_unix_ms())
+                        && self
+                            .state
+                            .poll
+                            .as_ref()
+                            .is_some_and(|poll| !poll.is_active())
                         && let Err(error) = self.clear_poll().await
                     {
                         tracing::warn!("Failed to clear expired poll results: {error:#}");
@@ -1524,9 +1562,7 @@ impl ChatActor {
     }
 
     async fn clear_pomodoro(&mut self) -> Result<()> {
-        if let Some(timer) = self.pomodoro_timer.take() {
-            timer.abort();
-        }
+        self.pomodoro_timer.cancel();
         self.inbox.clear_persisted_pomodoro().await?;
         if self.state.pomodoro.take().is_some() {
             self.notify_overlay_reset();
@@ -1535,9 +1571,7 @@ impl ChatActor {
     }
 
     async fn clear_poll(&mut self) -> Result<()> {
-        if let Some(timer) = self.poll_timer.take() {
-            timer.abort();
-        }
+        self.poll_timer.cancel();
         self.inbox.clear_persisted_poll().await?;
         if self.state.poll.take().is_some() {
             self.notify_overlay_reset();
@@ -1585,21 +1619,21 @@ impl ChatActor {
             started_at_unix_ms: now,
             ends_at_unix_ms: now.saturating_add(duration_secs.saturating_mul(1000)),
         };
+        let ends_at_unix_ms = pomodoro.ends_at_unix_ms;
         // Durable before visible: a restart between state-set and save would
         // otherwise silently drop focus mode.
         self.inbox.save_persisted_pomodoro(&pomodoro).await?;
-        if let Some(timer) = self.pomodoro_timer.take() {
-            timer.abort();
-        }
         self.state.pomodoro = Some(pomodoro);
         self.notify_overlay_reset();
 
         let sender = handle.sender.clone();
-        let timer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(duration_secs)).await;
-            let _ = sender.send(ChatCommand::ExpirePomodoro).await;
-        });
-        self.pomodoro_timer = Some(timer);
+        self.pomodoro_timer.arm(
+            ends_at_unix_ms,
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(duration_secs)).await;
+                let _ = sender.send(ChatCommand::ExpirePomodoro).await;
+            }),
+        );
 
         self.snapshot_with_overlay().await
     }
@@ -1650,21 +1684,22 @@ impl ChatActor {
             return self.snapshot_with_overlay().await;
         }
         let stopped_at = now_unix_ms();
+        let results_ends_at_unix_ms =
+            stopped_at.saturating_add(self.poll_results_secs.saturating_mul(1000));
         poll.phase = PollPhase::ShowingResults {
             stopped_at_unix_ms: stopped_at,
-            results_ends_at_unix_ms: stopped_at
-                .saturating_add(self.poll_results_secs.saturating_mul(1000)),
+            results_ends_at_unix_ms,
         };
         self.inbox.save_persisted_poll(poll).await?;
-        if let Some(timer) = self.poll_timer.take() {
-            timer.abort();
-        }
         let sender = handle.sender.clone();
         let results_secs = self.poll_results_secs;
-        self.poll_timer = Some(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(results_secs)).await;
-            let _ = sender.send(ChatCommand::ExpirePollResults).await;
-        }));
+        self.poll_timer.arm(
+            results_ends_at_unix_ms,
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(results_secs)).await;
+                let _ = sender.send(ChatCommand::ExpirePollResults).await;
+            }),
+        );
         self.notify_overlay_reset();
         self.snapshot_with_overlay().await
     }
@@ -2024,17 +2059,21 @@ impl ChatHandle {
         // Rehydrate focus mode persisted before a restart, if it has not
         // expired while the process was down, and re-arm its expiry timer.
         let mut state = ChatState::default();
-        let mut pomodoro_timer = None;
-        let mut poll_timer = None;
+        let mut pomodoro_timer = ExpiryTimer::Idle;
+        let mut poll_timer = ExpiryTimer::Idle;
         if let Some(pomodoro) = inbox.load_persisted_pomodoro().await? {
-            let remaining_ms = pomodoro.ends_at_unix_ms.saturating_sub(now_unix_ms());
+            let ends_at_unix_ms = pomodoro.ends_at_unix_ms;
+            let remaining_ms = ends_at_unix_ms.saturating_sub(now_unix_ms());
             if remaining_ms > 0 {
                 state.pomodoro = Some(pomodoro);
                 let timer_sender = handle.sender.clone();
-                pomodoro_timer = Some(tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
-                    let _ = timer_sender.send(ChatCommand::ExpirePomodoro).await;
-                }));
+                pomodoro_timer.arm(
+                    ends_at_unix_ms,
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
+                        let _ = timer_sender.send(ChatCommand::ExpirePomodoro).await;
+                    }),
+                );
                 tracing::info!("Restored active pomodoro focus mode after restart");
             }
         }
@@ -2048,10 +2087,13 @@ impl ChatHandle {
                     if remaining_ms > 0 {
                         state.poll = Some(poll);
                         let timer_sender = handle.sender.clone();
-                        poll_timer = Some(tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
-                            let _ = timer_sender.send(ChatCommand::ExpirePollResults).await;
-                        }));
+                        poll_timer.arm(
+                            results_ends_at_unix_ms,
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
+                                let _ = timer_sender.send(ChatCommand::ExpirePollResults).await;
+                            }),
+                        );
                     }
                 }
                 PollPhase::Active => {
@@ -2675,8 +2717,8 @@ mod tests {
             inbox,
             twitch_task: None,
             youtube_task: None,
-            pomodoro_timer: None,
-            poll_timer: None,
+            pomodoro_timer: ExpiryTimer::Idle,
+            poll_timer: ExpiryTimer::Idle,
             poll_results_secs: crate::config::default_poll_results_seconds(),
             state: ChatState::default(),
             state_tx,
