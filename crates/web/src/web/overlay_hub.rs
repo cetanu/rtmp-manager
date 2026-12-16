@@ -20,6 +20,32 @@ pub struct OverlaySseEvent {
     pub data: Arc<str>,
 }
 
+impl OverlaySseEvent {
+    fn snapshot(revision: u64, html: String) -> Arc<Self> {
+        Arc::new(Self {
+            event: "chat",
+            id: Some(revision),
+            data: Arc::from(html),
+        })
+    }
+
+    fn append(revision: u64, html: String) -> Arc<Self> {
+        Arc::new(Self {
+            event: "chat_append",
+            id: Some(revision),
+            data: Arc::from(html),
+        })
+    }
+
+    fn error() -> Arc<Self> {
+        Arc::new(Self {
+            event: "chat_error",
+            id: None,
+            data: Arc::from("unavailable"),
+        })
+    }
+}
+
 #[derive(Debug)]
 struct HubState {
     processed_revision: u64,
@@ -100,23 +126,15 @@ impl ChatOverlayHub {
                         let event = match render_chat_overlay_message(message, highlighted).await {
                             Ok(html) => {
                                 task_render_calls.fetch_add(1, Ordering::Relaxed);
-                                Arc::new(OverlaySseEvent {
-                                    event: "chat_append",
-                                    id: Some(revision),
-                                    data: Arc::from(html),
-                                })
+                                OverlaySseEvent::append(revision, html)
                             }
                             Err(error) => {
                                 tracing::warn!("Failed to render chat overlay append: {error:#}");
-                                Arc::new(OverlaySseEvent {
-                                    event: "chat_error",
-                                    id: None,
-                                    data: Arc::from("unavailable"),
-                                })
+                                OverlaySseEvent::error()
                             }
                         };
                         let mut guard = task_state.lock().await;
-                        if event.event == "chat_append" {
+                        if event.id.is_some() {
                             if revision <= guard.processed_revision {
                                 continue;
                             }
@@ -223,15 +241,11 @@ impl ChatOverlayHub {
             SubscriberState {
                 hub: self,
                 rx,
-                since_revision,
-                initialized: false,
-                pending: VecDeque::new(),
-                last_sent_revision: None,
+                phase: SubscriberPhase::Uninitialized { since_revision },
             },
             |mut state| async move {
-                if !state.initialized {
-                    state.initialized = true;
-                    match state.since_revision {
+                if let SubscriberPhase::Uninitialized { since_revision } = state.phase {
+                    state.phase = match since_revision {
                         Some(since) => {
                             let decision = {
                                 let guard = state.hub.state.lock().await;
@@ -262,53 +276,79 @@ impl ChatOverlayHub {
                                 }
                             };
                             match decision {
-                                InitialDecision::CaughtUp(rev) => {
-                                    state.last_sent_revision = Some(rev);
-                                }
-                                InitialDecision::Replay(replay, rev) => {
-                                    state.pending = replay;
-                                    state.last_sent_revision = Some(rev);
+                                InitialDecision::CaughtUp(rev) => SubscriberPhase::Live {
+                                    last_sent_revision: Some(rev),
+                                },
+                                InitialDecision::Replay(pending, rev) => {
+                                    SubscriberPhase::Draining {
+                                        pending,
+                                        last_sent_revision: Some(rev),
+                                    }
                                 }
                                 InitialDecision::NeedSnapshot => {
                                     let snapshot = state.hub.get_or_render_snapshot().await;
-                                    if let Some(id) = snapshot.id {
-                                        state.last_sent_revision = Some(id);
+                                    let last_sent_revision = snapshot.id;
+                                    let mut pending = VecDeque::with_capacity(1);
+                                    pending.push_back(snapshot);
+                                    SubscriberPhase::Draining {
+                                        pending,
+                                        last_sent_revision,
                                     }
-                                    state.pending.push_back(snapshot);
                                 }
                             }
                         }
                         None => {
                             let snapshot = state.hub.get_or_render_snapshot().await;
-                            if let Some(id) = snapshot.id {
-                                state.last_sent_revision = Some(id);
+                            let last_sent_revision = snapshot.id;
+                            let mut pending = VecDeque::with_capacity(1);
+                            pending.push_back(snapshot);
+                            SubscriberPhase::Draining {
+                                pending,
+                                last_sent_revision,
                             }
-                            state.pending.push_back(snapshot);
                         }
-                    }
+                    };
                 }
 
-                if let Some(event) = state.pending.pop_front() {
-                    return Some(((*event).clone(), state));
+                if let SubscriberPhase::Draining {
+                    pending,
+                    last_sent_revision,
+                } = &mut state.phase
+                {
+                    if let Some(event) = pending.pop_front() {
+                        if pending.is_empty() {
+                            state.phase = SubscriberPhase::Live {
+                                last_sent_revision: *last_sent_revision,
+                            };
+                        }
+                        return Some(((*event).clone(), state));
+                    }
+                    state.phase = SubscriberPhase::Live {
+                        last_sent_revision: *last_sent_revision,
+                    };
                 }
+
+                let SubscriberPhase::Live { last_sent_revision } = &mut state.phase else {
+                    unreachable!("subscriber phase must be Live after initialization and draining");
+                };
 
                 loop {
                     match state.rx.recv().await {
                         Ok(event) => {
-                            if let (Some(id), Some(last)) = (event.id, state.last_sent_revision)
+                            if let (Some(id), Some(last)) = (event.id, *last_sent_revision)
                                 && id <= last
                             {
                                 continue;
                             }
                             if let Some(id) = event.id {
-                                state.last_sent_revision = Some(id);
+                                *last_sent_revision = Some(id);
                             }
                             return Some(((*event).clone(), state));
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             let snapshot = state.hub.get_or_render_snapshot().await;
                             if let Some(id) = snapshot.id {
-                                state.last_sent_revision = Some(id);
+                                *last_sent_revision = Some(id);
                             }
                             return Some(((*snapshot).clone(), state));
                         }
@@ -340,13 +380,23 @@ enum InitialDecision {
     NeedSnapshot,
 }
 
+enum SubscriberPhase {
+    Uninitialized {
+        since_revision: Option<u64>,
+    },
+    Draining {
+        pending: VecDeque<Arc<OverlaySseEvent>>,
+        last_sent_revision: Option<u64>,
+    },
+    Live {
+        last_sent_revision: Option<u64>,
+    },
+}
+
 struct SubscriberState {
     hub: Arc<ChatOverlayHub>,
     rx: broadcast::Receiver<Arc<OverlaySseEvent>>,
-    since_revision: Option<u64>,
-    initialized: bool,
-    pending: VecDeque<Arc<OverlaySseEvent>>,
-    last_sent_revision: Option<u64>,
+    phase: SubscriberPhase,
 }
 
 async fn render_and_cache_snapshot(
@@ -383,11 +433,7 @@ async fn render_and_cache_snapshot(
             {
                 Ok(html) => {
                     render_calls.fetch_add(1, Ordering::Relaxed);
-                    let event = Arc::new(OverlaySseEvent {
-                        event: "chat",
-                        id: Some(revision),
-                        data: Arc::from(html),
-                    });
+                    let event = OverlaySseEvent::snapshot(revision, html);
                     let mut guard = state.lock().await;
                     if revision >= guard.processed_revision {
                         guard.cached_snapshot = Some(Arc::clone(&event));
@@ -396,21 +442,13 @@ async fn render_and_cache_snapshot(
                 }
                 Err(error) => {
                     tracing::warn!("Failed to render chat overlay snapshot: {error:#}");
-                    Arc::new(OverlaySseEvent {
-                        event: "chat_error",
-                        id: None,
-                        data: Arc::from("unavailable"),
-                    })
+                    OverlaySseEvent::error()
                 }
             }
         }
         Err(error) => {
             tracing::warn!("Failed to snapshot chat for overlay update: {error:#}");
-            Arc::new(OverlaySseEvent {
-                event: "chat_error",
-                id: None,
-                data: Arc::from("unavailable"),
-            })
+            OverlaySseEvent::error()
         }
     }
 }
