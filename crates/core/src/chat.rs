@@ -24,8 +24,8 @@ pub mod youtube;
 pub mod youtube_grpc;
 
 pub use types::{
-    ChatMessagePart, ChatState, EnqueueOutcome, IncomingChatMessage, PollOption, PollState,
-    PomodoroState, Source, YouTubeChatConfig, YouTubeChatSink, YouTubeChatTarget,
+    ChatMessagePart, ChatState, EnqueueOutcome, IncomingChatMessage, PollOption, PollPhase,
+    PollState, PomodoroState, Source, YouTubeChatConfig, YouTubeChatSink, YouTubeChatTarget,
     YouTubeIngestState, YouTubeIngestStatus, YouTubeOAuthConfig,
 };
 
@@ -580,13 +580,21 @@ impl ChatInbox {
         else {
             return Ok(None);
         };
+        let phase = match (row.stopped_at_unix_ms, row.results_ends_at_unix_ms) {
+            (Some(stopped_at_unix_ms), Some(results_ends_at_unix_ms)) => {
+                PollPhase::ShowingResults {
+                    stopped_at_unix_ms,
+                    results_ends_at_unix_ms,
+                }
+            }
+            _ => PollPhase::Active,
+        };
         let poll = PollState {
             question: row.question.clone(),
             options: serde_json::from_str(&row.options_data)
                 .context("Stored poll has invalid option data")?,
             started_at_unix_ms: row.started_at_unix_ms,
-            stopped_at_unix_ms: row.stopped_at_unix_ms,
-            results_ends_at_unix_ms: row.results_ends_at_unix_ms,
+            phase,
         };
         if !poll.is_active() && !poll.is_showing_results(now_unix_ms()) {
             self.clear_persisted_poll().await?;
@@ -607,8 +615,8 @@ impl ChatInbox {
                 .question(poll.question.clone())
                 .options_data(options_data)
                 .started_at_unix_ms(poll.started_at_unix_ms)
-                .stopped_at_unix_ms(poll.stopped_at_unix_ms)
-                .results_ends_at_unix_ms(poll.results_ends_at_unix_ms)
+                .stopped_at_unix_ms(poll.stopped_at_unix_ms())
+                .results_ends_at_unix_ms(poll.results_ends_at_unix_ms())
                 .exec(&mut database)
                 .await?;
         } else {
@@ -617,8 +625,8 @@ impl ChatInbox {
                 question: poll.question.clone(),
                 options_data,
                 started_at_unix_ms: poll.started_at_unix_ms,
-                stopped_at_unix_ms: poll.stopped_at_unix_ms,
-                results_ends_at_unix_ms: poll.results_ends_at_unix_ms,
+                stopped_at_unix_ms: poll.stopped_at_unix_ms(),
+                results_ends_at_unix_ms: poll.results_ends_at_unix_ms(),
             })
             .exec(&mut database)
             .await?;
@@ -1623,8 +1631,7 @@ impl ChatActor {
                 })
                 .collect(),
             started_at_unix_ms: now,
-            stopped_at_unix_ms: None,
-            results_ends_at_unix_ms: None,
+            phase: PollPhase::Active,
         };
         // Poll rows are singletons (id = 1) while votes carry poll_id = 1, so
         // stale votes from a previous poll must be dropped before saving.
@@ -1643,9 +1650,11 @@ impl ChatActor {
             return self.snapshot_with_overlay().await;
         }
         let stopped_at = now_unix_ms();
-        poll.stopped_at_unix_ms = Some(stopped_at);
-        poll.results_ends_at_unix_ms =
-            Some(stopped_at.saturating_add(self.poll_results_secs.saturating_mul(1000)));
+        poll.phase = PollPhase::ShowingResults {
+            stopped_at_unix_ms: stopped_at,
+            results_ends_at_unix_ms: stopped_at
+                .saturating_add(self.poll_results_secs.saturating_mul(1000)),
+        };
         self.inbox.save_persisted_poll(poll).await?;
         if let Some(timer) = self.poll_timer.take() {
             timer.abort();
@@ -2030,18 +2039,24 @@ impl ChatHandle {
             }
         }
         if let Some(poll) = inbox.load_persisted_poll().await? {
-            if let Some(results_ends_at) = poll.results_ends_at_unix_ms {
-                let remaining_ms = results_ends_at.saturating_sub(now_unix_ms());
-                if remaining_ms > 0 {
-                    state.poll = Some(poll);
-                    let timer_sender = handle.sender.clone();
-                    poll_timer = Some(tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
-                        let _ = timer_sender.send(ChatCommand::ExpirePollResults).await;
-                    }));
+            match poll.phase {
+                PollPhase::ShowingResults {
+                    results_ends_at_unix_ms,
+                    ..
+                } => {
+                    let remaining_ms = results_ends_at_unix_ms.saturating_sub(now_unix_ms());
+                    if remaining_ms > 0 {
+                        state.poll = Some(poll);
+                        let timer_sender = handle.sender.clone();
+                        poll_timer = Some(tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
+                            let _ = timer_sender.send(ChatCommand::ExpirePollResults).await;
+                        }));
+                    }
                 }
-            } else {
-                state.poll = Some(poll);
+                PollPhase::Active => {
+                    state.poll = Some(poll);
+                }
             }
         }
         state_tx.send_replace(state.clone());
@@ -2805,7 +2820,7 @@ mod tests {
                 .unwrap()
                 .poll
                 .unwrap()
-                .stopped_at_unix_ms
+                .stopped_at_unix_ms()
                 .is_some()
         );
         std::fs::remove_file(path).unwrap();

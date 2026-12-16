@@ -658,7 +658,7 @@ async fn inbox_messages(cx: &Cx) -> Result<impl View> {
                     <div class="flex flex-col gap-2">
                         for option in poll.options.iter() {
                             <div
-                                class=(if poll.stopped_at_unix_ms.is_some()
+                                class=(if poll.is_stopped()
                                     && poll_max_votes > 0
                                     && option.votes == poll_max_votes {
                                     "relative flex items-center justify-between gap-3 overflow-hidden rounded-md border border-green-500 px-3 py-2"
@@ -666,7 +666,7 @@ async fn inbox_messages(cx: &Cx) -> Result<impl View> {
                                     "relative flex items-center justify-between gap-3 overflow-hidden rounded-md border border-border px-3 py-2"
                                 })
                             >
-                                if poll.stopped_at_unix_ms.is_some() {
+                                if poll.is_stopped() {
                                     <div
                                         class="pointer-events-none absolute inset-y-0 left-0 bg-muted"
                                         style=(format!(

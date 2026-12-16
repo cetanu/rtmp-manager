@@ -313,7 +313,7 @@ pub async fn chat_overlay_messages(
                     >
                         for option in poll.options.iter() {
                             <div
-                                class=(if poll.stopped_at_unix_ms.is_some()
+                                class=(if poll.is_stopped()
                                     && poll_max_votes > 0
                                     && option.votes == poll_max_votes {
                                     "chat-overlay-poll-option relative overflow-hidden rounded-lg border border-green-500 bg-white/5 px-5 py-4"
@@ -321,7 +321,7 @@ pub async fn chat_overlay_messages(
                                     "chat-overlay-poll-option relative overflow-hidden rounded-lg border border-white/10 bg-white/5 px-5 py-4"
                                 })
                             >
-                                if poll.stopped_at_unix_ms.is_some() {
+                                if poll.is_stopped() {
                                     <div
                                         class="pointer-events-none absolute inset-y-0 left-0 bg-white/10"
                                         style=(format!(
@@ -343,7 +343,7 @@ pub async fn chat_overlay_messages(
                                         </span>
                                         (option.label.clone())
                                     </span>
-                                    if poll.stopped_at_unix_ms.is_some() {
+                                    if poll.is_stopped() {
                                         <span class="shrink-0 font-bold tabular-nums">
                                             (format!("{}", option.votes))
                                         </span>

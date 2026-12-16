@@ -191,26 +191,63 @@ impl PomodoroState {
     }
 }
 
+/// Lifecycle phase of a poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PollPhase {
+    /// Accepting votes from viewers.
+    Active,
+    /// Voting closed; displaying final results until `results_ends_at_unix_ms`.
+    ShowingResults {
+        stopped_at_unix_ms: u64,
+        results_ends_at_unix_ms: u64,
+    },
+}
+
 /// A poll shown on the chat inbox and OBS overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollState {
     pub question: String,
     pub options: Vec<PollOption>,
     pub started_at_unix_ms: u64,
-    pub stopped_at_unix_ms: Option<u64>,
-    pub results_ends_at_unix_ms: Option<u64>,
+    pub phase: PollPhase,
 }
 
 impl PollState {
     pub fn is_active(&self) -> bool {
-        self.stopped_at_unix_ms.is_none()
+        matches!(self.phase, PollPhase::Active)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        matches!(self.phase, PollPhase::ShowingResults { .. })
     }
 
     pub fn is_showing_results(&self, now_unix_ms: u64) -> bool {
-        self.stopped_at_unix_ms.is_some()
-            && self
-                .results_ends_at_unix_ms
-                .is_some_and(|ends_at| now_unix_ms < ends_at)
+        matches!(
+            self.phase,
+            PollPhase::ShowingResults {
+                results_ends_at_unix_ms,
+                ..
+            } if now_unix_ms < results_ends_at_unix_ms
+        )
+    }
+
+    pub fn stopped_at_unix_ms(&self) -> Option<u64> {
+        match self.phase {
+            PollPhase::Active => None,
+            PollPhase::ShowingResults {
+                stopped_at_unix_ms, ..
+            } => Some(stopped_at_unix_ms),
+        }
+    }
+
+    pub fn results_ends_at_unix_ms(&self) -> Option<u64> {
+        match self.phase {
+            PollPhase::Active => None,
+            PollPhase::ShowingResults {
+                results_ends_at_unix_ms,
+                ..
+            } => Some(results_ends_at_unix_ms),
+        }
     }
 
     pub fn total_votes(&self) -> u64 {
