@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.24](https://github.com/cetanu/rtmp-manager/compare/v0.12.23...v0.12.24) - 2026-12-16
+
+### Added
+
+- persist webhook audit and application logs in sqlite
+
+### Other
+
+- formatting
+- *(web)* make If-None-Match ETag scanner state explicit
+- *(automations)* make CompiledRulesCache state explicit
+- *(web)* make OverlayHub subscriber lifecycle explicit with SubscriberPhase
+- *(automations)* make AlertQueue playback state explicit
+- *(oauth)* make token validity states explicit with TokenValidity
+- *(chat)* make YouTube web polling and gRPC session states explicit
+- *(chat)* make Pomodoro and poll expiry timers explicit with ExpiryTimer
+- *(chat)* make PollState lifecycle explicit with PollPhase
+- *(server)* make relay run, direct test, and RTMP session outcomes explicit
+- *(server)* make StreamActor preview, publish, and history states explicit
+
 ## [0.12.23](https://github.com/cetanu/rtmp-manager/compare/v0.12.22...v0.12.23) - 2026-12-11
 
 ### Fixed
