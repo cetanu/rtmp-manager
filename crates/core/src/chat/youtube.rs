@@ -112,8 +112,8 @@ async fn run_live_session<S: YouTubeChatSink>(
         );
     }
 
-    let mut session = resolve_session_with_retry(client, chat, &config.target).await;
-    poll_live_chat(client, chat, config, &mut session).await;
+    let session = resolve_session_with_retry(client, chat, &config.target).await;
+    poll_live_chat(client, chat, config, session).await;
 }
 
 async fn resolve_session_with_retry(
@@ -169,83 +169,124 @@ async fn poll_live_chat(
     client: &Client,
     chat: &impl YouTubeChatSink,
     config: &YouTubeChatConfig,
-    session: &mut LiveChatSession,
+    session: LiveChatSession,
 ) {
-    let mut retry_delay = Duration::from_secs(2);
-    let mut idle_polls = 0_u32;
+    enum WebPollState {
+        Polling {
+            session: LiveChatSession,
+            retry_delay: Duration,
+            idle_polls: u32,
+        },
+        ReResolving {
+            delay: Duration,
+        },
+    }
+
+    let mut state = WebPollState::Polling {
+        session,
+        retry_delay: Duration::from_secs(2),
+        idle_polls: 0,
+    };
 
     loop {
-        match fetch_innertube_page(client, session).await {
-            Ok(page) => {
-                retry_delay = Duration::from_secs(2);
-                session.continuation_token = page.next_continuation_token;
-                let mut accepted = 0_u64;
+        match &mut state {
+            WebPollState::Polling {
+                session,
+                retry_delay,
+                idle_polls,
+            } => match fetch_innertube_page(client, session).await {
+                Ok(page) => {
+                    *retry_delay = Duration::from_secs(2);
+                    session.continuation_token = page.next_continuation_token;
+                    let mut accepted = 0_u64;
 
-                for item in page.messages {
-                    if item.text.trim().is_empty() {
-                        continue;
-                    }
-                    match chat.enqueue(item).await {
-                        Ok(EnqueueOutcome::Accepted) => accepted += 1,
-                        Ok(EnqueueOutcome::Duplicate | EnqueueOutcome::Dropped) => {}
-                        Err(error) => {
-                            tracing::warn!("Discarding invalid YouTube chat message: {error}");
+                    for item in page.messages {
+                        if item.text.trim().is_empty() {
+                            continue;
+                        }
+                        match chat.enqueue(item).await {
+                            Ok(EnqueueOutcome::Accepted) => accepted += 1,
+                            Ok(EnqueueOutcome::Duplicate | EnqueueOutcome::Dropped) => {}
+                            Err(error) => {
+                                tracing::warn!("Discarding invalid YouTube chat message: {error}");
+                            }
                         }
                     }
+
+                    *idle_polls = if accepted == 0 {
+                        idle_polls.saturating_add(1)
+                    } else {
+                        0
+                    };
+
+                    let api_interval = Duration::from_millis(
+                        page.timeout_millis
+                            .clamp(POLL_TIMEOUT_MIN_MS, POLL_TIMEOUT_MAX_MS),
+                    );
+                    let base_interval = api_interval.max(config.min_poll_interval);
+                    let adaptive_delay = if config.adaptive_polling && *idle_polls >= 3 {
+                        Duration::from_secs(u64::from((*idle_polls - 2).min(5)) * 2)
+                    } else {
+                        Duration::ZERO
+                    };
+                    let poll_interval = base_interval + adaptive_delay;
+                    let detail = if accepted == 0 {
+                        format!(
+                            "Connected ({}); no new messages. Next poll in {:.1}s",
+                            session.video_id,
+                            poll_interval.as_secs_f32()
+                        )
+                    } else {
+                        format!(
+                            "Received {accepted} message(s) ({}); next poll in {:.1}s",
+                            session.video_id,
+                            poll_interval.as_secs_f32()
+                        )
+                    };
+                    chat.update_youtube_status(
+                        YouTubeIngestState::Polling,
+                        detail,
+                        Some(now_unix_ms()),
+                        Some(accepted),
+                    );
+                    tokio::time::sleep(poll_interval).await;
                 }
-
-                idle_polls = if accepted == 0 {
-                    idle_polls.saturating_add(1)
-                } else {
-                    0
-                };
-
-                let api_interval = Duration::from_millis(
-                    page.timeout_millis
-                        .clamp(POLL_TIMEOUT_MIN_MS, POLL_TIMEOUT_MAX_MS),
-                );
-                let base_interval = api_interval.max(config.min_poll_interval);
-                let adaptive_delay = if config.adaptive_polling && idle_polls >= 3 {
-                    Duration::from_secs(u64::from((idle_polls - 2).min(5)) * 2)
-                } else {
-                    Duration::ZERO
-                };
-                let poll_interval = base_interval + adaptive_delay;
-                let detail = if accepted == 0 {
-                    format!(
-                        "Connected ({}); no new messages. Next poll in {:.1}s",
-                        session.video_id,
-                        poll_interval.as_secs_f32()
-                    )
-                } else {
-                    format!(
-                        "Received {accepted} message(s) ({}); next poll in {:.1}s",
-                        session.video_id,
-                        poll_interval.as_secs_f32()
-                    )
-                };
-                chat.update_youtube_status(
-                    YouTubeIngestState::Polling,
-                    detail,
-                    Some(now_unix_ms()),
-                    Some(accepted),
-                );
-                tokio::time::sleep(poll_interval).await;
-            }
-            Err(PollFailure::SessionExpired(reason)) => {
-                let detail = format!(
-                    "YouTube live chat session ended or expired ({reason:#}). Re-resolving active stream..."
-                );
-                tracing::warn!("{detail}");
-                chat.update_youtube_status(YouTubeIngestState::Resolving, detail, None, None);
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                Err(PollFailure::SessionExpired(reason)) => {
+                    let detail = format!(
+                        "YouTube live chat session ended or expired ({reason:#}). Re-resolving active stream..."
+                    );
+                    tracing::warn!("{detail}");
+                    chat.update_youtube_status(YouTubeIngestState::Resolving, detail, None, None);
+                    state = WebPollState::ReResolving {
+                        delay: Duration::from_secs(5),
+                    };
+                }
+                Err(PollFailure::Retry(error)) => {
+                    let detail = format!(
+                        "YouTube chat poll failed: {error:#}. Retrying in {} seconds",
+                        retry_delay.as_secs()
+                    );
+                    tracing::warn!("{detail}");
+                    chat.update_youtube_status(YouTubeIngestState::Error, detail, None, None);
+                    tokio::time::sleep(*retry_delay).await;
+                    *retry_delay = (*retry_delay * 2).min(Duration::from_secs(60));
+                }
+            },
+            WebPollState::ReResolving { delay } => {
+                tokio::time::sleep(*delay).await;
                 match resolve_live_chat_session(client, &config.target).await {
                     Ok(new_session) => {
-                        *session = new_session;
+                        state = WebPollState::Polling {
+                            session: new_session,
+                            retry_delay: Duration::from_secs(2),
+                            idle_polls: 0,
+                        };
                     }
                     Err(error) => {
+                        let next_delay = (*delay * 2).min(Duration::from_secs(60));
                         let err_detail = format!(
-                            "Failed to re-resolve YouTube stream: {error:#}. Retrying in 10s"
+                            "Failed to re-resolve YouTube stream: {error:#}. Retrying in {}s",
+                            next_delay.as_secs()
                         );
                         tracing::warn!("{err_detail}");
                         chat.update_youtube_status(
@@ -254,19 +295,9 @@ async fn poll_live_chat(
                             None,
                             None,
                         );
-                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        *delay = next_delay;
                     }
                 }
-            }
-            Err(PollFailure::Retry(error)) => {
-                let detail = format!(
-                    "YouTube chat poll failed: {error:#}. Retrying in {} seconds",
-                    retry_delay.as_secs()
-                );
-                tracing::warn!("{detail}");
-                chat.update_youtube_status(YouTubeIngestState::Error, detail, None, None);
-                tokio::time::sleep(retry_delay).await;
-                retry_delay = (retry_delay * 2).min(Duration::from_secs(60));
             }
         }
     }

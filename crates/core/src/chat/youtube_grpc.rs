@@ -312,7 +312,7 @@ pub(crate) async fn run_stream_list<S: YouTubeChatSink>(
         None,
     );
 
-    let mut resolved = match resolve_with_retry(http, chat, &config.target, &initial_token).await {
+    let resolved = match resolve_with_retry(http, chat, &config.target, &initial_token).await {
         Ok(resolved) => resolved,
         Err(reason) => return StreamListExit::FallbackToWeb(reason),
     };
@@ -333,8 +333,22 @@ pub(crate) async fn run_stream_list<S: YouTubeChatSink>(
         None,
     );
 
-    let mut next_page_token: Option<String> = None;
-    let mut consecutive_transient_errors: u32 = 0;
+    enum GrpcLoopState {
+        Streaming {
+            resolved: ResolvedLiveChat,
+            next_page_token: Option<String>,
+            consecutive_transient_errors: u32,
+        },
+        ReResolving {
+            detail: &'static str,
+        },
+    }
+
+    let mut state = GrpcLoopState::Streaming {
+        resolved,
+        next_page_token: None,
+        consecutive_transient_errors: 0,
+    };
 
     loop {
         let access_token = match oauth_cfg
@@ -355,82 +369,86 @@ pub(crate) async fn run_stream_list<S: YouTubeChatSink>(
             }
         };
 
-        match stream_once(
-            channel.clone(),
-            &access_token,
-            &resolved,
-            &mut next_page_token,
-            chat,
-        )
-        .await
-        {
-            Ok(StreamCycleOutcome::Continue) => {
-                consecutive_transient_errors = 0;
-                tokio::time::sleep(STREAM_LIST_RECONNECT_DELAY).await;
-            }
-            Ok(StreamCycleOutcome::ChatEnded) => {
-                consecutive_transient_errors = 0;
-                next_page_token = None;
+        match &mut state {
+            GrpcLoopState::Streaming {
+                resolved,
+                next_page_token,
+                consecutive_transient_errors,
+            } => match stream_once(
+                channel.clone(),
+                &access_token,
+                resolved,
+                next_page_token,
+                chat,
+            )
+            .await
+            {
+                Ok(StreamCycleOutcome::Continue) => {
+                    *consecutive_transient_errors = 0;
+                    tokio::time::sleep(STREAM_LIST_RECONNECT_DELAY).await;
+                }
+                Ok(StreamCycleOutcome::ChatEnded) => {
+                    state = GrpcLoopState::ReResolving {
+                        detail: "YouTube live chat ended; re-resolving active broadcast...",
+                    };
+                }
+                Err(status) => {
+                    if should_fallback_on_status(&status) {
+                        return StreamListExit::FallbackToWeb(format!(
+                            "YouTube gRPC streamList returned {:?}: {}",
+                            status.code(),
+                            status.message()
+                        ));
+                    }
+
+                    if status.code() == Code::NotFound {
+                        state = GrpcLoopState::ReResolving {
+                            detail: "YouTube live chat not found; re-resolving broadcast...",
+                        };
+                        continue;
+                    }
+
+                    *consecutive_transient_errors =
+                        consecutive_transient_errors.saturating_add(1);
+                    if *consecutive_transient_errors >= MAX_CONSECUTIVE_TRANSIENT_ERRORS {
+                        return StreamListExit::FallbackToWeb(format!(
+                            "YouTube gRPC streamList failed {consecutive_transient_errors} times ({:?}: {})",
+                            status.code(),
+                            status.message()
+                        ));
+                    }
+
+                    let backoff =
+                        STREAM_LIST_RECONNECT_DELAY * (1 << (*consecutive_transient_errors - 1));
+                    let detail = format!(
+                        "YouTube gRPC streamList error ({:?}: {}). Retrying in {}s",
+                        status.code(),
+                        status.message(),
+                        backoff.as_secs()
+                    );
+                    tracing::warn!("{detail}");
+                    chat.update_youtube_status(YouTubeIngestState::Error, detail, None, None);
+                    tokio::time::sleep(backoff).await;
+                }
+            },
+            GrpcLoopState::ReResolving { detail } => {
                 chat.update_youtube_status(
                     YouTubeIngestState::Resolving,
-                    "YouTube live chat ended; re-resolving active broadcast...".to_string(),
+                    (*detail).to_string(),
                     None,
                     None,
                 );
                 tokio::time::sleep(RESOLVE_RETRY_DELAY).await;
                 match resolve_with_retry(http, chat, &config.target, &access_token).await {
-                    Ok(new_resolved) => resolved = new_resolved,
+                    Ok(new_resolved) => {
+                        state = GrpcLoopState::Streaming {
+                            resolved: new_resolved,
+                            next_page_token: None,
+                            consecutive_transient_errors: 0,
+                        };
+                    }
                     Err(reason) => return StreamListExit::FallbackToWeb(reason),
                 }
-            }
-            Err(status) => {
-                if should_fallback_on_status(&status) {
-                    return StreamListExit::FallbackToWeb(format!(
-                        "YouTube gRPC streamList returned {:?}: {}",
-                        status.code(),
-                        status.message()
-                    ));
-                }
-
-                if status.code() == Code::NotFound {
-                    next_page_token = None;
-                    chat.update_youtube_status(
-                        YouTubeIngestState::Resolving,
-                        "YouTube live chat not found; re-resolving broadcast...".to_string(),
-                        None,
-                        None,
-                    );
-                    tokio::time::sleep(RESOLVE_RETRY_DELAY).await;
-                    match resolve_with_retry(http, chat, &config.target, &access_token).await {
-                        Ok(new_resolved) => {
-                            resolved = new_resolved;
-                            consecutive_transient_errors = 0;
-                            continue;
-                        }
-                        Err(reason) => return StreamListExit::FallbackToWeb(reason),
-                    }
-                }
-
-                consecutive_transient_errors = consecutive_transient_errors.saturating_add(1);
-                if consecutive_transient_errors >= MAX_CONSECUTIVE_TRANSIENT_ERRORS {
-                    return StreamListExit::FallbackToWeb(format!(
-                        "YouTube gRPC streamList failed {consecutive_transient_errors} times ({:?}: {})",
-                        status.code(),
-                        status.message()
-                    ));
-                }
-
-                let backoff =
-                    STREAM_LIST_RECONNECT_DELAY * (1 << (consecutive_transient_errors - 1));
-                let detail = format!(
-                    "YouTube gRPC streamList error ({:?}: {}). Retrying in {}s",
-                    status.code(),
-                    status.message(),
-                    backoff.as_secs()
-                );
-                tracing::warn!("{detail}");
-                chat.update_youtube_status(YouTubeIngestState::Error, detail, None, None);
-                tokio::time::sleep(backoff).await;
             }
         }
     }
