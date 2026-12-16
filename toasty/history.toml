@@ -59,3 +59,13 @@ snapshot_name = "0010_snapshot.toml"
 id = 6254041675365445646
 name = "0011_add_oauth_tokens.sql"
 snapshot_name = "0011_snapshot.toml"
+
+[[migrations]]
+id = 2692782854362302175
+name = "0012_add_webhook_audit.sql"
+snapshot_name = "0012_snapshot.toml"
+
+[[migrations]]
+id = 6184148621290589364
+name = "0013_add_app_logs.sql"
+snapshot_name = "0013_snapshot.toml"

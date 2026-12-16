@@ -1,16 +1,36 @@
+use anyhow::Result;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::broadcast;
+#[cfg(test)]
+use tokio::sync::oneshot;
+use tokio::sync::{broadcast, mpsc};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 
 pub const CAPACITY: usize = 500;
 static LOGS: OnceLock<Arc<LogBuffer>> = OnceLock::new();
+
+#[derive(Debug, toasty::Model)]
+#[table = "app_logs"]
+struct StoredAppLog {
+    #[key]
+    id: u64,
+    timestamp_ms: u64,
+    level: String,
+    target: String,
+    message: String,
+}
+
+enum PersistCommand {
+    Insert(Arc<LogEntry>),
+    #[cfg(test)]
+    Flush(oneshot::Sender<()>),
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct LogEntry {
@@ -24,6 +44,7 @@ pub struct LogEntry {
 struct LogBufferState {
     entries: VecDeque<Arc<LogEntry>>,
     next_id: u64,
+    persist_tx: Option<mpsc::UnboundedSender<PersistCommand>>,
 }
 
 pub struct LogBuffer {
@@ -59,6 +80,7 @@ impl LogBuffer {
             state: Mutex::new(LogBufferState {
                 entries: VecDeque::with_capacity(CAPACITY),
                 next_id: 1,
+                persist_tx: None,
             }),
             error_count: AtomicU64::new(0),
             warn_count: AtomicU64::new(0),
@@ -106,6 +128,87 @@ impl LogBuffer {
         (snapshot, receiver)
     }
 
+    pub async fn attach_database(&self, mut db: toasty::Db) -> Result<()> {
+        let mut rows = StoredAppLog::all()
+            .order_by(StoredAppLog::fields().id().desc())
+            .limit(CAPACITY)
+            .exec(&mut db)
+            .await?;
+        rows.reverse();
+
+        let (persist_tx, mut persist_rx) = mpsc::unbounded_channel();
+        let early_entries: Vec<Arc<LogEntry>> = {
+            let mut state = self.state.lock();
+            let existing: Vec<Arc<LogEntry>> = state.entries.drain(..).collect();
+
+            let mut max_id = 0u64;
+            let mut combined = VecDeque::with_capacity(CAPACITY);
+            for row in rows {
+                max_id = max_id.max(row.id);
+                combined.push_back(Arc::new(LogEntry {
+                    id: row.id,
+                    timestamp_ms: u128::from(row.timestamp_ms),
+                    level: row.level,
+                    target: row.target,
+                    message: row.message,
+                }));
+            }
+
+            let mut next_id = max_id.saturating_add(1);
+            let mut to_persist = Vec::with_capacity(existing.len());
+            for entry in existing {
+                let mut renumbered = (*entry).clone();
+                renumbered.id = next_id;
+                next_id = next_id.saturating_add(1);
+                let arc = Arc::new(renumbered);
+                if combined.len() == CAPACITY {
+                    combined.pop_front();
+                }
+                combined.push_back(Arc::clone(&arc));
+                to_persist.push(arc);
+            }
+
+            state.entries = combined;
+            state.next_id = next_id;
+            state.persist_tx = Some(persist_tx.clone());
+            to_persist
+        };
+
+        for entry in early_entries {
+            let _ = persist_tx.send(PersistCommand::Insert(entry));
+        }
+
+        tokio::spawn(async move {
+            while let Some(cmd) = persist_rx.recv().await {
+                match cmd {
+                    PersistCommand::Insert(entry) => {
+                        if let Err(error) = persist_entry(&mut db, &entry).await {
+                            // Use stderr instead of tracing to avoid recursive log events.
+                            eprintln!("Failed to persist app log entry: {error:#}");
+                        }
+                    }
+                    #[cfg(test)]
+                    PersistCommand::Flush(tx) => {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush(&self) {
+        let tx = self.state.lock().persist_tx.clone();
+        if let Some(tx) = tx {
+            let (done_tx, done_rx) = oneshot::channel();
+            if tx.send(PersistCommand::Flush(done_tx)).is_ok() {
+                let _ = done_rx.await;
+            }
+        }
+    }
+
     pub fn push(&self, mut entry: LogEntry) {
         // Best-effort URL redaction for the live log viewer: full secret
         // redaction happens at the log call site via `redact_secrets`.
@@ -118,8 +221,30 @@ impl LogBuffer {
             state.entries.pop_front();
         }
         state.entries.push_back(Arc::clone(&entry));
+        if let Some(tx) = &state.persist_tx {
+            let _ = tx.send(PersistCommand::Insert(Arc::clone(&entry)));
+        }
         let _ = self.sender.send(entry);
     }
+}
+
+async fn persist_entry(db: &mut toasty::Db, entry: &LogEntry) -> Result<()> {
+    StoredAppLog::create()
+        .id(entry.id)
+        .timestamp_ms(u64::try_from(entry.timestamp_ms).unwrap_or(u64::MAX))
+        .level(&entry.level)
+        .target(&entry.target)
+        .message(&entry.message)
+        .exec(db)
+        .await?;
+
+    toasty::sql::statement(
+        "DELETE FROM app_logs WHERE id NOT IN (SELECT id FROM app_logs ORDER BY id DESC LIMIT ?1)",
+    )
+    .bind(CAPACITY as i64)
+    .exec(db)
+    .await?;
+    Ok(())
 }
 
 pub struct LogLayer {
@@ -289,5 +414,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn persists_and_restores_logs_including_early_startup_entries() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rtmp-app-logs-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("config.sqlite3");
+        let db = crate::db::connect(&db_path).await.unwrap();
+        crate::db::run_migrations(&db).await.unwrap();
+
+        let first = LogBuffer::new();
+        first.push(test_entry("early-startup"));
+        first.attach_database(db.clone()).await.unwrap();
+        first.push(test_entry("after-attach"));
+        first.flush().await;
+        drop(first);
+
+        // Simulate restart: push an early startup log before attaching DB.
+        let second = LogBuffer::new();
+        second.push(test_entry("second-boot-early"));
+        second.attach_database(db.clone()).await.unwrap();
+        second.push(test_entry("second-boot-after"));
+        second.flush().await;
+
+        let messages: Vec<String> = second
+            .snapshot()
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                "early-startup",
+                "after-attach",
+                "second-boot-early",
+                "second-boot-after",
+            ]
+        );
+        let ids: Vec<u64> = second
+            .snapshot()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

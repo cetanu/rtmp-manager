@@ -63,6 +63,7 @@ impl AppHandle {
         )
         .await?;
         telemetry.spawn_reporter(config_handle.clone(), Arc::clone(&metrics));
+        let webhook_audit = Arc::new(WebhookAudit::load(config_handle.database().clone()).await?);
         let handle = Self {
             stream,
             chat,
@@ -70,7 +71,7 @@ impl AppHandle {
             metrics,
             telemetry,
             http_client,
-            webhook_audit: Arc::new(WebhookAudit::new()),
+            webhook_audit,
             oauth,
         };
 

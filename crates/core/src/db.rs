@@ -87,6 +87,8 @@ mod tests {
             "notification_state",
             "notification_deliveries",
             "oauth_tokens",
+            "webhook_audit",
+            "app_logs",
             "__toasty_migrations",
         ] {
             assert!(

@@ -79,7 +79,7 @@ fn install_systemd(work_dir: &Path, config_path: &Path) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let (_, log_layer) = rtmp_core::log_buffer::init();
+    let (log_buffer, log_layer) = rtmp_core::log_buffer::init();
     let mut log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "rtmp_proxy=info,rtmp_core=info,rtmp_web=info,rtmp_rs=off".into());
     if let Ok(directive) = "rtmp_rs=off".parse() {
@@ -111,6 +111,7 @@ async fn main() -> Result<()> {
     }
     let database = rtmp_core::db::connect(&database_path).await?;
     rtmp_core::db::run_migrations(&database).await?;
+    log_buffer.attach_database(database.clone()).await?;
     let (config_handle, config) = ConfigHandle::open_with_database(&cli.config, database).await?;
 
     let metrics = Arc::new(Metrics::default());

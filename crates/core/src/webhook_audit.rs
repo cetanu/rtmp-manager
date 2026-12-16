@@ -1,12 +1,33 @@
+use anyhow::Result;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::mpsc;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 pub const CAPACITY: usize = 25;
 pub const MAX_PAYLOAD_BYTES: usize = 128 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_HEADER_VALUE_BYTES: usize = 512;
+
+#[derive(Debug, toasty::Model)]
+#[table = "webhook_audit"]
+struct StoredWebhookAudit {
+    #[key]
+    id: u64,
+    timestamp_ms: u64,
+    method: String,
+    platform: String,
+    outcome: String,
+    status_code: u64,
+    detail: Option<String>,
+    content_type: Option<String>,
+    headers_json: String,
+    payload: String,
+    body_bytes: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebhookOutcome {
@@ -32,6 +53,15 @@ impl WebhookOutcome {
             Self::Duplicate => "Duplicate",
             Self::Rejected => "Rejected",
             Self::Error => "Error",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "accepted" => Self::Accepted,
+            "duplicate" => Self::Duplicate,
+            "rejected" => Self::Rejected,
+            _ => Self::Error,
         }
     }
 }
@@ -92,10 +122,17 @@ impl WebhookAuditEntry {
     }
 }
 
+enum PersistCommand {
+    Insert(Arc<WebhookAuditEntry>),
+    #[cfg(test)]
+    Flush(oneshot::Sender<()>),
+}
+
 pub struct WebhookAudit {
     entries: Mutex<VecDeque<Arc<WebhookAuditEntry>>>,
     next_id: AtomicU64,
     changed: tokio::sync::watch::Sender<()>,
+    persist_tx: Option<mpsc::UnboundedSender<PersistCommand>>,
 }
 
 impl Default for WebhookAudit {
@@ -110,6 +147,70 @@ impl WebhookAudit {
             entries: Mutex::new(VecDeque::with_capacity(CAPACITY)),
             next_id: AtomicU64::new(1),
             changed: tokio::sync::watch::channel(()).0,
+            persist_tx: None,
+        }
+    }
+
+    pub async fn load(mut db: toasty::Db) -> Result<Self> {
+        let mut rows = StoredWebhookAudit::all()
+            .order_by(StoredWebhookAudit::fields().id().desc())
+            .limit(CAPACITY)
+            .exec(&mut db)
+            .await?;
+        rows.reverse();
+
+        let mut entries = VecDeque::with_capacity(CAPACITY);
+        let mut max_id = 0u64;
+        for row in rows {
+            max_id = max_id.max(row.id);
+            let headers = serde_json::from_str(&row.headers_json).unwrap_or_default();
+            entries.push_back(Arc::new(WebhookAuditEntry {
+                id: row.id,
+                timestamp_ms: u128::from(row.timestamp_ms),
+                method: row.method,
+                platform: row.platform,
+                outcome: WebhookOutcome::parse(&row.outcome),
+                status_code: u16::try_from(row.status_code).unwrap_or(500),
+                detail: row.detail,
+                content_type: row.content_type,
+                headers,
+                payload: row.payload,
+                body_bytes: usize::try_from(row.body_bytes).unwrap_or(usize::MAX),
+            }));
+        }
+
+        let (persist_tx, mut persist_rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(cmd) = persist_rx.recv().await {
+                match cmd {
+                    PersistCommand::Insert(entry) => {
+                        if let Err(error) = persist_entry(&mut db, &entry).await {
+                            tracing::warn!("Failed to persist webhook audit entry: {error:#}");
+                        }
+                    }
+                    #[cfg(test)]
+                    PersistCommand::Flush(tx) => {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            entries: Mutex::new(entries),
+            next_id: AtomicU64::new(max_id.saturating_add(1)),
+            changed: tokio::sync::watch::channel(()).0,
+            persist_tx: Some(persist_tx),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn flush(&self) {
+        if let Some(tx) = &self.persist_tx {
+            let (done_tx, done_rx) = oneshot::channel();
+            if tx.send(PersistCommand::Flush(done_tx)).is_ok() {
+                let _ = done_rx.await;
+            }
         }
     }
 
@@ -144,10 +245,13 @@ impl WebhookAudit {
             } else {
                 None
             };
-            entries.push_back(entry);
+            entries.push_back(Arc::clone(&entry));
             evicted
         };
         drop(evicted);
+        if let Some(tx) = &self.persist_tx {
+            let _ = tx.send(PersistCommand::Insert(entry));
+        }
         self.changed.send_replace(());
     }
 
@@ -181,6 +285,35 @@ impl WebhookAudit {
             .map(|entry| (**entry).clone())
             .collect()
     }
+}
+
+async fn persist_entry(db: &mut toasty::Db, entry: &WebhookAuditEntry) -> Result<()> {
+    let headers_json = serde_json::to_string(&entry.headers)?;
+    let mut builder = StoredWebhookAudit::create()
+        .id(entry.id)
+        .timestamp_ms(u64::try_from(entry.timestamp_ms).unwrap_or(u64::MAX))
+        .method(&entry.method)
+        .platform(&entry.platform)
+        .outcome(entry.outcome.as_str())
+        .status_code(u64::from(entry.status_code))
+        .headers_json(headers_json)
+        .payload(&entry.payload)
+        .body_bytes(u64::try_from(entry.body_bytes).unwrap_or(u64::MAX));
+    if let Some(detail) = &entry.detail {
+        builder = builder.detail(detail);
+    }
+    if let Some(content_type) = &entry.content_type {
+        builder = builder.content_type(content_type);
+    }
+    builder.exec(db).await?;
+
+    toasty::sql::statement(
+        "DELETE FROM webhook_audit WHERE id NOT IN (SELECT id FROM webhook_audit ORDER BY id DESC LIMIT ?1)",
+    )
+    .bind(CAPACITY as i64)
+    .exec(db)
+    .await?;
+    Ok(())
 }
 
 fn sanitize_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
@@ -341,5 +474,73 @@ mod tests {
         let entry = audit.get(summary.id).expect("entry recorded");
         assert_eq!(entry.body_bytes, oversized.len());
         assert_eq!(entry.payload.len(), MAX_PAYLOAD_BYTES);
+    }
+
+    #[tokio::test]
+    async fn persists_and_restores_latest_entries_across_restarts() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rtmp-webhook-audit-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("config.sqlite3");
+        let db = crate::db::connect(&db_path).await.unwrap();
+        crate::db::run_migrations(&db).await.unwrap();
+
+        let audit = WebhookAudit::load(db.clone()).await.unwrap();
+        for number in 0..(CAPACITY + 3) {
+            audit.record(WebhookAuditRecord {
+                method: "POST",
+                platform: "kick",
+                outcome: WebhookOutcome::Accepted,
+                status_code: 200,
+                detail: Some("Accepted"),
+                content_type: Some("application/json"),
+                headers: &[("Authorization".to_owned(), "Bearer secret".to_owned())],
+                body: format!(r#"{{"n":{number}}}"#).as_bytes(),
+            });
+        }
+        audit.flush().await;
+        drop(audit);
+
+        // Simulate restart by loading from the same database.
+        let restored = WebhookAudit::load(db.clone()).await.unwrap();
+        let entries = restored.snapshot();
+        assert_eq!(entries.len(), CAPACITY);
+        assert_eq!(entries.first().unwrap().id, (CAPACITY + 3) as u64);
+        assert_eq!(
+            entries.first().unwrap().payload,
+            format!(r#"{{"n":{}}}"#, CAPACITY + 2)
+        );
+        assert_eq!(entries.last().unwrap().id, 4);
+        assert_eq!(entries.last().unwrap().payload, r#"{"n":3}"#);
+        assert_eq!(
+            entries.first().unwrap().headers,
+            vec![("authorization".to_owned(), "[redacted]".to_owned())]
+        );
+
+        // New entries continue with monotonic IDs after restart.
+        restored.record(WebhookAuditRecord {
+            method: "POST",
+            platform: "x",
+            outcome: WebhookOutcome::Rejected,
+            status_code: 400,
+            detail: Some("Bad signature"),
+            content_type: Some("text/plain"),
+            headers: &[],
+            body: b"after-restart",
+        });
+        restored.flush().await;
+
+        let latest = restored.summaries().into_iter().next().unwrap();
+        assert_eq!(latest.id, (CAPACITY + 4) as u64);
+        assert_eq!(latest.outcome, WebhookOutcome::Rejected);
+        assert_eq!(latest.status_code, 400);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
