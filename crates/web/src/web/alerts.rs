@@ -88,25 +88,29 @@ fn header_matches_etag(header: &str, etag: &str) -> bool {
     if trimmed == "*" {
         return true;
     }
-    let mut in_quotes = false;
-    let mut escaped = false;
+    enum ScanState {
+        Unquoted,
+        InQuotes,
+        InQuotesEscaped,
+    }
+    let mut state = ScanState::Unquoted;
     let mut start = 0;
     for (idx, ch) in trimmed.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
+        state = match (state, ch) {
+            (ScanState::InQuotesEscaped, _) => ScanState::InQuotes,
+            (ScanState::InQuotes, '\\') => ScanState::InQuotesEscaped,
+            (ScanState::InQuotes, '"') => ScanState::Unquoted,
+            (ScanState::InQuotes, _) => ScanState::InQuotes,
+            (ScanState::Unquoted, '"') => ScanState::InQuotes,
+            (ScanState::Unquoted, ',') => {
                 if tag_matches_etag(&trimmed[start..idx], etag) {
                     return true;
                 }
                 start = idx + 1;
+                ScanState::Unquoted
             }
-            _ => {}
-        }
+            (ScanState::Unquoted, _) => ScanState::Unquoted,
+        };
     }
     tag_matches_etag(&trimmed[start..], etag)
 }
