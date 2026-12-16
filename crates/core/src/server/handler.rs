@@ -21,6 +21,9 @@ impl ProxyHandler {
             sessions: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }
+    fn finish_session(&self, session_id: u64) -> Option<String> {
+        self.sessions.lock().remove(&session_id)
+    }
 }
 
 impl RtmpHandler for ProxyHandler {
@@ -73,17 +76,15 @@ impl RtmpHandler for ProxyHandler {
 
     async fn on_unpublish(&self, ctx: &StreamContext) {
         info!("Stream stopped publishing");
-        {
-            self.sessions.lock().remove(&ctx.session.session_id);
+        if let Some(stream_key) = self.finish_session(ctx.session.session_id) {
+            self.app.stream.end_stream(&stream_key).await;
         }
-        self.app.stream.end_stream(&ctx.stream_key).await;
     }
 
     async fn on_disconnect(&self, ctx: &SessionContext) {
         info!(session_id = %ctx.session_id, "Client disconnected");
         // Abrupt disconnects may skip on_unpublish: tear down by session map.
-        let stream_key = { self.sessions.lock().remove(&ctx.session_id) };
-        if let Some(stream_key) = stream_key {
+        if let Some(stream_key) = self.finish_session(ctx.session_id) {
             self.app.stream.end_stream(&stream_key).await;
         }
     }

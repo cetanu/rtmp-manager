@@ -321,27 +321,36 @@ pub fn run_direct_test(
                     })
                 });
 
+                enum DirectTestOutcome {
+                    Succeeded,
+                    Failed(std::process::ExitStatus),
+                    WaitError(std::io::Error),
+                    TimedOut,
+                }
+
                 let process_timeout = direct_test_timeout(duration_secs);
-                let (exit_status, timed_out) =
-                    match tokio::time::timeout(process_timeout, child.wait()).await {
-                        Ok(status) => (status, false),
-                        Err(_) => {
-                            tracing::error!(
-                                name = %target.name,
-                                timeout_secs = process_timeout.as_secs(),
-                                "Direct target test timed out; terminating FFmpeg"
-                            );
-                            let _ = child.start_kill();
-                            // Bound the second wait so a hung ffmpeg can't hold the slot forever.
-                            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-                                Ok(status) => (status, true),
-                                Err(_) => {
-                                    let _ = child.kill().await;
-                                    (child.wait().await, true)
-                                }
-                            }
+                let outcome = match tokio::time::timeout(process_timeout, child.wait()).await {
+                    Ok(Ok(status)) if status.success() => DirectTestOutcome::Succeeded,
+                    Ok(Ok(status)) => DirectTestOutcome::Failed(status),
+                    Ok(Err(error)) => DirectTestOutcome::WaitError(error),
+                    Err(_) => {
+                        tracing::error!(
+                            name = %target.name,
+                            timeout_secs = process_timeout.as_secs(),
+                            "Direct target test timed out; terminating FFmpeg"
+                        );
+                        let _ = child.start_kill();
+                        // Bound the second wait so a hung ffmpeg can't hold the slot forever.
+                        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+                            .await
+                            .is_err()
+                        {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
                         }
-                    };
+                        DirectTestOutcome::TimedOut
+                    }
+                };
                 bitrate.update_from_ffmpeg(0);
                 metrics.unregister_target(&target.name);
 
@@ -373,9 +382,9 @@ pub fn run_direct_test(
                     metrics.add_egress_bytes(total_bytes);
                 }
 
-                match exit_status {
-                    _ if timed_out => {}
-                    Ok(status) if status.success() => {
+                match outcome {
+                    DirectTestOutcome::TimedOut => {}
+                    DirectTestOutcome::Succeeded => {
                         if total_bytes > 0 {
                             tracing::info!(
                                 name = %target.name,
@@ -389,7 +398,7 @@ pub fn run_direct_test(
                             );
                         }
                     }
-                    Ok(status) => {
+                    DirectTestOutcome::Failed(status) => {
                         let detail = safe_ffmpeg_failure(
                             &captured_stderr,
                             &[target.stream_key.clone(), destination],
@@ -401,7 +410,7 @@ pub fn run_direct_test(
                             "Direct target test failed"
                         );
                     }
-                    Err(error) => {
+                    DirectTestOutcome::WaitError(error) => {
                         tracing::error!(
                             name = %target.name,
                             %error,
@@ -649,42 +658,49 @@ async fn supervise_relay_with<F>(
             }))
         });
 
-        let exit = tokio::select! {
+        enum RelayRunOutcome {
+            Cancelled,
+            Exited(std::io::Result<std::process::ExitStatus>),
+        }
+
+        let outcome = tokio::select! {
             biased;
             _ = wait_for_cancel(&mut cancel) => {
                 let _ = child.start_kill();
                 // Bound the wait so a hung ffmpeg can't hold the slot forever.
                 let _ = tokio::time::timeout(RELAY_CANCEL_TIMEOUT, child.wait()).await;
-                None
+                RelayRunOutcome::Cancelled
             }
-            result = child.wait() => Some(result),
+            result = child.wait() => RelayRunOutcome::Exited(result),
         };
         bitrate.update_from_ffmpeg(0);
-        if exit.is_none() {
-            if let Some(task) = stdout_task {
-                task.abort_and_join().await;
-            }
-            if let Some(task) = stderr_task {
-                task.abort_and_join().await;
-            }
-            drop(ffmpeg_slot);
-            break;
-        }
-        if let Some(task) = stdout_task
-            && let Err(join_error) = task.join().await
-        {
-            tracing::warn!(name = %target.name, %join_error, "Relay stdout drain task failed");
-        }
-        if let Some(task) = stderr_task
-            && let Err(join_error) = task.join().await
-        {
-            tracing::warn!(name = %target.name, %join_error, "Relay stderr drain task failed");
-        }
-        // Release the ffmpeg slot before the reconnect backoff sleep.
-        drop(ffmpeg_slot);
 
-        let Some(exit) = exit else {
-            break;
+        let exit = match outcome {
+            RelayRunOutcome::Cancelled => {
+                if let Some(task) = stdout_task {
+                    task.abort_and_join().await;
+                }
+                if let Some(task) = stderr_task {
+                    task.abort_and_join().await;
+                }
+                drop(ffmpeg_slot);
+                break;
+            }
+            RelayRunOutcome::Exited(exit) => {
+                if let Some(task) = stdout_task
+                    && let Err(join_error) = task.join().await
+                {
+                    tracing::warn!(name = %target.name, %join_error, "Relay stdout drain task failed");
+                }
+                if let Some(task) = stderr_task
+                    && let Err(join_error) = task.join().await
+                {
+                    tracing::warn!(name = %target.name, %join_error, "Relay stderr drain task failed");
+                }
+                // Release the ffmpeg slot before the reconnect backoff sleep.
+                drop(ffmpeg_slot);
+                exit
+            }
         };
         telemetry.record_relay_failure();
         match exit {
