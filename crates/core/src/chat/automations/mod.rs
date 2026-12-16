@@ -214,18 +214,14 @@ struct CompiledRuleSet {
     internal: Vec<Arc<CompiledJmesRule>>,
 }
 
-struct CompiledRulesCache {
-    generation: Option<u64>,
-    rules: Arc<CompiledRuleSet>,
-}
-
-impl Default for CompiledRulesCache {
-    fn default() -> Self {
-        Self {
-            generation: None,
-            rules: Arc::new(CompiledRuleSet::default()),
-        }
-    }
+#[derive(Default)]
+enum CompiledRulesCache {
+    #[default]
+    Cold,
+    Warm {
+        generation: u64,
+        rules: Arc<CompiledRuleSet>,
+    },
 }
 
 fn compile_rule_set(
@@ -392,11 +388,12 @@ impl AutomationEngine {
     }
 
     fn cached_rules_if_fresh(&self, generation: u64) -> Option<Arc<CompiledRuleSet>> {
-        let guard = self.cache.read();
-        if guard.generation == Some(generation) {
-            Some(Arc::clone(&guard.rules))
-        } else {
-            None
+        match &*self.cache.read() {
+            CompiledRulesCache::Warm {
+                generation: cached_gen,
+                rules,
+            } if *cached_gen == generation => Some(Arc::clone(rules)),
+            _ => None,
         }
     }
 
@@ -412,27 +409,30 @@ impl AutomationEngine {
             return Ok(rules);
         }
 
-        let previous = Arc::clone(&self.cache.read().rules);
+        let previous = match &*self.cache.read() {
+            CompiledRulesCache::Warm { rules, .. } => Some(Arc::clone(rules)),
+            CompiledRulesCache::Cold => None,
+        };
         let mut db = self.db.clone();
         let rows = StoredAutomation::filter(StoredAutomation::fields().enabled().eq(true))
             .order_by(StoredAutomation::fields().id().asc())
             .exec(&mut db)
             .await?;
 
-        let (compiled, newly_compiled) =
-            tokio::task::spawn_blocking(move || compile_rule_set(rows, Some(previous.as_ref())))
-                .await??;
+        let (compiled, newly_compiled) = tokio::task::spawn_blocking(move || {
+            compile_rule_set(rows, previous.as_deref())
+        })
+        .await??;
         if newly_compiled > 0 {
             self.compile_count
                 .fetch_add(newly_compiled, Ordering::Release);
         }
 
         let compiled = Arc::new(compiled);
-        {
-            let mut guard = self.cache.write();
-            guard.generation = Some(current_gen);
-            guard.rules = Arc::clone(&compiled);
-        }
+        *self.cache.write() = CompiledRulesCache::Warm {
+            generation: current_gen,
+            rules: Arc::clone(&compiled),
+        };
         Ok(compiled)
     }
 
