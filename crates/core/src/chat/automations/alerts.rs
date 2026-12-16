@@ -19,9 +19,28 @@ pub struct AlertQueue {
 }
 
 #[derive(Default)]
-struct QueueState {
-    playing: Option<Alert>,
-    waiting: VecDeque<Alert>,
+enum QueueState {
+    #[default]
+    Idle,
+    Playing {
+        current: Alert,
+        waiting: VecDeque<Alert>,
+    },
+}
+
+impl QueueState {
+    fn contains_media(&self, name: &str) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Playing { current, waiting } => std::iter::once(current)
+                .chain(waiting.iter())
+                .any(|queued| names(queued).any(|existing| existing == name)),
+        }
+    }
+
+    fn is_backlog_full(&self) -> bool {
+        matches!(self, Self::Playing { waiting, .. } if waiting.len() >= 64)
+    }
 }
 
 const MEDIA_LOOKUP_CHUNK_SIZE: usize = 500;
@@ -90,27 +109,27 @@ impl AlertQueue {
         let mut state = self.state.lock().unwrap();
         let mut accepted = false;
         for alert in alerts {
-            let duplicate = names(&alert).any(|name| {
-                restricted.contains(name)
-                    && state
-                        .playing
-                        .iter()
-                        .chain(state.waiting.iter())
-                        .any(|queued| names(queued).any(|existing| existing == name))
-            });
-            if duplicate || state.waiting.len() >= 64 {
+            let duplicate = names(&alert)
+                .any(|name| restricted.contains(name) && state.contains_media(name));
+            if duplicate || state.is_backlog_full() {
                 continue;
             }
             accepted = true;
-            if state.playing.is_none() {
-                let _ = self.sender.send(alert.clone());
-                state.playing = Some(alert);
-                let queue = self.clone();
-                tokio::spawn(async move {
-                    queue.run().await;
-                });
-            } else {
-                state.waiting.push_back(alert);
+            match &mut *state {
+                QueueState::Idle => {
+                    let _ = self.sender.send(alert.clone());
+                    *state = QueueState::Playing {
+                        current: alert,
+                        waiting: VecDeque::new(),
+                    };
+                    let queue = self.clone();
+                    tokio::spawn(async move {
+                        queue.run().await;
+                    });
+                }
+                QueueState::Playing { waiting, .. } => {
+                    waiting.push_back(alert);
+                }
             }
         }
         Ok(if accepted { listeners } else { 0 })
@@ -120,22 +139,29 @@ impl AlertQueue {
         loop {
             let duration = {
                 let state = self.state.lock().unwrap();
-                match &state.playing {
-                    Some(alert) => alert.duration_ms,
-                    None => return,
+                match &*state {
+                    QueueState::Playing { current, .. } => current.duration_ms,
+                    QueueState::Idle => return,
                 }
             };
             tokio::time::sleep(Duration::from_millis(duration)).await;
             let mut state = self.state.lock().unwrap();
-            state.playing = None;
-            while let Some(next) = state.waiting.pop_front() {
+            let QueueState::Playing { current, waiting } = &mut *state else {
+                return;
+            };
+            let mut next_playing = None;
+            while let Some(next) = waiting.pop_front() {
                 if self.sender.send(next.clone()).is_ok() {
-                    state.playing = Some(next);
+                    next_playing = Some(next);
                     break;
                 }
             }
-            if state.playing.is_none() {
-                return;
+            match next_playing {
+                Some(next) => *current = next,
+                None => {
+                    *state = QueueState::Idle;
+                    return;
+                }
             }
         }
     }
