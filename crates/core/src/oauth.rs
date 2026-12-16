@@ -140,6 +140,26 @@ struct OAuthErrorResponse {
     message: Option<String>,
 }
 
+/// Explicit validity classification for a stored OAuth token, centralizing
+/// the `expires_at == 0` (non-expiring) and empty `refresh_token` sentinels.
+enum TokenValidity {
+    Valid,
+    NeedsRefresh { refresh_token: String },
+    ExpiredUnrefreshable,
+}
+
+fn classify_token_validity(record: &StoredOAuthToken, now_unix_secs: i64) -> TokenValidity {
+    if record.expires_at == 0 || record.expires_at > now_unix_secs + REFRESH_LEEWAY_SECS {
+        TokenValidity::Valid
+    } else if record.refresh_token.trim().is_empty() {
+        TokenValidity::ExpiredUnrefreshable
+    } else {
+        TokenValidity::NeedsRefresh {
+            refresh_token: record.refresh_token.clone(),
+        }
+    }
+}
+
 /// Manages OAuth 2.0/2.1 flows, encrypted-ready token storage, and automatic refresh.
 #[derive(Clone)]
 pub struct OAuthManager {
@@ -343,6 +363,7 @@ impl OAuthManager {
         {
             record.delete().exec(&mut db).await?;
         }
+        self.refresh_locks.lock().remove(target_id);
         Ok(())
     }
 
@@ -359,8 +380,10 @@ impl OAuthManager {
             .await?
             .with_context(|| format!("Target '{target_id}' is not connected via OAuth"))?;
 
-        let now = now_unix_secs() as i64;
-        if record.expires_at == 0 || record.expires_at > now + REFRESH_LEEWAY_SECS {
+        if matches!(
+            classify_token_validity(&record, now_unix_secs() as i64),
+            TokenValidity::Valid
+        ) {
             return Ok(ValidToken {
                 access_token: record.access_token,
                 account_id: record.account_id,
@@ -376,24 +399,25 @@ impl OAuthManager {
             .load_token(target_id)
             .await?
             .with_context(|| format!("Target '{target_id}' is not connected via OAuth"))?;
-        let now = now_unix_secs() as i64;
-        if record.expires_at == 0 || record.expires_at > now + REFRESH_LEEWAY_SECS {
-            return Ok(ValidToken {
-                access_token: record.access_token,
-                account_id: record.account_id,
-                account_name: record.account_name,
-            });
-        }
-
-        if record.refresh_token.trim().is_empty() {
-            bail!(
-                "OAuth token for target '{target_id}' has expired and no refresh token is stored; please reconnect"
-            );
-        }
+        let refresh_token = match classify_token_validity(&record, now_unix_secs() as i64) {
+            TokenValidity::Valid => {
+                return Ok(ValidToken {
+                    access_token: record.access_token,
+                    account_id: record.account_id,
+                    account_name: record.account_name,
+                });
+            }
+            TokenValidity::ExpiredUnrefreshable => {
+                bail!(
+                    "OAuth token for target '{target_id}' has expired and no refresh token is stored; please reconnect"
+                );
+            }
+            TokenValidity::NeedsRefresh { refresh_token } => refresh_token,
+        };
 
         let params = vec![
             ("grant_type", "refresh_token".to_string()),
-            ("refresh_token", record.refresh_token.clone()),
+            ("refresh_token", refresh_token),
         ];
         let refreshed = self
             .request_token(provider, client_id, client_secret, params)
