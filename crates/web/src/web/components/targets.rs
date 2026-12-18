@@ -540,6 +540,7 @@ pub async fn target_item(
     let public_url_id = element_id(cx);
     let url_id = element_id(cx);
     let key_id = element_id(cx);
+    let collapsed = signal(cx, || true);
     let enabled = signal(cx, || target.enabled);
     let pending = signal(cx, || false);
     let target_name = target.name.clone();
@@ -585,7 +586,11 @@ pub async fn target_item(
         })
         .unwrap_or_default();
     let style = platform_style(kind);
-    let connect_btn_class = platform_button_class(kind);
+    let display_name = if target.name.trim().is_empty() {
+        kind.default_target_name().to_string()
+    } else {
+        target.name.clone()
+    };
 
     Ok(view! {
         <div
@@ -602,10 +607,19 @@ pub async fn target_item(
                 name=(format!("targets[{index}][platform][type]"))
                 value=(kind.as_str())
             />
-            <div
-                class="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2"
-            >
-                <div class="flex flex-wrap items-center gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex min-w-0 flex-wrap items-center gap-2">
+                    <button
+                        type="button"
+                        aria-label=(format!("Collapse or expand target {}", display_name))
+                        :aria-expanded=$(if collapsed.get() { "false" } else { "true" })
+                        class="inline-flex h-6 w-6 items-center justify-center rounded-sm font-mono text-xs text-muted-foreground transition-colors hover:bg-white/5 hover:text-foreground"
+                        @click=$(move |_event: Event| {
+                            collapsed.set(!collapsed.get());
+                        })
+                    >
+                        $(if collapsed.get() { "▸" } else { "▾" })
+                    </button>
                     <span
                         class=(format!(
                             "inline-flex items-center gap-1.5 rounded-sm border px-2 py-0.5 font-mono text-[11px] font-semibold tracking-wider uppercase {}",
@@ -616,6 +630,11 @@ pub async fn target_item(
                             platform_icon(kind: kind, size: 14)
                         </span>
                         <span>(kind.display_name())</span>
+                    </span>
+                    <span
+                        class="truncate font-mono text-xs font-semibold text-foreground"
+                    >
+                        (display_name)
                     </span>
                     if !groups.is_empty() {
                         <select
@@ -655,130 +674,6 @@ pub async fn target_item(
                         </select>
                     }
                 </div>
-                if kind != TargetPlatformKind::Generic {
-                    <div class="flex flex-wrap items-center gap-2">
-                        <span
-                            :hidden=$(!connected.get())
-                            class="font-mono text-xs text-signal"
-                        >
-                            (if account_label.is_empty() {
-                                "OAuth connected".to_string()
-                            } else {
-                                format!("Connected: {account_label}")
-                            })
-                        </span>
-                        <button
-                            type="button"
-                            :hidden=$(!connected.get())
-                            :disabled=$(oauth_pending.get())
-                            class=(button_variants(
-                                ButtonVariant::Secondary,
-                                ButtonSize::Md,
-                            ))
-                            @click=$(async move |_event: Event| {
-                                oauth_pending.set(true);
-                                let err = disconnect_target_oauth(target_id.clone()).await;
-                                if err.is_empty() {
-                                    connected.set(false);
-                                }
-                                oauth_error.set(err);
-                                oauth_pending.set(false);
-                            })
-                        >
-                            "Disconnect OAuth"
-                        </button>
-                        if has_oauth_creds {
-                            <a
-                                :hidden=$(connected.get())
-                                href=(format!("/api/targets/{}/oauth/start", target.id))
-                                class=(connect_btn_class)
-                            >
-                                <span class=(style.icon_color)>
-                                    platform_icon(kind: kind, size: 14)
-                                </span>
-                                <span>(format!("Connect {}", kind.display_name()))</span>
-                            </a>
-                        }
-                    </div>
-                }
-            </div>
-            <p
-                :hidden=$(oauth_error.get().is_empty())
-                class="mb-2 font-mono text-xs text-live"
-            >
-                $(oauth_error.get())
-            </p>
-            <div class="grid gap-3 lg:grid-cols-2">
-                form_field(
-                    control_id: name_id.clone(),
-                    label_text: "Name",
-                    input(
-                        attrs: attributes! {
-                            type="text"
-                            id=(name_id)
-                            name=(format!("targets[{index}][name]"))
-                            value=(target.name.clone())
-                            placeholder=(kind.default_target_name())
-                            required=(kind == TargetPlatformKind::Generic)
-                        }
-                    )
-                )
-                form_field(
-                    control_id: public_url_id.clone(),
-                    label_text: "Viewer URL (Optional)",
-                    input(
-                        attrs: attributes! {
-                            type="url"
-                            id=(public_url_id)
-                            name=(format!("targets[{index}][public_url]"))
-                            value=(target.public_url.clone().unwrap_or_default())
-                            placeholder=(target
-                                .platform
-                                .default_public_url()
-                                .unwrap_or_else(
-                                    || kind.public_url_placeholder().to_string(),
-                                ))
-                        }
-                    )
-                )
-
-                form_field(
-                    control_id: url_id.clone(),
-                    label_text: "Stream URL",
-                    input(
-                        attrs: attributes! {
-                            type="url"
-                            id=(url_id)
-                            name=(format!("targets[{index}][url]"))
-                            value=(target.url.clone())
-                            placeholder=(kind.rtmp_url_placeholder())
-                        }
-                    )
-                )
-                form_field(
-                    control_id: key_id.clone(),
-                    label_text: "Stream Key",
-                    secret_input(
-                        control_id: key_id,
-                        attrs: attributes! {
-                            name=(format!("targets[{index}][stream_key]"))
-                            value=""
-                            autocomplete="new-password"
-                            placeholder=(if target.stream_key.is_empty() {
-                                "Optional when already included in the RTMP URL".to_string()
-                            } else {
-                                "••••••••••••••••••••••••".to_string(
-
-                                )
-                            })
-                        }
-                    )
-                )
-            </div>
-            target_platform_fields(index: index, platform: target.platform.clone())
-            <div
-                class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3"
-            >
                 <div class="flex flex-wrap items-center gap-2">
                     <input
                         type="checkbox"
@@ -855,23 +750,64 @@ pub async fn target_item(
                             (chat_label)
                         )
                     }
-                </div>
-                <div
-                    @click=$(async move |_event: Event| {
-                        pending.set(true);
-                        let err = remove_target_proc(delete_target_id.clone()).await;
-                        if !err.is_empty() {
-                            chat_ingest_error.set(err);
-                            pending.set(false);
+                    if kind != TargetPlatformKind::Generic {
+                        <button
+                            type="button"
+                            :hidden=$(!connected.get())
+                            :disabled=$(oauth_pending.get())
+                            title=(if account_label.is_empty() {
+                                "Connected via OAuth (click to disconnect)".to_string()
+                            } else {
+                                format!("Connected: {account_label} (click to disconnect)")
+                            })
+                            class="group inline-flex h-8 cursor-pointer items-center justify-center rounded-sm border border-signal/50 bg-signal/10 px-3 font-mono text-xs font-semibold tracking-[0.12em] text-signal uppercase shadow-xs transition-colors outline-none hover:border-live/50 hover:bg-live/10 hover:text-live focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50"
+                            @click=$(async move |_event: Event| {
+                                oauth_pending.set(true);
+                                let err = disconnect_target_oauth(target_id.clone()).await;
+                                if err.is_empty() {
+                                    connected.set(false);
+                                }
+                                oauth_error.set(err);
+                                oauth_pending.set(false);
+                            })
+                        >
+                            <span class="group-hover:hidden">"CONNECTED"</span>
+                            <span class="hidden group-hover:inline">"DISCONNECT"</span>
+                        </button>
+                        if has_oauth_creds {
+                            <a
+                                :hidden=$(connected.get())
+                                href=(format!("/api/targets/{}/oauth/start", target.id))
+                                class="inline-flex h-8 cursor-pointer items-center justify-center rounded-sm border border-border bg-white/5 px-3 font-mono text-xs font-semibold tracking-[0.12em] text-muted-foreground uppercase shadow-xs transition-colors outline-none hover:border-white/20 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                            >
+                                "CONNECT OAUTH"
+                            </a>
                         }
-                    })
-                >
-                    confirm_delete(
-                        label: format!("Delete {}", target.name),
-                        attrs: attributes! { type="button" :disabled=$(pending.get()) }
-                    )
+                    }
+                    <div
+                        @click=$(async move |_event: Event| {
+                            pending.set(true);
+                            let err = remove_target_proc(delete_target_id.clone()).await;
+                            if !err.is_empty() {
+                                chat_ingest_error.set(err);
+                                pending.set(false);
+                            }
+                        })
+                    >
+                        confirm_delete(
+                            label: format!("Delete {}", target.name),
+                            attrs: attributes! { type="button" :disabled=$(pending.get()) }
+                        )
+                    </div>
                 </div>
             </div>
+            <p
+                role="alert"
+                :hidden=$(oauth_error.get().is_empty())
+                class="mt-2 font-mono text-xs text-live"
+            >
+                $(oauth_error.get())
+            </p>
             <p
                 role="alert"
                 :hidden=$(chat_ingest_error.get().is_empty())
@@ -879,6 +815,80 @@ pub async fn target_item(
             >
                 $(chat_ingest_error.get())
             </p>
+            <div
+                data-target-details="true"
+                :hidden=$(collapsed.get())
+                class="mt-3 border-t border-border/60 pt-3"
+            >
+                <div class="grid gap-3 lg:grid-cols-2">
+                    form_field(
+                        control_id: name_id.clone(),
+                        label_text: "Name",
+                        input(
+                            attrs: attributes! {
+                                type="text"
+                                id=(name_id)
+                                name=(format!("targets[{index}][name]"))
+                                value=(target.name.clone())
+                                placeholder=(kind.default_target_name())
+                                required=(kind == TargetPlatformKind::Generic)
+                            }
+                        )
+                    )
+                    form_field(
+                        control_id: public_url_id.clone(),
+                        label_text: "Viewer URL (Optional)",
+                        input(
+                            attrs: attributes! {
+                                type="url"
+                                id=(public_url_id)
+                                name=(format!("targets[{index}][public_url]"))
+                                value=(target.public_url.clone().unwrap_or_default())
+                                placeholder=(target
+                                    .platform
+                                    .default_public_url()
+                                    .unwrap_or_else(
+                                        || kind.public_url_placeholder().to_string(),
+                                    ))
+                            }
+                        )
+                    )
+
+                    form_field(
+                        control_id: url_id.clone(),
+                        label_text: "Stream URL",
+                        input(
+                            attrs: attributes! {
+                                type="url"
+                                id=(url_id)
+                                name=(format!("targets[{index}][url]"))
+                                value=(target.url.clone())
+                                placeholder=(kind.rtmp_url_placeholder())
+                            }
+                        )
+                    )
+                    form_field(
+                        control_id: key_id.clone(),
+                        label_text: "Stream Key",
+                        secret_input(
+                            control_id: key_id,
+                            attrs: attributes! {
+                                name=(format!("targets[{index}][stream_key]"))
+                                value=""
+                                autocomplete="new-password"
+                                placeholder=(if target.stream_key.is_empty() {
+                                    "Optional when already included in the RTMP URL".to_string()
+                                } else {
+                                    "••••••••••••••••••••••••".to_string(
+
+                                    )
+                                })
+                            }
+                        )
+                    )
+                </div>
+                target_platform_fields(index: index, platform: target.platform.clone())
+            </div>
         </div>
     })
 }
@@ -1119,13 +1129,20 @@ mod tests {
     use super::*;
 
     async fn render_target(target: TargetConfig) -> String {
+        render_target_with_oauth(target, None).await
+    }
+
+    async fn render_target_with_oauth(
+        target: TargetConfig,
+        oauth_status: Option<OAuthConnectionStatus>,
+    ) -> String {
         let cx = Cx::default();
         let cx = &cx;
         let v = view! {
             target_item(
                 index: 0,
                 target: target,
-                oauth_status: None,
+                oauth_status: oauth_status,
                 groups: Vec::new()
             )
         }
@@ -1161,7 +1178,7 @@ mod tests {
         assert!(twitch_html.contains("data-platform=\"twitch\""));
         assert!(twitch_html.contains("#9146ff"));
         assert!(twitch_html.contains("M21 2H3v16h5v4l4-4h5l4-4V2Z"));
-        assert!(twitch_html.contains("Connect Twitch"));
+        assert!(twitch_html.contains("CONNECT OAUTH"));
 
         let yt_html = render_target(make_target(TargetPlatformKind::YouTube)).await;
         assert!(yt_html.contains("data-platform=\"youtube\""));
@@ -1183,5 +1200,42 @@ mod tests {
         let generic_html = render_target(make_target(TargetPlatformKind::Generic)).await;
         assert!(generic_html.contains("data-platform=\"generic\""));
         assert!(generic_html.contains("<circle"));
+    }
+
+    #[tokio::test]
+    async fn target_item_is_collapsed_by_default_with_visible_lower_row_and_integrated_oauth_button()
+     {
+        let mut twitch = make_target(TargetPlatformKind::Twitch);
+        twitch.platform = TargetPlatform::Twitch {
+            channel: Some("mychannel".into()),
+            client_id: Some("cid".into()),
+            client_secret: Some("csec".into()),
+        };
+
+        let disconnected_html = render_target(twitch.clone()).await;
+        assert!(disconnected_html.contains("data-target-details"));
+        assert!(disconnected_html.contains("aria-expanded=\"false\""));
+        assert!(disconnected_html.contains("▸"));
+        assert!(disconnected_html.contains("CONNECT OAUTH"));
+        assert!(!disconnected_html.contains("OAuth connected"));
+        assert!(!disconnected_html.contains("Disconnect OAuth"));
+
+        let connected_html = render_target_with_oauth(
+            twitch,
+            Some(OAuthConnectionStatus {
+                target_id: "target-twitch".into(),
+                platform: "twitch".into(),
+                connected: true,
+                account_id: "123".into(),
+                account_name: "streamer".into(),
+                expires_at: 0,
+                scopes: String::new(),
+            }),
+        )
+        .await;
+        assert!(connected_html.contains("CONNECTED"));
+        assert!(connected_html.contains("DISCONNECT"));
+        assert!(!connected_html.contains("OAuth connected"));
+        assert!(!connected_html.contains("Disconnect OAuth"));
     }
 }
