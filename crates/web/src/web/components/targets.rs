@@ -133,7 +133,11 @@ async fn rename_target_group_proc(cx: &Cx, group_id: String, name: String) -> Re
 #[procedure]
 async fn set_target_group_enabled_proc(cx: &Cx, group_id: String, enabled: bool) -> Result<String> {
     let app: &AppHandle = context(cx);
-    match app.config.set_target_group_enabled(&group_id, enabled).await {
+    match app
+        .config
+        .set_target_group_enabled(&group_id, enabled)
+        .await
+    {
         Ok(_) => Ok(String::new()),
         Err(error) => {
             tracing::error!("Failed to update target group {group_id} enabled state: {error:#}");
@@ -216,7 +220,7 @@ async fn targets_grid(cx: &Cx) -> Result<impl View> {
                             index: index,
                             target: target,
                             oauth_status: status,
-                            groups: Vec::new(),
+                            groups: Vec::new()
                         )
                     }
                 </div>
@@ -230,7 +234,10 @@ async fn targets_grid(cx: &Cx) -> Result<impl View> {
                     let group_targets: Vec<(usize, TargetConfig)> = targets
                         .iter()
                         .enumerate()
-                        .filter(|(_, target)| target.group_id.as_deref() == Some(group.id.as_str()))
+                        .filter(
+                            |(_, target)| target.group_id.as_deref()
+                                    == Some(group.id.as_str()),
+                        )
                         .map(|(index, target)| (index, target.clone()))
                         .collect();
                     target_group_section(
@@ -238,7 +245,7 @@ async fn targets_grid(cx: &Cx) -> Result<impl View> {
                         group: group,
                         group_targets: group_targets,
                         all_groups: groups.clone(),
-                        oauth_statuses: oauth_statuses.clone(),
+                        oauth_statuses: oauth_statuses.clone()
                     )
                 }
                 if !ungrouped_targets.is_empty() {
@@ -254,7 +261,7 @@ async fn targets_grid(cx: &Cx) -> Result<impl View> {
                                     index: index,
                                     target: target,
                                     oauth_status: status,
-                                    groups: groups.clone(),
+                                    groups: groups.clone()
                                 )
                             }
                         </div>
@@ -284,10 +291,7 @@ async fn target_group_section(
     let delete_group_id = group.id.clone();
 
     Ok(view! {
-        <div
-            data-target-group-id=(group.id.clone())
-            class="grid gap-2.5"
-        >
+        <div data-target-group-id=(group.id.clone()) class="grid gap-2.5">
             <input
                 type="hidden"
                 name=(format!("target_groups[{group_index}][id]"))
@@ -303,7 +307,9 @@ async fn target_group_section(
                 checked=(group.enabled)
                 :checked=$(group_enabled.get())
             />
-            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2">
+            <div
+                class="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2"
+            >
                 <div class="flex min-w-0 items-center gap-1.5">
                     <button
                         type="button"
@@ -342,8 +348,15 @@ async fn target_group_section(
                 <div class="flex flex-wrap items-center gap-2">
                     toggle_button(
                         attrs: attributes! {
-                            aria-label=(format!("Toggle Enabled for group {}", group.name))
-                            :aria-checked=$(if group_enabled.get() { "true" } else { "false" })
+                            aria-label=(format!(
+                                "Toggle Enabled for group {}",
+                                group.name,
+                            ))
+                            :aria-checked=$(if group_enabled.get() {
+                                "true"
+                            } else {
+                                "false"
+                            })
                             :data-checked=$(group_enabled.get())
                             :disabled=$(group_pending.get())
                             @click=$(async move |_event: Event| {
@@ -409,7 +422,7 @@ async fn target_group_section(
                             index: index,
                             target: target,
                             oauth_status: status,
-                            groups: all_groups.clone(),
+                            groups: all_groups.clone()
                         )
                     }
                 }
@@ -627,11 +640,14 @@ pub async fn target_item(
                                 pending.set(false);
                             })
                         >
-                            <option value="" selected=(target.group_id.is_none())>"Ungrouped"</option>
+                            <option value="" selected=(target.group_id.is_none())>
+                                "Ungrouped"
+                            </option>
                             for group in groups {
                                 <option
                                     value=(group.id.clone())
-                                    selected=(target.group_id.as_deref() == Some(group.id.as_str()))
+                                    selected=(target.group_id.as_deref()
+                                        == Some(group.id.as_str()))
                                 >
                                     (group.name)
                                 </option>
@@ -1110,7 +1126,7 @@ mod tests {
                 index: 0,
                 target: target,
                 oauth_status: None,
-                groups: Vec::new(),
+                groups: Vec::new()
             )
         }
         .boxed();

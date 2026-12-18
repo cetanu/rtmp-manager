@@ -1,0 +1,13 @@
+#!/usr/bin/env sh
+set -eu
+
+# Use the index Git is committing, including when only part of a file is staged.
+snapshot=$(mktemp -d "${TMPDIR:-/tmp}/rtmp-manager-format.XXXXXXXX")
+trap 'rm -rf -- "$snapshot"' EXIT
+git checkout-index --all --ignore-skip-worktree-bits --prefix="$snapshot/"
+
+printf '%s\n' 'Checking staged Topcoat formatting...'
+if ! (cd "$snapshot" && topcoat fmt --check --rustfmt src crates tests); then
+    printf '%s\n' 'Fix any reported formatting with `just fmt` and stage the fixes before committing.' >&2
+    exit 1
+fi

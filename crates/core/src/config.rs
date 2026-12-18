@@ -1510,12 +1510,12 @@ fn merge_targets(config: &mut AppConfig, forms: Vec<TargetForm>) -> Result<()> {
                 some => some,
             };
             let group_id = match target.group_id {
-                Some(raw) => non_empty(Some(raw)).filter(|gid| {
-                    config.target_groups.iter().any(|group| group.id == *gid)
-                }),
-                None => current.group_id.clone().filter(|gid| {
-                    config.target_groups.iter().any(|group| group.id == *gid)
-                }),
+                Some(raw) => non_empty(Some(raw))
+                    .filter(|gid| config.target_groups.iter().any(|group| group.id == *gid)),
+                None => current
+                    .group_id
+                    .clone()
+                    .filter(|gid| config.target_groups.iter().any(|group| group.id == *gid)),
             };
             Ok(TargetConfig {
                 id: if current.id.is_empty() {
@@ -4100,9 +4100,15 @@ mod tests {
         // Add two targets in a group and one ungrouped target.
         let (cfg, _, _) = handle.add_target(TargetPlatformKind::Twitch).await.unwrap();
         let t1_id = cfg.targets[0].id.clone();
-        let (cfg, _, _) = handle.add_target(TargetPlatformKind::YouTube).await.unwrap();
+        let (cfg, _, _) = handle
+            .add_target(TargetPlatformKind::YouTube)
+            .await
+            .unwrap();
         let t2_id = cfg.targets[1].id.clone();
-        let (cfg, _, _) = handle.add_target(TargetPlatformKind::Generic).await.unwrap();
+        let (cfg, _, _) = handle
+            .add_target(TargetPlatformKind::Generic)
+            .await
+            .unwrap();
         let t3_id = cfg.targets[2].id.clone();
 
         // Give the generic target a valid URL so it can be enabled.
