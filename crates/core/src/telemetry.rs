@@ -360,7 +360,11 @@ impl Reporter {
                 .map(|items| items.iter().filter(|a| a.enabled).count())
                 .unwrap_or(0);
             let media_total_count = alerts::list(db).await.map(|items| items.len()).unwrap_or(0);
-            let targets_enabled = config.targets.iter().filter(|t| t.enabled).count();
+            let targets_enabled = config
+                .targets
+                .iter()
+                .filter(|t| config.is_target_effectively_enabled(t))
+                .count();
 
             properties.extend([
                 ("streams_started".into(), json!(deltas.streams_started)),

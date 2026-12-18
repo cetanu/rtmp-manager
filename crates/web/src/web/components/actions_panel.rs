@@ -17,12 +17,7 @@ pub(crate) fn start_test_stream(app: &AppHandle) -> String {
 
     let config = app.config.get();
     let duration_secs = config.server.test_stream_duration_secs;
-    let targets = config
-        .targets
-        .iter()
-        .filter(|target| target.enabled)
-        .cloned()
-        .collect::<Vec<_>>();
+    let targets = config.effective_enabled_targets();
 
     if targets.is_empty() {
         return "Enable at least one target before starting a test stream".to_owned();

@@ -524,12 +524,7 @@ impl StreamActor {
         let stream_key = stream.stream_key.clone();
 
         let config = self.config_rx.borrow().clone();
-        let active_targets = config
-            .targets
-            .iter()
-            .filter(|target| target.enabled)
-            .cloned()
-            .collect::<Vec<_>>();
+        let active_targets = config.effective_enabled_targets();
         let source_url = format!("rtmp://127.0.0.1:{}/live/{stream_key}", self.listen_port);
         let mut relays = Vec::new();
         for target in &active_targets {

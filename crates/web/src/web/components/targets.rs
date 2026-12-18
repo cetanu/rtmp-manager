@@ -9,7 +9,7 @@ use crate::web::components::ui::form::{
 };
 use crate::web::components::ui::input::input;
 use crate::web::components::ui::toggle_button::toggle_button;
-use rtmp_core::config::{TargetConfig, TargetPlatform, TargetPlatformKind};
+use rtmp_core::config::{TargetConfig, TargetGroupConfig, TargetPlatform, TargetPlatformKind};
 use rtmp_core::oauth::OAuthConnectionStatus;
 use rtmp_core::server::state::AppHandle;
 use serde::Deserialize;
@@ -106,6 +106,71 @@ async fn remove_target_proc(cx: &Cx, target_id: String) -> Result<String> {
     }
 }
 
+#[procedure]
+async fn add_target_group_proc(cx: &Cx) -> Result<String> {
+    let app: &AppHandle = context(cx);
+    match app.config.add_target_group(None).await {
+        Ok(_) => Ok(String::new()),
+        Err(error) => {
+            tracing::error!("Failed to add target group: {error:#}");
+            Ok(error.to_string())
+        }
+    }
+}
+
+#[procedure]
+async fn rename_target_group_proc(cx: &Cx, group_id: String, name: String) -> Result<String> {
+    let app: &AppHandle = context(cx);
+    match app.config.rename_target_group(&group_id, &name).await {
+        Ok(_) => Ok(String::new()),
+        Err(error) => {
+            tracing::error!("Failed to rename target group {group_id}: {error:#}");
+            Ok(error.to_string())
+        }
+    }
+}
+
+#[procedure]
+async fn set_target_group_enabled_proc(cx: &Cx, group_id: String, enabled: bool) -> Result<String> {
+    let app: &AppHandle = context(cx);
+    match app.config.set_target_group_enabled(&group_id, enabled).await {
+        Ok(_) => Ok(String::new()),
+        Err(error) => {
+            tracing::error!("Failed to update target group {group_id} enabled state: {error:#}");
+            Ok(error.to_string())
+        }
+    }
+}
+
+#[procedure]
+async fn remove_target_group_proc(cx: &Cx, group_id: String) -> Result<String> {
+    let app: &AppHandle = context(cx);
+    match app.config.remove_target_group(&group_id).await {
+        Ok(_) => Ok(String::new()),
+        Err(error) => {
+            tracing::error!("Failed to remove target group {group_id}: {error:#}");
+            Ok(error.to_string())
+        }
+    }
+}
+
+#[procedure]
+async fn set_target_group_proc(cx: &Cx, target_id: String, group_id: String) -> Result<String> {
+    let app: &AppHandle = context(cx);
+    let group_id = if group_id.trim().is_empty() {
+        None
+    } else {
+        Some(group_id.as_str())
+    };
+    match app.config.set_target_group(&target_id, group_id).await {
+        Ok(_) => Ok(String::new()),
+        Err(error) => {
+            tracing::error!("Failed to assign target {target_id} to group: {error:#}");
+            Ok(error.to_string())
+        }
+    }
+}
+
 #[shard]
 async fn targets_list(cx: &Cx) -> Result<impl View> {
     Ok(live! {
@@ -123,21 +188,233 @@ async fn targets_list(cx: &Cx) -> Result<impl View> {
 #[component]
 async fn targets_grid(cx: &Cx) -> Result<impl View> {
     let app: &AppHandle = context(cx);
-    let targets = app.config.get().targets.clone();
+    let config = app.config.get();
+    let targets = config.targets.clone();
+    let groups = config.target_groups.clone();
     let oauth_statuses = app.oauth.list_statuses().await.unwrap_or_default();
 
+    let ungrouped_targets: Vec<(usize, TargetConfig)> = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| {
+            target
+                .group_id
+                .as_deref()
+                .is_none_or(|gid| !groups.iter().any(|group| group.id == gid))
+        })
+        .map(|(index, target)| (index, target.clone()))
+        .collect();
+
     Ok(view! {
-        if !targets.is_empty() {
-            <div id="targetsContainer" class="grid gap-3">
-                #[key(target.id.clone())]
-                for (index, target) in targets.into_iter().enumerate() {
-                    let status = oauth_statuses.get(&target.id).cloned();
-                    target_item(index: index, target: target, oauth_status: status)
+        if groups.is_empty() {
+            if !targets.is_empty() {
+                <div id="targetsContainer" class="grid gap-3">
+                    #[key(target.id.clone())]
+                    for (index, target) in targets.into_iter().enumerate() {
+                        let status = oauth_statuses.get(&target.id).cloned();
+                        target_item(
+                            index: index,
+                            target: target,
+                            oauth_status: status,
+                            groups: Vec::new(),
+                        )
+                    }
+                </div>
+            } else {
+                <p class="hud-description">"No targets configured."</p>
+            }
+        } else {
+            <div id="targetsContainer" class="grid gap-4">
+                #[key(group.id.clone())]
+                for (group_index, group) in groups.iter().cloned().enumerate() {
+                    let group_targets: Vec<(usize, TargetConfig)> = targets
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, target)| target.group_id.as_deref() == Some(group.id.as_str()))
+                        .map(|(index, target)| (index, target.clone()))
+                        .collect();
+                    target_group_section(
+                        group_index: group_index,
+                        group: group,
+                        group_targets: group_targets,
+                        all_groups: groups.clone(),
+                        oauth_statuses: oauth_statuses.clone(),
+                    )
+                }
+                if !ungrouped_targets.is_empty() {
+                    <div class="grid gap-2.5">
+                        <div class="flex items-center gap-2 pt-1">
+                            <span class="hud-label">"Ungrouped"</span>
+                        </div>
+                        <div class="grid gap-3">
+                            #[key(target.id.clone())]
+                            for (index, target) in ungrouped_targets {
+                                let status = oauth_statuses.get(&target.id).cloned();
+                                target_item(
+                                    index: index,
+                                    target: target,
+                                    oauth_status: status,
+                                    groups: groups.clone(),
+                                )
+                            }
+                        </div>
+                    </div>
                 }
             </div>
-        } else {
-            <p class="hud-description">"No targets configured."</p>
         }
+    })
+}
+
+#[component]
+async fn target_group_section(
+    cx: &Cx,
+    group_index: usize,
+    group: TargetGroupConfig,
+    group_targets: Vec<(usize, TargetConfig)>,
+    all_groups: Vec<TargetGroupConfig>,
+    oauth_statuses: std::collections::HashMap<String, OAuthConnectionStatus>,
+) -> Result<impl View> {
+    let group_enabled = signal(cx, || group.enabled);
+    let group_pending = signal(cx, || false);
+    let group_error = signal(cx, String::new);
+    let group_name = signal(cx, || group.name.clone());
+    let collapsed = signal(cx, || !group.enabled);
+    let toggle_group_id = group.id.clone();
+    let rename_group_id = group.id.clone();
+    let delete_group_id = group.id.clone();
+
+    Ok(view! {
+        <div
+            data-target-group-id=(group.id.clone())
+            class="grid gap-2.5"
+        >
+            <input
+                type="hidden"
+                name=(format!("target_groups[{group_index}][id]"))
+                value=(group.id.clone())
+            />
+            <input
+                type="checkbox"
+                class="sr-only"
+                tabindex="-1"
+                aria-hidden="true"
+                name=(format!("target_groups[{group_index}][enabled]"))
+                value="true"
+                checked=(group.enabled)
+                :checked=$(group_enabled.get())
+            />
+            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2">
+                <div class="flex min-w-0 items-center gap-1.5">
+                    <button
+                        type="button"
+                        aria-label=(format!("Collapse or expand group {}", group.name))
+                        class="inline-flex h-6 w-6 items-center justify-center rounded-sm font-mono text-xs text-muted-foreground transition-colors hover:bg-white/5 hover:text-foreground"
+                        @click=$(move |_event: Event| {
+                            collapsed.set(!collapsed.get());
+                        })
+                    >
+                        $(if collapsed.get() { "▸" } else { "▾" })
+                    </button>
+                    <input
+                        type="text"
+                        aria-label="Target group name"
+                        name=(format!("target_groups[{group_index}][name]"))
+                        value=(group.name.clone())
+                        :value=$(group_name.get())
+                        class="h-7 min-w-0 rounded-sm border border-transparent bg-transparent px-1.5 font-mono text-xs font-semibold uppercase tracking-wider text-foreground transition-colors hover:border-border/60 focus:border-signal focus:bg-background/60 focus:outline-none"
+                        @change=$(async move |event: Event| {
+                            let prev_name = group_name.get();
+                            let next_name = event.target.value;
+                            group_name.set(next_name.clone());
+                            group_pending.set(true);
+                            let err = rename_target_group_proc(
+                                rename_group_id.clone(),
+                                next_name,
+                            ).await;
+                            if !err.is_empty() {
+                                group_name.set(prev_name);
+                            }
+                            group_error.set(err);
+                            group_pending.set(false);
+                        })
+                    />
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                    toggle_button(
+                        attrs: attributes! {
+                            aria-label=(format!("Toggle Enabled for group {}", group.name))
+                            :aria-checked=$(if group_enabled.get() { "true" } else { "false" })
+                            :data-checked=$(group_enabled.get())
+                            :disabled=$(group_pending.get())
+                            @click=$(async move |_event: Event| {
+                                let next_enabled = !group_enabled.get();
+                                group_enabled.set(next_enabled);
+                                collapsed.set(!next_enabled);
+                                group_pending.set(true);
+                                let err = set_target_group_enabled_proc(
+                                    toggle_group_id.clone(),
+                                    next_enabled,
+                                ).await;
+                                if !err.is_empty() {
+                                    group_enabled.set(!next_enabled);
+                                    collapsed.set(next_enabled);
+                                }
+                                group_error.set(err);
+                                group_pending.set(false);
+                            })
+                        },
+                        "Enabled"
+                    )
+                    <div
+                        @click=$(async move |_event: Event| {
+                            group_pending.set(true);
+                            let err = remove_target_group_proc(delete_group_id.clone()).await;
+                            if !err.is_empty() {
+                                group_error.set(err);
+                                group_pending.set(false);
+                            }
+                        })
+                    >
+                        confirm_delete(
+                            label: format!("Delete group {}", group.name),
+                            attrs: attributes! { type="button" :disabled=$(group_pending.get()) }
+                        )
+                    </div>
+                </div>
+            </div>
+            <p
+                role="alert"
+                :hidden=$(group_error.get().is_empty())
+                class="font-mono text-xs text-live"
+            >
+                $(group_error.get())
+            </p>
+            <div
+                :hidden=$(collapsed.get())
+                class=(if group.enabled {
+                    "grid gap-3 border-l-2 border-border/60 pl-3"
+                } else {
+                    "grid gap-3 border-l-2 border-border/40 pl-3 opacity-55"
+                })
+            >
+                if group_targets.is_empty() {
+                    <p class="py-1 font-mono text-xs text-muted-foreground">
+                        "Empty group — assign targets from their header menu."
+                    </p>
+                } else {
+                    #[key(target.id.clone())]
+                    for (index, target) in group_targets {
+                        let status = oauth_statuses.get(&target.id).cloned();
+                        target_item(
+                            index: index,
+                            target: target,
+                            oauth_status: status,
+                            groups: all_groups.clone(),
+                        )
+                    }
+                }
+            </div>
+        </div>
     })
 }
 
@@ -215,6 +492,19 @@ pub async fn targets(cx: &Cx) -> Result<impl View> {
                             <span>(format!("+ {}", kind.display_name()))</span>
                         </button>
                     }
+                    <button
+                        type="button"
+                        class=(button_variants(ButtonVariant::Outline, ButtonSize::Md))
+                        :disabled=$(add_pending.get())
+                        @click=$(async move |_event: Event| {
+                            add_pending.set(true);
+                            let err = add_target_group_proc().await;
+                            add_error.set(err);
+                            add_pending.set(false);
+                        })
+                    >
+                        "+ Group"
+                    </button>
                 </div>
                 <span class="font-mono text-[11px] text-muted-foreground/75 break-all">
                     "OAuth callback: "
@@ -231,6 +521,7 @@ pub async fn target_item(
     index: usize,
     target: TargetConfig,
     oauth_status: Option<OAuthConnectionStatus>,
+    groups: Vec<TargetGroupConfig>,
 ) -> Result<impl View> {
     let name_id = element_id(cx);
     let public_url_id = element_id(cx);
@@ -241,7 +532,9 @@ pub async fn target_item(
     let target_name = target.name.clone();
     let target_id = target.id.clone();
     let chat_target_id = target.id.clone();
+    let group_target_id = target.id.clone();
     let delete_target_id = target.id.clone();
+    let selected_group_id = signal(cx, || target.group_id.clone().unwrap_or_default());
     let kind = target.platform.kind();
     let has_oauth_creds = target.platform.oauth_credentials().is_some();
     let initially_connected = oauth_status.as_ref().is_some_and(|s| s.connected);
@@ -299,17 +592,53 @@ pub async fn target_item(
             <div
                 class="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2"
             >
-                <span
-                    class=(format!(
-                        "inline-flex items-center gap-1.5 rounded-sm border px-2 py-0.5 font-mono text-[11px] font-semibold tracking-wider uppercase {}",
-                        style.badge_class,
-                    ))
-                >
-                    <span class=(style.icon_color)>
-                        platform_icon(kind: kind, size: 14)
+                <div class="flex flex-wrap items-center gap-2">
+                    <span
+                        class=(format!(
+                            "inline-flex items-center gap-1.5 rounded-sm border px-2 py-0.5 font-mono text-[11px] font-semibold tracking-wider uppercase {}",
+                            style.badge_class,
+                        ))
+                    >
+                        <span class=(style.icon_color)>
+                            platform_icon(kind: kind, size: 14)
+                        </span>
+                        <span>(kind.display_name())</span>
                     </span>
-                    <span>(kind.display_name())</span>
-                </span>
+                    if !groups.is_empty() {
+                        <select
+                            aria-label=(format!("Group for {}", target.name))
+                            name=(format!("targets[{index}][group_id]"))
+                            class="h-6 rounded-sm border border-transparent bg-transparent px-1.5 font-mono text-[11px] text-muted-foreground transition-colors hover:border-border/60 hover:text-foreground focus:border-signal focus:bg-background/60 focus:text-foreground focus:outline-none"
+                            :value=$(selected_group_id.get())
+                            :disabled=$(pending.get())
+                            @change=$(async move |event: Event| {
+                                let next_group = event.target.value;
+                                let prev_group = selected_group_id.get();
+                                selected_group_id.set(next_group.clone());
+                                pending.set(true);
+                                let err = set_target_group_proc(
+                                    group_target_id.clone(),
+                                    next_group,
+                                ).await;
+                                if !err.is_empty() {
+                                    selected_group_id.set(prev_group);
+                                    chat_ingest_error.set(err);
+                                }
+                                pending.set(false);
+                            })
+                        >
+                            <option value="" selected=(target.group_id.is_none())>"Ungrouped"</option>
+                            for group in groups {
+                                <option
+                                    value=(group.id.clone())
+                                    selected=(target.group_id.as_deref() == Some(group.id.as_str()))
+                                >
+                                    (group.name)
+                                </option>
+                            }
+                        </select>
+                    }
+                </div>
                 if kind != TargetPlatformKind::Generic {
                     <div class="flex flex-wrap items-center gap-2">
                         <span
@@ -776,7 +1105,15 @@ mod tests {
     async fn render_target(target: TargetConfig) -> String {
         let cx = Cx::default();
         let cx = &cx;
-        let v = view! { target_item(index: 0, target: target, oauth_status: None) }.boxed();
+        let v = view! {
+            target_item(
+                index: 0,
+                target: target,
+                oauth_status: None,
+                groups: Vec::new(),
+            )
+        }
+        .boxed();
         Box::pin(v.single())
             .await
             .expect("render target_item")
@@ -791,6 +1128,7 @@ mod tests {
             stream_key: String::new(),
             public_url: None,
             enabled: true,
+            group_id: None,
             platform: kind.default_platform(),
         }
     }

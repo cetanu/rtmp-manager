@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, watch};
 
 pub const MAX_TARGET_COUNT: usize = 10;
+pub const MAX_TARGET_GROUP_COUNT: usize = 10;
 pub const MAX_TEST_STREAM_DURATION_SECS: u64 = 300;
 pub const MAX_EVENT_VARIABLES: usize = 64;
 pub const MAX_EVENT_VARIABLE_VALUE_BYTES: usize = 8192;
@@ -527,6 +528,17 @@ fn validate_enabled_target_url(
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Validate)]
+pub struct TargetGroupConfig {
+    #[serde(default = "generate_target_id")]
+    pub id: String,
+    #[validate(min_length = 1, message = "Group name must not be empty")]
+    #[validate(max_length = 64)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Validate)]
 #[validate(custom = validate_enabled_target_url)]
 pub struct TargetConfig {
     #[serde(default = "generate_target_id")]
@@ -539,6 +551,8 @@ pub struct TargetConfig {
     pub public_url: Option<String>,
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub group_id: Option<String>,
     #[serde(default)]
     #[validate]
     pub platform: TargetPlatform,
@@ -729,6 +743,11 @@ pub struct AppConfig {
     pub targets: Vec<TargetConfig>,
 
     #[serde(default)]
+    #[validate(max_items = 10)]
+    #[validate]
+    pub target_groups: Vec<TargetGroupConfig>,
+
+    #[serde(default)]
     #[validate]
     pub web_auth: WebAuthSettings,
 
@@ -882,6 +901,46 @@ impl AppConfig {
     }
 
     /// Merges submitted form fields into the current configuration, preserving omitted or secret fields.
+    /// Returns the group a target belongs to, if any.
+    pub fn group_for_target(&self, target: &TargetConfig) -> Option<&TargetGroupConfig> {
+        let group_id = target.group_id.as_deref()?;
+        self.target_groups.iter().find(|group| group.id == group_id)
+    }
+
+    /// Returns whether a target is effectively enabled, taking its group's enabled state into account.
+    ///
+    /// A target is effectively enabled when `target.enabled` is `true` and either it is ungrouped
+    /// or its assigned group is also enabled.
+    pub fn is_target_effectively_enabled(&self, target: &TargetConfig) -> bool {
+        if !target.enabled {
+            return false;
+        }
+        match self.group_for_target(target) {
+            Some(group) => group.enabled,
+            None => true,
+        }
+    }
+
+    /// Clears any target `group_id` that does not reference an existing group.
+    pub fn normalize_target_group_refs(&mut self) {
+        for target in &mut self.targets {
+            if let Some(ref gid) = target.group_id
+                && !self.target_groups.iter().any(|group| group.id == *gid)
+            {
+                target.group_id = None;
+            }
+        }
+    }
+
+    /// Returns all targets that are effectively enabled for streaming/testing.
+    pub fn effective_enabled_targets(&self) -> Vec<TargetConfig> {
+        self.targets
+            .iter()
+            .filter(|target| self.is_target_effectively_enabled(target))
+            .cloned()
+            .collect()
+    }
+
     pub fn merge_form(&self, form: ConfigForm) -> Result<Self> {
         let mut config = self.clone();
 
@@ -893,6 +952,9 @@ impl AppConfig {
         }
         if let Some(chat) = form.chat {
             merge_chat(&mut config, chat);
+        }
+        if let Some(group_fields) = form.target_groups {
+            merge_target_groups(&mut config, group_fields)?;
         }
         if let Some(target_fields) = form.targets {
             merge_targets(&mut config, target_fields)?;
@@ -913,6 +975,9 @@ impl AppConfig {
         }
         if let Some(chat) = form.chat {
             merge_chat(&mut config, chat);
+        }
+        if let Some(group_fields) = form.target_groups {
+            merge_target_groups(&mut config, group_fields)?;
         }
         if let Some(target_fields) = form.targets {
             merge_targets(&mut config, target_fields)?;
@@ -949,7 +1014,10 @@ fn parse_imported_bundle(body: &[u8]) -> Result<RawImportedConfig> {
         }
     }
 
-    serde_json::from_value(value).context("Invalid configuration structure")
+    let mut parsed: RawImportedConfig =
+        serde_json::from_value(value).context("Invalid configuration structure")?;
+    parsed.config.normalize_target_group_refs();
+    Ok(parsed)
 }
 
 fn merge_server(config: &mut AppConfig, form: ServerForm) -> Result<()> {
@@ -1373,6 +1441,28 @@ fn merge_target_platform(current: &TargetPlatform, form: TargetFormPlatform) -> 
     }
 }
 
+fn merge_target_groups(config: &mut AppConfig, forms: Vec<TargetGroupForm>) -> Result<()> {
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut merged = Vec::with_capacity(forms.len());
+    for group in forms {
+        let id = group.id.trim().to_string();
+        anyhow::ensure!(!id.is_empty(), "Target group id must not be empty");
+        anyhow::ensure!(
+            seen_ids.insert(id.clone()),
+            "A target group was submitted more than once"
+        );
+        let name = group.name.trim().to_string();
+        anyhow::ensure!(!name.is_empty(), "Group name must not be empty");
+        merged.push(TargetGroupConfig {
+            id,
+            name,
+            enabled: group.enabled,
+        });
+    }
+    config.target_groups = merged;
+    Ok(())
+}
+
 fn merge_targets(config: &mut AppConfig, forms: Vec<TargetForm>) -> Result<()> {
     let mut submitted_indices = std::collections::HashSet::new();
     anyhow::ensure!(
@@ -1419,6 +1509,14 @@ fn merge_targets(config: &mut AppConfig, forms: Vec<TargetForm>) -> Result<()> {
                 }
                 some => some,
             };
+            let group_id = match target.group_id {
+                Some(raw) => non_empty(Some(raw)).filter(|gid| {
+                    config.target_groups.iter().any(|group| group.id == *gid)
+                }),
+                None => current.group_id.clone().filter(|gid| {
+                    config.target_groups.iter().any(|group| group.id == *gid)
+                }),
+            };
             Ok(TargetConfig {
                 id: if current.id.is_empty() {
                     generate_target_id()
@@ -1431,6 +1529,7 @@ fn merge_targets(config: &mut AppConfig, forms: Vec<TargetForm>) -> Result<()> {
                     .unwrap_or_else(|| current.stream_key.clone()),
                 public_url,
                 enabled: target.enabled,
+                group_id,
                 platform,
             })
         })
@@ -1447,6 +1546,7 @@ fn apply_action(config: &mut AppConfig, action: FormAction) -> Result<()> {
             stream_key: "".to_string(),
             public_url: None,
             enabled: false,
+            group_id: None,
             platform: kind.default_platform(),
         }),
         FormAction::RemoveTarget(index) => {
@@ -1686,6 +1786,14 @@ pub struct TargetFormPlatform {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct TargetGroupForm {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct TargetForm {
     pub original_index: usize,
     pub name: String,
@@ -1695,6 +1803,8 @@ pub struct TargetForm {
     pub public_url: Option<String>,
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
+    pub group_id: Option<String>,
     #[serde(default)]
     pub platform: TargetFormPlatform,
 }
@@ -1737,6 +1847,7 @@ pub struct ConfigForm {
     pub server: Option<ServerForm>,
     pub web_auth: Option<WebAuthForm>,
     pub chat: Option<ChatForm>,
+    pub target_groups: Option<Vec<TargetGroupForm>>,
     pub targets: Option<Vec<TargetForm>>,
     pub action: Option<FormAction>,
     pub return_to: Option<String>,
@@ -1747,6 +1858,7 @@ impl ConfigForm {
         self.server.is_none()
             && self.web_auth.is_none()
             && self.chat.is_none()
+            && self.target_groups.is_none()
             && self.targets.is_none()
             && !matches!(
                 self.action,
@@ -1848,8 +1960,10 @@ impl ConfigStore {
             .await?;
         record
             .map(|record| {
-                serde_json::from_str(&record.data)
-                    .context("Failed to deserialize configuration from Toasty")
+                let mut config: AppConfig = serde_json::from_str(&record.data)
+                    .context("Failed to deserialize configuration from Toasty")?;
+                config.normalize_target_group_refs();
+                Ok(config)
             })
             .transpose()
     }
@@ -2281,6 +2395,119 @@ impl ConfigHandle {
         self.save_updated(current_config, updated).await
     }
 
+    /// Creates a new target group and persists the config.
+    pub async fn add_target_group(
+        &self,
+        name: Option<&str>,
+    ) -> Result<(Arc<AppConfig>, bool, bool)> {
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        anyhow::ensure!(
+            updated.target_groups.len() < MAX_TARGET_GROUP_COUNT,
+            "Maximum of {MAX_TARGET_GROUP_COUNT} target groups reached"
+        );
+        let group_name = name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Group {}", updated.target_groups.len() + 1));
+        updated.target_groups.push(TargetGroupConfig {
+            id: generate_target_id(),
+            name: group_name,
+            enabled: true,
+        });
+        self.save_updated(current_config, updated).await
+    }
+
+    /// Renames a target group by its stable ID and persists the config.
+    pub async fn rename_target_group(
+        &self,
+        group_id: &str,
+        name: &str,
+    ) -> Result<(Arc<AppConfig>, bool, bool)> {
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let group = updated
+            .target_groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+            .context("Target group not found")?;
+        let trimmed = name.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "Group name must not be empty");
+        group.name = trimmed.to_string();
+        self.save_updated(current_config, updated).await
+    }
+
+    /// Enables or disables an entire target group by its stable ID and persists the config.
+    pub async fn set_target_group_enabled(
+        &self,
+        group_id: &str,
+        enabled: bool,
+    ) -> Result<(Arc<AppConfig>, bool, bool)> {
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let group = updated
+            .target_groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+            .context("Target group not found")?;
+        group.enabled = enabled;
+        self.save_updated(current_config, updated).await
+    }
+
+    /// Removes a target group by its stable ID, ungrouping any targets assigned to it.
+    pub async fn remove_target_group(
+        &self,
+        group_id: &str,
+    ) -> Result<(Arc<AppConfig>, bool, bool)> {
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let before = updated.target_groups.len();
+        updated.target_groups.retain(|group| group.id != group_id);
+        anyhow::ensure!(
+            updated.target_groups.len() < before,
+            "Target group not found"
+        );
+        for target in &mut updated.targets {
+            if target.group_id.as_deref() == Some(group_id) {
+                target.group_id = None;
+            }
+        }
+        self.save_updated(current_config, updated).await
+    }
+
+    /// Assigns a target to a group, or ungroups it when `group_id` is `None` or empty.
+    pub async fn set_target_group(
+        &self,
+        target_id: &str,
+        group_id: Option<&str>,
+    ) -> Result<(Arc<AppConfig>, bool, bool)> {
+        let _guard = self.update_lock.lock().await;
+        let current_config = self.get();
+        let mut updated = (*current_config).clone();
+        let normalized_group_id = group_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref gid) = normalized_group_id {
+            anyhow::ensure!(
+                updated.target_groups.iter().any(|group| group.id == *gid),
+                "Target group not found"
+            );
+        }
+        let target = updated
+            .targets
+            .iter_mut()
+            .find(|target| target.id == target_id)
+            .context("Target not found")?;
+        target.group_id = normalized_group_id;
+        self.save_updated(current_config, updated).await
+    }
+
     async fn set_chat_flag(
         &self,
         enabled: bool,
@@ -2478,8 +2705,10 @@ mod tests {
                 stream_key: "secret".into(),
                 public_url: Some("https://192.0.2.4/watch".into()),
                 enabled: true,
+                group_id: None,
                 platform: TargetPlatform::Generic,
             }],
+            target_groups: Vec::new(),
             web_auth: WebAuthSettings {
                 backup_passphrase_hash: String::new(),
                 username: "operator".into(),
@@ -2535,6 +2764,7 @@ mod tests {
                 stream_key: String::new(),
                 public_url: None,
                 enabled: false,
+                group_id: None,
                 platform: TargetPlatform::Generic,
             })
             .collect();
@@ -3858,5 +4088,98 @@ mod tests {
             .unwrap();
         yt_cfg = yt_cfg.merge_form(remove_yt).unwrap();
         assert!(yt_cfg.targets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn target_groups_enable_disable_and_preserve_individual_target_state() {
+        let dir = std::env::temp_dir().join(format!("rtmp-target-groups-{}", generate_target_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config_path = dir.join("config.sqlite3");
+        let (handle, _) = ConfigHandle::open(&config_path).await.unwrap();
+
+        // Add two targets in a group and one ungrouped target.
+        let (cfg, _, _) = handle.add_target(TargetPlatformKind::Twitch).await.unwrap();
+        let t1_id = cfg.targets[0].id.clone();
+        let (cfg, _, _) = handle.add_target(TargetPlatformKind::YouTube).await.unwrap();
+        let t2_id = cfg.targets[1].id.clone();
+        let (cfg, _, _) = handle.add_target(TargetPlatformKind::Generic).await.unwrap();
+        let t3_id = cfg.targets[2].id.clone();
+
+        // Give the generic target a valid URL so it can be enabled.
+        let mut updated = (*cfg).clone();
+        updated.targets[2].url = "rtmp://192.0.2.10/live".into();
+        handle.store.save(&updated).await.unwrap();
+        handle.current.send_replace(Arc::new(updated));
+
+        // Enable target 1 and target 3 individually; leave target 2 disabled.
+        handle.set_target_enabled(0, None, true).await.unwrap();
+        handle.set_target_enabled(2, None, true).await.unwrap();
+
+        // Create a group, rename it, and assign targets 1 and 2 to it.
+        let (cfg, _, _) = handle.add_target_group(Some("Primary")).await.unwrap();
+        let group_id = cfg.target_groups[0].id.clone();
+        assert_eq!(cfg.target_groups[0].name, "Primary");
+        assert!(cfg.target_groups[0].enabled);
+
+        handle
+            .rename_target_group(&group_id, "Main Platforms")
+            .await
+            .unwrap();
+        handle
+            .set_target_group(&t1_id, Some(&group_id))
+            .await
+            .unwrap();
+        let (cfg, _, _) = handle
+            .set_target_group(&t2_id, Some(&group_id))
+            .await
+            .unwrap();
+
+        // With group enabled: t1 (enabled) and t3 (ungrouped, enabled) are active; t2 (disabled) is not.
+        let active_ids: Vec<String> = cfg
+            .effective_enabled_targets()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(active_ids, vec![t1_id.clone(), t3_id.clone()]);
+
+        // Disabling the group disables t1 effectively without mutating t1.enabled.
+        let (cfg, _, _) = handle
+            .set_target_group_enabled(&group_id, false)
+            .await
+            .unwrap();
+        assert!(cfg.targets[0].enabled);
+        assert!(!cfg.is_target_effectively_enabled(&cfg.targets[0]));
+        assert!(cfg.is_target_effectively_enabled(&cfg.targets[2]));
+        let active_ids: Vec<String> = cfg
+            .effective_enabled_targets()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(active_ids, vec![t3_id.clone()]);
+
+        // Individual target toggles still work while the group is disabled.
+        let (cfg, _, _) = handle.set_target_enabled(1, None, true).await.unwrap();
+        assert!(cfg.targets[1].enabled);
+        assert!(!cfg.is_target_effectively_enabled(&cfg.targets[1]));
+
+        // Re-enabling the group activates both individually-enabled targets in it.
+        let (cfg, _, _) = handle
+            .set_target_group_enabled(&group_id, true)
+            .await
+            .unwrap();
+        let active_ids: Vec<String> = cfg
+            .effective_enabled_targets()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(active_ids, vec![t1_id, t2_id, t3_id]);
+
+        // Removing the group ungroups its targets without deleting them.
+        let (cfg, _, _) = handle.remove_target_group(&group_id).await.unwrap();
+        assert!(cfg.target_groups.is_empty());
+        assert_eq!(cfg.targets.len(), 3);
+        assert!(cfg.targets.iter().all(|t| t.group_id.is_none()));
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

@@ -898,6 +898,7 @@ mod tests {
             stream_key: String::new(),
             public_url: None,
             enabled: true,
+            group_id: None,
             platform: Default::default(),
         };
 
@@ -1092,6 +1093,7 @@ mod tests {
             stream_key: "secret".to_owned(),
             public_url: None,
             enabled: true,
+            group_id: None,
             platform: Default::default(),
         };
 
@@ -1171,6 +1173,7 @@ mod tests {
             stream_key: "secret".to_owned(),
             public_url: None,
             enabled: true,
+            group_id: None,
             platform: Default::default(),
         };
 
@@ -1235,6 +1238,7 @@ mod tests {
             stream_key: "test-stream".to_owned(),
             public_url: None,
             enabled: true,
+            group_id: None,
             platform: Default::default(),
         };
 
