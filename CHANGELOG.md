@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.26](https://github.com/cetanu/rtmp-manager/compare/v0.12.25...v0.12.26) - 2026-12-18
+
+### Added
+
+- *(targets)* collapse target cards by default and integrate OAuth status button
+
 ## [0.12.25](https://github.com/cetanu/rtmp-manager/compare/v0.12.24...v0.12.25) - 2026-12-18
 
 ### Added
